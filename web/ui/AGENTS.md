@@ -655,7 +655,9 @@ web/ui/
      cards when a card is to be chosen (a tap shows its text and *Play*); every card keeps its
      side's colour on the left, an Event's card choice too. On your move, *▾ Hide* folds it to one
      line for the board's room (it opens again at your next move); on the other side's move, with
-     nothing of yours to send, the bar is gone.
+     nothing of yours to send, the bar is gone. The bar's hand is two columns, so a full hand fits
+     without scrolling; when the bar still scrolls, a fade at its foot (`more-below`,
+     `markMoreBelow`) says more is below, so the last choice is never just cut off at the edge.
    - **What happened**: after a step of yours that rolled, revealed a card or discarded at random,
      a sheet shows its `notableLines` until dismissed (`showOutcome`). A random discard counts as a
      reveal for the take-back rule below.
@@ -671,8 +673,15 @@ web/ui/
      sends a content-free `activity`, at most every 2 s, which the other page shows as a pulse.
    - **Turn notifications (Web Push)**: the page is installable (`public/manifest.webmanifest`, no
      `start_url`, so a Home Screen app opens the seat it was added from; `public/sw.js` shows a push
-     and opens its seat). The 🔔 in the status line subscribes (`pushKey`, `subscribeSeat`); on an
-     iPhone outside the Home Screen it explains the install instead. The last batch of a send carries
+     and opens its seat). The 🔔 in the status line subscribes (`registerDevice`: `pushKey`,
+     `subscribeSeat`); on an iPhone outside the Home Screen it explains the install instead. It shows
+     as on only when this device's `Notification.permission` is `granted` *and* it subscribed for the
+     game (a flag set in an Android browser tab says nothing of the installed app, whose permission
+     Android keeps apart), and a game whose notifications are on registers again each time it opens
+     (`refreshNotifications`). Tapping the 🔔 when on offers *Send a test* (`testPushSeat`, the
+     relay's `push-test`): it reports where a push stops -- the relay has no device, the push service
+     refused it, it never reached the service worker (sw.js posts each push to the open pages), or it
+     was shown and the device hides it -- with the setting to change. The last batch of a send carries
      `next` (`OnlineHost.next`: who moves now, and the mover's last play as the next player's view
      reads it -- a face-down headline stays face down); the relay pushes to that seat's phones when
      that seat is not "here". The start screen lists this device's games (`ts.play.games`; ☰ in the

@@ -11,7 +11,7 @@
  * The transport is a `Connect` so a test can link two pages without a network.
  */
 import {
-  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, MAX_BATCH, NextToMove, Presence, PushKeyResponse,
+  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, MAX_BATCH, NextToMove, Presence, PushKeyResponse, PushTestResponse,
   RoomSnapshot, Seat, ServerMessage, SubscribeRequest, WireStep, sameSteps,
 } from "./online_protocol";
 
@@ -396,6 +396,16 @@ export async function subscribeSeat(endpoint: string, room: string, seat: string
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+}
+
+/** Push a test notification to `seat`'s devices now: what each push service said. */
+export async function testPushSeat(endpoint: string, room: string, seat: string): Promise<PushTestResponse["sent"]> {
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/push-test?seat=${encodeURIComponent(seat)}`, {
+    method: "POST",
+  });
+  const body = (await res.json().catch(() => ({}))) as Partial<PushTestResponse> & { error?: string };
+  if (!res.ok || !body.sent) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body.sent;
 }
 
 /** A seat's game as the relay keeps it (seed, steps, abandoned), for a list of games. */

@@ -6,6 +6,8 @@
  *   GET  /rooms/<room>?seat=<secret>                   -> the game so far (RoomSnapshot)
  *   GET  /rooms/<room>/ws?seat=<secret>  (WebSocket)   -> the live game (online_protocol.ts)
  *   POST /rooms/<room>/push?seat=<secret> {subscription, url} -> tell this phone when it is the seat's move
+ *   POST /rooms/<room>/push-test?seat=<secret>        -> push to the seat's phones now; what each push
+ *                                                         service said (PushTestResponse)
  *   POST /rooms/<room>/abandon?seat=<secret> {forfeit?} -> give the game up: abandon it (both lists
  *                                                         drop it) or resign it (the other side wins)
  *   POST /rooms/<room>/rewind?seat=<secret> {to, from} -> take the game back to its first `to` steps
@@ -14,7 +16,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import {
-  AbandonRequest, CreateRoomRequest, RewindRequest, CreateRoomResponse, NextToMove, PushKeyResponse, PushPayload, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest,
+  AbandonRequest, CreateRoomRequest, RewindRequest, CreateRoomResponse, NextToMove, PushKeyResponse, PushPayload, PushTestResponse, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
   RoomData, addPushTarget, applyMove, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, snapshot,
@@ -119,7 +121,7 @@ export default {
       return json(reply, 200, origin);
     }
 
-    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/abandon|\/rewind)?$/);
+    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-test|\/abandon|\/rewind)?$/);
     if (m && ROOM_RE.test(m[1])) {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       const seat = url.searchParams.get("seat");
@@ -138,6 +140,14 @@ export default {
         }
         const ok = await stub.subscribe(seat, { subscription: body.subscription, url: body.url });
         return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
+      }
+      if (m[2] === "/push-test" && req.method === "POST") {
+        if (!origin) return json({ error: "origin not allowed" }, 403, null);
+        if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return json({ error: "no push here" }, 404, origin);
+        const sent = await stub.testPush(seat);
+        if (!sent) return json({ error: "no such room or seat" }, 404, origin);
+        const reply: PushTestResponse = { sent };
+        return json(reply, 200, origin);
       }
       if (m[2] === "/abandon" && req.method === "POST") {
         if (!origin) return json({ error: "origin not allowed" }, 403, null);
@@ -235,6 +245,15 @@ export class Room extends DurableObject<Env> {
     addPushTarget(d, side, target);
     await this.save();
     return true;
+  }
+
+  /** A test push to the seat's phones, whether or not the game is in front of it (the page's
+   *  notification check): what each push service said, or null for no such seat. */
+  async testPush(secret: string | null): Promise<PushTestResponse["sent"] | null> {
+    const d = await this.load();
+    const side = d ? seatOf(d, secret) : null;
+    if (!d || !side) return null;
+    return this.tell(d, side, "Test: notifications reach this phone", true);
   }
 
   /** Abandon the game, or resign it (`forfeit`): either way no more moves. A resignation is told to
@@ -358,21 +377,23 @@ export class Room extends DurableObject<Env> {
     await this.tell(d, next.side, next.note ? `${next.note} -- your move` : "Your move");
   }
 
-  /** Push `body` to `side`'s phones, unless it has the game in front of it. */
-  private async tell(d: RoomData, side: Seat, body: string): Promise<void> {
+  /** Push `body` to `side`'s phones, unless it has the game in front of it (`always`: even so).
+   *  What each push service said. */
+  private async tell(d: RoomData, side: Seat, body: string, always = false): Promise<PushTestResponse["sent"]> {
     const env = this.env;
-    if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return;
-    if (this.seen()[side] === "here") return;
+    if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return [];
+    if (!always && this.seen()[side] === "here") return [];
     const targets = d.push?.[side] ?? [];
     console.log(`telling ${side}: ${targets.length} phone(s)`);
-    if (!targets.length) return;
+    if (!targets.length) return [];
     const vapid = {
       subject: env.VAPID_SUBJECT || "https://github.com/",
       publicKey: env.VAPID_PUBLIC,
       privateJwk: JSON.parse(env.VAPID_PRIVATE_JWK) as JsonWebKey,
     };
     let changed = false;
-    await Promise.all(targets.map(async t => {
+    const sent = await Promise.all(targets.map(async t => {
+      const host = new URL(t.subscription.endpoint).host;
       const payload: PushPayload = {
         title: "Twilight Struggle",
         body,
@@ -381,16 +402,19 @@ export class Room extends DurableObject<Env> {
       };
       try {
         const status = await sendPush(t.subscription, payload, vapid);
-        console.log(`push to ${new URL(t.subscription.endpoint).host}: HTTP ${status}`);
+        console.log(`push to ${host}: HTTP ${status}`);
         if (status === 404 || status === 410) {
           removePushTarget(d, side, t.subscription.endpoint);
           changed = true;
         }
+        return { host, status };
       } catch (e) {
         console.warn("push failed:", e);
+        return { host, status: 0, error: String(e) };
       }
     }));
     if (changed) await this.save();
+    return sent;
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {

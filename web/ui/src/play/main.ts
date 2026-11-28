@@ -26,7 +26,7 @@ import { GameState, MicroAction, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
-import { OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, subscribeSeat, webSocketConnect } from "../game/online";
+import { OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, subscribeSeat, testPushSeat, webSocketConnect } from "../game/online";
 import { RoomSnapshot, Seat, otherSeat } from "../game/online_protocol";
 import { applyWireSteps, sessionSteps, startOnlineGame } from "../game/online_session";
 import { PLAY_ENDPOINT } from "../build_info";
@@ -93,6 +93,29 @@ function urlB64ToBytes(s: string): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/** The service worker's word of the next push to reach this device (sw.js posts every one to the
+ *  open pages, with the error if showing it failed), or null if none comes within `ms`. */
+function nextPush(ms: number): Promise<{ body: string; error: string } | null> {
+  return new Promise(resolve => {
+    const sw = navigator.serviceWorker;
+    const done = (v: { body: string; error: string } | null) => {
+      clearTimeout(timer);
+      sw.removeEventListener("message", onMessage);
+      resolve(v);
+    };
+    const onMessage = (e: MessageEvent) => {
+      const d = e.data as { t?: string; body?: string; error?: string } | null;
+      if (d?.t === "push") done({ body: d.body ?? "", error: d.error ?? "" });
+    };
+    const timer = setTimeout(() => done(null), ms);
+    sw.addEventListener("message", onMessage);
+  });
 }
 
 class PlayApp {
@@ -333,7 +356,10 @@ class PlayApp {
         startOnlineGame(s, seed);
         this.boardDirty = true;
         this.committed = 0;
-        queueMicrotask(() => this.rememberGame());
+        queueMicrotask(() => {
+          this.rememberGame();
+          this.refreshNotifications();
+        });
         if (roomEngine && roomEngine !== this.engine.fingerprint) {
           this.toast(t("app:online.otherEngine", { room: roomEngine.slice(0, 8), page: this.engine.fingerprint.slice(0, 8) }), 8000);
         }
@@ -402,15 +428,43 @@ class PlayApp {
 
   private notifyState(): "on" | "ask" | "install" | "blocked" | "none" {
     if (!this.online || !this.me || this.online.abandoned) return "none";
-    try {
-      if (localStorage.getItem(this.notifyKey)) return "on";
-    } catch { /* no storage */ }
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
     const standalone = (navigator as unknown as { standalone?: boolean }).standalone === true ||
       matchMedia("(display-mode: standalone)").matches;
     if (!("PushManager" in window) || !("serviceWorker" in navigator)) return ios && !standalone ? "install" : "none";
-    if (typeof Notification !== "undefined" && Notification.permission === "denied") return "blocked";
-    return "ask";
+    const permission = typeof Notification !== "undefined" ? Notification.permission : "default";
+    if (permission === "denied") return "blocked";
+    let stored: string | null = null;
+    try { stored = localStorage.getItem(this.notifyKey); } catch { /* no storage */ }
+    // On only with both: the flag alone outlives a permission taken away, and a flag set in a
+    // browser tab says nothing of the installed Android app, whose permission Android keeps apart.
+    return stored && permission === "granted" ? "on" : "ask";
+  }
+
+  /** Give the relay this device's push subscription for this seat (made now if there is none, or
+   *  if the one there was made with another key). */
+  private async registerDevice(): Promise<void> {
+    const key = await pushKey(PLAY_ENDPOINT);
+    if (!key) throw new Error(t("app:play.notifyNoRelay"));
+    const keyBytes = urlB64ToBytes(key);
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    const had = sub?.options.applicationServerKey;
+    if (sub && had && !sameBytes(new Uint8Array(had), keyBytes)) {
+      await sub.unsubscribe();
+      sub = null;
+    }
+    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
+    const json = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
+    await subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: json, url: location.href });
+    try { localStorage.setItem(this.notifyKey, json.endpoint); } catch { /* no storage */ }
+  }
+
+  /** On opening a game whose notifications are on: register again, quietly. A browser may replace
+   *  its subscription, and the relay drops one its push service calls gone. */
+  private refreshNotifications() {
+    if (this.notifyState() !== "on") return;
+    this.registerDevice().catch(e => console.warn("notifications:", e));
   }
 
   private async enableNotifications() {
@@ -420,25 +474,49 @@ class PlayApp {
       return;
     }
     if (state === "blocked") return this.notifyBlocked();
+    if (state === "on") return this.notifyOnSheet();
     if (state !== "ask") return;
     try {
       const answer = await Notification.requestPermission();
       // Denied -- or never asked (Chrome blocks a prompt it judges unwanted, quietly): only the
       // device's settings can change it now, so say where.
       if (answer !== "granted") return this.notifyBlocked();
-      const key = await pushKey(PLAY_ENDPOINT);
-      if (!key) throw new Error(t("app:play.notifyNoRelay"));
-      const reg = await navigator.serviceWorker.ready;
-      const sub = (await reg.pushManager.getSubscription()) ??
-        await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToBytes(key) });
-      const json = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
-      await subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: json, url: location.href });
-      try { localStorage.setItem(this.notifyKey, json.endpoint); } catch { /* no storage */ }
+      await this.registerDevice();
       this.toast(t("app:play.notifyOn"));
     } catch (e) {
       this.toast(t("app:play.notifyFailed", { error: e instanceof Error ? e.message : String(e) }), 6000);
     }
     this.renderStatus();
+  }
+
+  /** Notifications are on: a test that says where a push stops on its way to this device. */
+  private notifyOnSheet() {
+    this.sheet(`<h2>${t("app:play.notifyTitle")}</h2><p>${t("app:play.notifyOnSheet")}</p>
+      <button class="btn btn-primary" data-notify-test>${t("app:play.notifyTest")}</button>
+      <p id="notify-result" class="notify-result"></p>`);
+  }
+
+  private async testNotifications() {
+    const say = (html: string) => {
+      const out = document.getElementById("notify-result");
+      if (out) out.innerHTML = html;
+    };
+    say(t("app:play.notifyTesting"));
+    try {
+      await this.registerDevice();
+      const arrived = nextPush(15000);
+      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat);
+      if (!sent.length) return say(t("app:play.notifyTestNoPhone"));
+      if (sent.every(x => x.status !== 201)) {
+        const detail = sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : escapeHtml(x.error ?? "?")}`).join(", ");
+        return say(t("app:play.notifyTestRefused", { detail }));
+      }
+      const got = await arrived;
+      if (!got) return say(t("app:play.notifyTestLost", { hosts: sent.map(x => `${x.host}: HTTP ${x.status}`).join(", ") }));
+      say(got.error ? t("app:play.notifyTestShowError", { error: escapeHtml(got.error) }) : t("app:play.notifyTestShown"));
+    } catch (e) {
+      say(t("app:play.notifyFailed", { error: escapeHtml(e instanceof Error ? e.message : String(e)) }));
+    }
   }
 
   /** Notifications are off for this site: where this device turns them back on. */
@@ -669,7 +747,7 @@ class PlayApp {
     const bell = this.notifyState();
     if (bell === "ask" || bell === "install") text += ` <button class="btn btn-bell" data-notify>${t("app:play.notify")}</button>`;
     else if (bell === "blocked") text += ` <button class="btn btn-bell" data-notify title="${escapeHtml(t("app:play.notifyBlocked"))}">🔕</button>`;
-    else if (bell === "on") text += ` <span class="play-dim" title="${escapeHtml(t("app:play.notifyOn"))}">🔔</span>`;
+    else if (bell === "on") text += ` <button class="btn btn-bell btn-bell-on" data-notify title="${escapeHtml(t("app:play.notifyOn"))}">🔔</button>`;
     el.innerHTML = text;
     el.classList.toggle("mine", mine && !this.practice);
     document.title = mine && !this.practice ? `● ${this.baseTitle}` : this.baseTitle;
@@ -1240,6 +1318,14 @@ class PlayApp {
     bar.classList.toggle("must-send", pending > 0 && (!mine || s.is_terminal));
     // The other side's move with nothing of yours to send: there is nothing to show down here.
     bar.classList.toggle("idle", !open && pending === 0 && !over);
+    this.markMoreBelow();
+  }
+
+  /** The decision bar scrolls and its foot is out of sight: fade it there (play.css), so the last
+   *  choice is never just cut off at the edge. */
+  private markMoreBelow() {
+    const bar = document.getElementById("play-decision")!;
+    bar.classList.toggle("more-below", bar.scrollHeight - bar.scrollTop - bar.clientHeight > 4);
   }
 
   // ---- chrome ---------------------------------------------------------------------------------
@@ -1284,6 +1370,8 @@ class PlayApp {
 
   private bindChrome() {
     this.bindPullToRefresh();
+    document.getElementById("play-decision")!.addEventListener("scroll", () => this.markMoreBelow(), { passive: true });
+    window.addEventListener("resize", () => this.markMoreBelow());
     let timer: ReturnType<typeof setTimeout> | null = null;
     let at = { x: 0, y: 0 };
     const cancel = () => {
@@ -1381,6 +1469,7 @@ class PlayApp {
         return;
       }
       if (el.closest("[data-notify]")) return void this.enableNotifications();
+      if (el.closest("[data-notify-test]")) return void this.testNotifications();
       if (el.closest("[data-close-sheet]")) return this.closeSheet();
       if (el.closest("[data-space]")) return this.showSpace();
       const effect = el.closest<HTMLElement>("[data-effect]");

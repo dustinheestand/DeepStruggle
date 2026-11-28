@@ -114,6 +114,12 @@ export interface SubscribeRequest {
   url: string;
 }
 
+/** POST /rooms/<room>/push-test?seat=<secret>: what each of the seat's phones' push services said
+ *  to a test push (201: accepted; 404/410: the subscription is gone and was dropped). */
+export interface PushTestResponse {
+  sent: Array<{ host: string; status: number; error?: string }>;
+}
+
 /** GET /push-key: the relay's VAPID public key, for PushManager.subscribe. */
 export interface PushKeyResponse {
   key: string;

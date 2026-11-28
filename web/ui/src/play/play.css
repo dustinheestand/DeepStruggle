@@ -308,7 +308,21 @@ body.play-starting .play-decision { display: none; }
 .btn-collapse { min-height: 32px; padding: 4px 10px; font-size: 13px; }
 .play-decision.collapsed .play-decision-body,
 .play-decision.collapsed .play-decision-cards { display: none; }
-.play-decision-cards .cards { margin: 6px 0; }
+/* The hand to choose from: two columns, so a full hand (8-9 cards) fits the bar without scrolling. */
+.play-decision-cards .cards { margin: 6px 0; display: grid; grid-template-columns: 1fr 1fr; }
+.play-decision-cards .card { font-size: 14px; gap: 6px; padding: 6px 8px; line-height: 1.2; }
+.play-decision-cards .card-ops { width: 22px; height: 22px; }
+/* The bar scrolls and more is below: a fade at its foot says so (cleared at the end). */
+.play-decision.more-below::after {
+  content: "";
+  position: sticky;
+  bottom: 0;
+  display: block;
+  height: 28px;
+  margin: -28px -12px 0;
+  background: linear-gradient(transparent, var(--panel) 85%);
+  pointer-events: none;
+}
 .play-decision-body { font-size: 14px; }
 .hud-waiting { color: var(--text-dim); text-align: center; padding: 8px; font-size: 13px; }
 .hud-waiting-note { margin-top: 4px; font-size: 12px; }
@@ -424,6 +438,9 @@ body.play-starting .play-decision { display: none; }
 .pulse { color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .btn-bell { min-height: 28px; padding: 2px 8px; font-size: 12px; margin-left: 4px; }
+.btn-bell-on { background: none; border-color: transparent; padding: 2px 4px; }
+.notify-result { margin-top: 12px; }
+.notify-result:empty { display: none; }
 
 /* Your games, on the start screen. */
 .game-list { display: flex; flex-direction: column; gap: 6px; }

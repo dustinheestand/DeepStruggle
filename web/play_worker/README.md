@@ -38,6 +38,8 @@ list and pushes each new step to both pages over a WebSocket.
   "here" (no socket whose page is in front of its player), the relay sends each of its phones a Web
   Push (`src/push.ts`: RFC 8291 encryption, RFC 8292 VAPID, on WebCrypto; only to known push
   services). A 404 or 410 drops the subscription.
+* `POST /rooms/<room>/push-test?seat=<secret>`: push a test to the seat's phones now, "here" or not,
+  and answer what each push service said (`{sent: [{host, status}]}`): the page's notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.
 * `GET /health`: `{"ok": true}`.
