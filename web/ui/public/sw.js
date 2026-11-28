@@ -19,7 +19,7 @@ self.addEventListener("push", (e) => {
         tag: d.tag || "ts-move",
         renotify: true,
         icon: "icon-192.png",
-        badge: "icon-192.png",
+        badge: "badge-96.png",   // Android draws it from its alpha alone: white on clear
         data: { url: d.url || "play.html" },
       });
     } catch (err) {

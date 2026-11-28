@@ -673,7 +673,8 @@ web/ui/
      sends a content-free `activity`, at most every 2 s, which the other page shows as a pulse.
    - **Turn notifications (Web Push)**: the page is installable (`public/manifest.webmanifest`, no
      `start_url`, so a Home Screen app opens the seat it was added from; `public/sw.js` shows a push
-     and opens its seat). The 🔔 in the status line subscribes (`registerDevice`: `pushKey`,
+     and opens its seat; its small icon is `badge-96.png`, white on clear, since Android draws a
+     badge from its alpha alone and an opaque icon shows as a white square). The 🔔 in the status line subscribes (`registerDevice`: `pushKey`,
      `subscribeSeat`); on an iPhone outside the Home Screen it explains the install instead. It shows
      as on only when this device's `Notification.permission` is `granted` *and* it subscribed for the
      game (a flag set in an Android browser tab says nothing of the installed app, whose permission
