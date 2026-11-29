@@ -654,10 +654,14 @@ web/ui/
    - **The decision** is the workbench's HUD (`ActionHud`, every decision type), plus the playable
      cards when a card is to be chosen (a tap shows its text and *Play*); every card keeps its
      side's colour on the left, an Event's card choice too. On your move, *▾ Hide* folds it to one
-     line for the board's room (it opens again at your next move); on the other side's move, with
+     line for the board's room (it opens again at your next move, or from *▴ Show* in the status
+     line at the top, which never depends on the screen's foot being visible); on the other side's move, with
      nothing of yours to send, the bar is gone. The bar's hand is two columns, so a full hand fits
      without scrolling; when the bar still scrolls, a fade at its foot (`more-below`,
      `markMoreBelow`) says more is below, so the last choice is never just cut off at the edge.
+     The page is sized to the window itself (`body { position: fixed; inset: 0 }`, percentages
+     below it), not `100dvh`: the installed Android app ran past the screen's foot with it. In an
+     installed app the start screen prints the heights the device reports (`viewportHtml`).
    - **What happened**: after a step of yours that rolled, revealed a card or discarded at random,
      a sheet shows its `notableLines` until dismissed (`showOutcome`). A random discard counts as a
      reveal for the take-back rule below.

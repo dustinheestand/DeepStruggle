@@ -179,6 +179,32 @@ class PlayApp {
 
   // ---- starting --------------------------------------------------------------------------------
 
+  /** In an installed app only: the heights this device reports, to tell a page that runs past the
+   *  screen's foot from one that fits (inner = the window; dvh/svh/lvh and the safe-area insets as CSS
+   *  resolves them). */
+  private viewportHtml(): string {
+    if (!matchMedia("(display-mode: standalone)").matches) return "";
+    const probe = document.createElement("div");
+    document.body.append(probe);
+    const px = (prop: "height" | "padding-top" | "padding-bottom", css: string) => {
+      probe.style.cssText = `position:fixed;visibility:hidden;pointer-events:none;top:0;width:0;height:0;${prop}:${css}`;
+      return Math.round(parseFloat(getComputedStyle(probe).getPropertyValue(prop)) || 0);
+    };
+    const vals = {
+      inner: window.innerHeight,
+      vv: Math.round(window.visualViewport?.height ?? 0),
+      body: document.body.clientHeight,
+      dvh: px("height", "100dvh"),
+      svh: px("height", "100svh"),
+      lvh: px("height", "100lvh"),
+      screen: screen.height,
+      top: px("padding-top", "env(safe-area-inset-top)"),
+      bottom: px("padding-bottom", "env(safe-area-inset-bottom)"),
+    };
+    probe.remove();
+    return `<p class="play-dim play-viewport">${Object.entries(vals).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>`;
+  }
+
   private renderStart() {
     document.body.classList.add("play-starting");
     const online = PLAY_ENDPOINT
@@ -197,6 +223,7 @@ class PlayApp {
       <p class="play-dim">${t("app:play.practiceText")}</p>
       <button class="btn btn-secondary btn-big" data-start="practice">${t("app:play.practice")}</button>
       <p class="play-legend"><a class="play-dim" href="./?workbench">${t("app:play.workbench")}</a></p>
+      ${this.viewportHtml()}
     </div>`;
     void this.fillGames();
     this.main().querySelectorAll<HTMLButtonElement>("[data-drop]").forEach(b => b.addEventListener("click", () =>
@@ -748,6 +775,8 @@ class PlayApp {
     if (bell === "ask" || bell === "install") text += ` <button class="btn btn-bell" data-notify>${t("app:play.notify")}</button>`;
     else if (bell === "blocked") text += ` <button class="btn btn-bell" data-notify title="${escapeHtml(t("app:play.notifyBlocked"))}">🔕</button>`;
     else if (bell === "on") text += ` <button class="btn btn-bell btn-bell-on" data-notify title="${escapeHtml(t("app:play.notifyOn"))}">🔔</button>`;
+    // The bar is hidden: its way back is up here too, so it never depends on the screen's foot.
+    if (this.collapsed && this.canMove() && !this.over) text += ` <button class="btn btn-bell" data-expand>${t("app:play.showMove")}</button>`;
     el.innerHTML = text;
     el.classList.toggle("mine", mine && !this.practice);
     document.title = mine && !this.practice ? `● ${this.baseTitle}` : this.baseTitle;
@@ -1486,10 +1515,11 @@ class PlayApp {
       if (el.closest("[data-undo]")) return this.undo();
       if (el.closest("[data-send]")) return this.send();
       if (el.closest("[data-download]")) return this.download();
-      if (el.closest("#play-collapse") || (el.closest(".play-decision-head") && !el.closest("button"))) {
+      if (el.closest("[data-expand]") || el.closest("#play-collapse") || (el.closest(".play-decision-head") && !el.closest("button"))) {
         if (!this.canMove()) return;
-        this.collapsed = !this.collapsed;
+        this.collapsed = el.closest("[data-expand]") ? false : !this.collapsed;
         if (this.shown) this.renderDecision();
+        this.renderStatus();
       }
     });
   }

@@ -25,7 +25,11 @@ body.play {
   font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  /* The window itself, not 100dvh: an installed Android app (standalone) can report a dynamic
+     viewport taller than its window, which pushed the decision bar's foot -- and the collapsed
+     bar's only button -- below the screen. */
+  position: fixed;
+  inset: 0;
   overflow: hidden;
   -webkit-tap-highlight-color: transparent;
 }
@@ -112,6 +116,8 @@ button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border:
 .play-status:empty { display: none; }
 .play-status.mine { color: var(--accent); }
 .play-status[data-status="desync"] { color: var(--ussr); }
+/* The viewport as this device reports it (the start screen, in an installed app only). */
+.play-viewport { font-size: 11px; font-family: ui-monospace, monospace; word-break: break-all; }
 .play-tabs { display: flex; margin-top: 6px; }
 .play-tab {
   flex: 1;
@@ -292,7 +298,7 @@ body.play-starting .play-decision { display: none; }
 /* ---- the decision ---- */
 .play-decision {
   flex: none;
-  max-height: 46dvh;
+  max-height: 46%;
   overflow-y: auto;
   background: var(--panel);
   border-top: 1px solid var(--border-color);
@@ -340,7 +346,7 @@ body.play-starting .play-decision { display: none; }
 .play-sheet-panel {
   position: relative;
   width: 100%;
-  max-height: 85dvh;
+  max-height: 85%;
   overflow-y: auto;
   background: var(--panel);
   border-radius: 14px 14px 0 0;
@@ -373,7 +379,7 @@ body.play-starting .play-decision { display: none; }
   position: fixed;
   left: 12px;
   right: 12px;
-  bottom: calc(50dvh);
+  bottom: 50%;
   background: #331414;
   color: #ffd2d2;
   border: 1px solid var(--ussr);

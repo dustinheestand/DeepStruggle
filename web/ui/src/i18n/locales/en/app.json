@@ -213,6 +213,7 @@
     "ok": "OK",
     "hideOptions": "▾ Hide",
     "showOptions": "▴ Your move: show",
+    "showMove": "▴ Show",
     "roll": {
       "coup": "Coup {{country}}: {{side}} {{dice}} vs {{defense}} → {{result}}",
       "coupNet": "success, +{{net}}",
