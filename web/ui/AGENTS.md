@@ -688,8 +688,11 @@ web/ui/
      refused it, it never reached the service worker (sw.js posts each push to the open pages), or it
      was shown and the device hides it -- with the setting to change. The last batch of a send carries
      `next` (`OnlineHost.next`: who moves now, and the mover's last play as the next player's view
-     reads it -- a face-down headline stays face down); the relay pushes to that seat's phones when
-     that seat is not "here". The start screen lists this device's games (`ts.play.games`; ☰ in the
+     reads it -- a face-down headline stays face down); the relay pushes to that seat's phones unless
+     one of its pages is visible *and* has said something in the last two minutes (`inFrontOf`, the
+     relay's `room.ts`: a computer's tab left open, or a phone's dead socket from before its network
+     changed, once silenced every push), and sw.js drops a push whose game is open, focused and
+     visible on that device (the test push excepted, `always`). The start screen lists this device's games (`ts.play.games`; ☰ in the
      tabs opens it) and takes a pasted link, since an installed app keeps its own storage. Each game's
      state -- turn, round, VP, whose move, or how it ended -- is its relay steps played in the page's
      engine (`fetchRoom`, `gameState`), games waiting on you first. *Abandon* (`abandonRoom`) marks

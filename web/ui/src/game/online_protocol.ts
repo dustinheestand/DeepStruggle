@@ -131,6 +131,9 @@ export interface PushPayload {
   body: string;
   url: string;
   tag: string;
+  /** Shown even with that game open in front of its player (the test push); otherwise such a page
+   *  has it on the board already and the phone drops it (sw.js). */
+  always?: boolean;
 }
 
 export const MAX_NOTE = 140;

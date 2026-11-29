@@ -80,6 +80,20 @@ export function presenceOf(sockets: Array<{ side: Seat; visible: boolean }>): Re
   return seen;
 }
 
+/** How long a visible page counts as in front of its player after the last thing it said. */
+export const IN_FRONT_MS = 2 * 60_000;
+
+/**
+ * `side` has the game in front of it, so its move needs no push: one of its pages is visible and
+ * has said something (connected, came to the front, a tap, a move) within IN_FRONT_MS. Visible
+ * alone is not enough: a computer's tab left open behind other windows stays "visible", and a
+ * phone whose network changed leaves its old socket open, visible, until the relay notices it is
+ * dead -- either silenced every push while it lasted.
+ */
+export function inFrontOf(sockets: Array<{ side: Seat; visible: boolean; at?: number }>, side: Seat, now: number): boolean {
+  return sockets.some(s => s.side === side && s.visible && now - (s.at ?? 0) < IN_FRONT_MS);
+}
+
 export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
   return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, side, steps: d.steps,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}) };

@@ -13,7 +13,7 @@ import { GameSession } from "../../../web/ui/src/game/session";
 import { Connect, LinkHandlers, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
 import { Seat, ServerMessage, WireStep, sameSteps } from "../../../web/ui/src/game/online_protocol";
 import { applyWireSteps, sessionSteps, startOnlineGame } from "../../../web/ui/src/game/online_session";
-import { RoomData, applyMove, onlineOf, parseClientMessage, presenceOf, rewindRoom, seatOf, syncMessage } from "../../../web/play_worker/src/room";
+import { IN_FRONT_MS, RoomData, applyMove, inFrontOf, onlineOf, parseClientMessage, presenceOf, rewindRoom, seatOf, syncMessage } from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
 
@@ -261,5 +261,11 @@ Object.assign(checks, {
   rewind_rebuilt: rewound && rewindRebuilt,
   rewind_needs_current_length: staleRewindRefused,
   rewind_refuses_old_pages: oldPageRefused,
+  // A push is held back only for a page that is visible and has spoken lately: a tab left open on a
+  // computer, or a phone's dead socket from before its network changed, does not silence it.
+  push_held_for_a_watched_page: inFrontOf([{ side: "US", visible: true, at: 1_000 }], "US", 1_000 + IN_FRONT_MS - 1),
+  push_sent_past_a_silent_visible_page: !inFrontOf([{ side: "US", visible: true, at: 1_000 }], "US", 1_000 + IN_FRONT_MS),
+  push_sent_past_a_hidden_page: !inFrontOf([{ side: "US", visible: false, at: 1_000 }], "US", 1_000),
+  push_sent_past_the_other_sides_page: !inFrontOf([{ side: "USSR", visible: true, at: 1_000 }], "US", 1_000),
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

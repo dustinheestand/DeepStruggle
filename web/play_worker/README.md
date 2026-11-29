@@ -34,11 +34,14 @@ list and pushes each new step to both pages over a WebSocket.
   until it is reloaded.
 * `POST /rooms/<room>/push?seat=<secret>` `{subscription, url}`: notify this phone when it is the
   seat's move (at most 4 phones a seat), and `GET /push-key`: the VAPID public key to subscribe with.
-  A `move` may carry `next: {side, note}`. When `side` is the other seat and that seat is not
-  "here" (no socket whose page is in front of its player), the relay sends each of its phones a Web
+  A `move` may carry `next: {side, note}`. When `side` is the other seat and no page of it is in
+  front of its player -- visible *and* heard from (connected, `visible`, `activity`, a move) in the
+  last two minutes (`inFrontOf` in `src/room.ts`; visible alone once let a computer's forgotten tab
+  or a phone's dead socket silence every push) -- the relay sends each of its phones a Web
   Push (`src/push.ts`: RFC 8291 encryption, RFC 8292 VAPID, on WebCrypto; only to known push
   services). A 404 or 410 drops the subscription.
-* `POST /rooms/<room>/push-test?seat=<secret>`: push a test to the seat's phones now, "here" or not,
+* `POST /rooms/<room>/push-test?seat=<secret>`: push a test to the seat's phones now, in front or not
+  (`always: true` in the payload, so the phone shows it even with the game open),
   and answer what each push service said (`{sent: [{host, status}]}`): the page's notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.

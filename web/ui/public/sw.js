@@ -13,8 +13,13 @@ self.addEventListener("push", (e) => {
   }
   e.waitUntil((async () => {
     let error = "";
+    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    // The relay errs toward sending (a visible page silent for two minutes is not taken to be
+    // watched): when this game is open and in front of its player, it is on the board already.
+    const room = (w) => { try { return new URL(w.url).searchParams.get("room"); } catch { return null; } };
+    const watching = !d.always && !!d.tag && wins.some(w => w.focused && w.visibilityState === "visible" && room(w) === d.tag);
     try {
-      await self.registration.showNotification(d.title || "Twilight Struggle", {
+      if (!watching) await self.registration.showNotification(d.title || "Twilight Struggle", {
         body: d.body || "Your move",
         tag: d.tag || "ts-move",
         renotify: true,
@@ -26,7 +31,7 @@ self.addEventListener("push", (e) => {
       error = String(err);
     }
     // Open pages hear of it too (a diagnostic, and a page may redraw).
-    for (const c of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
+    for (const c of wins) {
       c.postMessage({ t: "push", body: d.body || "", error });
     }
   })());

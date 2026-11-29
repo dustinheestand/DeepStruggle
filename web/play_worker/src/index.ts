@@ -19,7 +19,7 @@ import {
   AbandonRequest, CreateRoomRequest, RewindRequest, CreateRoomResponse, NextToMove, PushKeyResponse, PushPayload, PushTestResponse, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
-  RoomData, addPushTarget, applyMove, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, snapshot,
+  RoomData, addPushTarget, applyMove, inFrontOf, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, snapshot,
   syncMessage,
 } from "./room";
 import { isPushEndpoint, isSubscription, sendPush } from "./push";
@@ -205,6 +205,8 @@ interface Attachment {
   side: Seat;
   /** The page is in front of its player (its last "visible"; a page that has said nothing is). */
   visible: boolean;
+  /** When it last said anything (ms): a visible page silent for long is not taken to be watched. */
+  at?: number;
 }
 
 /** One game. Its sockets hibernate between moves, so an idle game costs nothing. */
@@ -333,7 +335,7 @@ export class Room extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     this.ctx.acceptWebSocket(server, [side]);
-    server.serializeAttachment({ side, visible: true } satisfies Attachment);
+    server.serializeAttachment({ side, visible: true, at: Date.now() } satisfies Attachment);
     server.send(JSON.stringify(syncMessage(d, side, this.seen())));
     this.presence(undefined, server);
     return new Response(null, { status: 101, webSocket: client });
@@ -348,8 +350,8 @@ export class Room extends DurableObject<Env> {
       this.send(ws, { t: "error", why: "malformed message" });
       return;
     }
+    ws.serializeAttachment({ ...a, ...(msg.t === "visible" ? { visible: msg.visible } : {}), at: Date.now() } satisfies Attachment);
     if (msg.t === "visible") {
-      ws.serializeAttachment({ ...a, visible: msg.visible } satisfies Attachment);
       this.presence();
       return;
     }
@@ -371,7 +373,7 @@ export class Room extends DurableObject<Env> {
     if (msg.next && msg.next.side !== a.side) await this.notify(d, msg.next);
   }
 
-  /** It is `next.side`'s move: tell its phones, unless it has the game in front of it. */
+  /** It is `next.side`'s move: tell its phones, unless it has the game in front of it (`inFrontOf`). */
   private async notify(d: RoomData, next: NextToMove): Promise<void> {
     if (d.abandoned) return;
     await this.tell(d, next.side, next.note ? `${next.note} -- your move` : "Your move");
@@ -382,8 +384,11 @@ export class Room extends DurableObject<Env> {
   private async tell(d: RoomData, side: Seat, body: string, always = false): Promise<PushTestResponse["sent"]> {
     const env = this.env;
     if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return [];
-    if (!always && this.seen()[side] === "here") return [];
     const targets = d.push?.[side] ?? [];
+    if (!always && inFrontOf(this.sockets().map(s => ({ side: s.a.side, visible: s.a.visible !== false, at: s.a.at })), side, Date.now())) {
+      console.log(`not telling ${side}: a page of it is in front of its player`);
+      return [];
+    }
     console.log(`telling ${side}: ${targets.length} phone(s)`);
     if (!targets.length) return [];
     const vapid = {
@@ -399,6 +404,7 @@ export class Room extends DurableObject<Env> {
         body,
         url: t.url,
         tag: d.room,
+        ...(always ? { always: true } : {}),
       };
       try {
         const status = await sendPush(t.subscription, payload, vapid);
