@@ -451,6 +451,17 @@ body.play-starting .play-decision { display: none; }
 .ntfy-input { margin: 8px 0 10px; }
 .ntfy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ntfy-actions .btn { flex: 1 1 auto; text-align: center; text-decoration: none; }
+.notify-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+.notify-bar span { min-width: 0; overflow-wrap: anywhere; }
 
 /* Your games, on the start screen. */
 .game-list { display: flex; flex-direction: column; gap: 6px; }

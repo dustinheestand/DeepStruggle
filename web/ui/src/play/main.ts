@@ -69,9 +69,45 @@ function deciderOf(s: GameState): Seat | null {
 }
 
 const GAMES_KEY = "ts.play.games";
+const BROWSER_NOTIFY_KEY = "ts.play.notify.browser";
+const LEGACY_NOTIFY_PREFIX = "ts.play.notify.";
 const NTFY_KEY = "ts.play.ntfy";
 const NTFY_DRAFT_KEY = "ts.play.ntfy.draft";
 const NTFY_TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Read the global browser-push endpoint flag, migrating any legacy per-room `ts.play.notify.<room>` key. */
+function readBrowserNotifyEndpoint(): string | null {
+  try {
+    const direct = localStorage.getItem(BROWSER_NOTIFY_KEY);
+    if (direct) return direct;
+    let migrated: string | null = null;
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(LEGACY_NOTIFY_PREFIX) && k !== BROWSER_NOTIFY_KEY) {
+        legacyKeys.push(k);
+        if (!migrated) migrated = localStorage.getItem(k);
+      }
+    }
+    if (migrated) localStorage.setItem(BROWSER_NOTIFY_KEY, migrated);
+    for (const k of legacyKeys) localStorage.removeItem(k);
+    return migrated;
+  } catch {
+    return null;
+  }
+}
+
+function clearBrowserNotifyEndpoint(): void {
+  try {
+    localStorage.removeItem(BROWSER_NOTIFY_KEY);
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(LEGACY_NOTIFY_PREFIX)) legacyKeys.push(k);
+    }
+    for (const k of legacyKeys) localStorage.removeItem(k);
+  } catch { /* no storage */ }
+}
 
 /** Extract an ntfy.sh topic from a bare topic or an ntfy.sh / ntfy:// URL, or null if invalid. */
 function parseNtfyTopic(raw: string): string | null {
@@ -242,10 +278,18 @@ class PlayApp {
            <button class="btn btn-danger btn-big" data-start="USSR">${t("app:play.asUssr")}</button>
          </div>`
       : `<p class="play-dim">${t("app:play.noRelay")}</p>`;
+    const notifySection = PLAY_ENDPOINT
+      ? `<h2>${t("app:play.notifyTitle")}</h2>
+         <div class="notify-bar">
+           <span id="start-notify-summary" class="play-dim">${escapeHtml(this.notifySummaryText())}</span>
+           <button class="btn btn-secondary" data-notify>${t("app:play.notifyConfigure")}</button>
+         </div>`
+      : "";
     this.main().innerHTML = `<div class="play-start">
       <h1>Twilight Struggle</h1>
       ${online}
       ${this.gamesHtml()}
+      ${notifySection}
       <h2>${t("app:play.practiceTitle")}</h2>
       <p class="play-dim">${t("app:play.practiceText")}</p>
       <button class="btn btn-secondary btn-big" data-start="practice">${t("app:play.practice")}</button>
@@ -494,13 +538,26 @@ class PlayApp {
   /** Until when the other player's last tap shows. */
   private activeUntil = 0;
 
-  // ---- notifications ----------------------------------------------------------------------------
+  // ---- notifications (global per device, synced across all saved games) -------------------------
 
-  private get notifyKey(): string {
-    return `ts.play.notify.${this.room}`;
+  /** Every online seat this device holds: the open game (if any) plus all games in `Your games`. */
+  private allSavedSeats(): Array<{ room: string; seat: string; url: string }> {
+    const map = new Map<string, { room: string; seat: string; url: string }>();
+    if (this.room && this.seat) {
+      map.set(this.room, { room: this.room, seat: this.seat, url: location.href });
+    }
+    for (const g of loadGames()) {
+      if (map.has(g.room)) continue;
+      try {
+        const u = new URL(g.url);
+        const seat = u.searchParams.get("seat");
+        if (seat) map.set(g.room, { room: g.room, seat, url: g.url });
+      } catch { /* ignore malformed saved entry */ }
+    }
+    return [...map.values()];
   }
 
-  /** This device's saved ntfy topic (shared across games), or empty when off. */
+  /** This device's global ntfy topic (shared across all games), or empty when off. */
   private ntfyTopic(): string {
     try { return parseNtfyTopic(localStorage.getItem(NTFY_KEY) ?? "") ?? ""; } catch { return ""; }
   }
@@ -521,20 +578,20 @@ class PlayApp {
   }
 
   private browserNotifyState(): "on" | "ask" | "install" | "blocked" | "none" {
-    if (!this.online || !this.me || this.online.abandoned) return "none";
+    if (!PLAY_ENDPOINT) return "none";
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
     const standalone = (navigator as unknown as { standalone?: boolean }).standalone === true ||
       matchMedia("(display-mode: standalone)").matches;
     if (!("PushManager" in window) || !("serviceWorker" in navigator)) return ios && !standalone ? "install" : "none";
     const permission = typeof Notification !== "undefined" ? Notification.permission : "default";
     if (permission === "denied") return "blocked";
-    let stored: string | null = null;
-    try { stored = localStorage.getItem(this.notifyKey); } catch { /* no storage */ }
+    const stored = readBrowserNotifyEndpoint();
     // On only with both: the flag alone outlives a permission taken away, and a flag set in a
     // browser tab says nothing of the installed Android app, whose permission Android keeps apart.
     return stored && permission === "granted" ? "on" : "ask";
   }
 
+  /** In-game status bar bell state (hidden outside an active online game). */
   private notifyState(): "on" | "ask" | "blocked" | "none" {
     if (!this.online || !this.me || this.online.abandoned || !PLAY_ENDPOINT) return "none";
     const b = this.browserNotifyState();
@@ -543,9 +600,24 @@ class PlayApp {
     return "ask";
   }
 
-  /** Give the relay this device's push subscription for this seat (made now if there is none, or
-   *  if the one there was made with another key). */
-  private async registerDevice(): Promise<void> {
+  /** Short summary of this device's global notification channels, for the start screen. */
+  private notifySummaryText(): string {
+    const parts: string[] = [];
+    const topic = this.ntfyTopic();
+    if (topic) parts.push(t("app:play.notifySummaryNtfy", { topic }));
+    if (this.browserNotifyState() === "on") parts.push(t("app:play.notifySummaryBrowser"));
+    return parts.length ? parts.join(" · ") : t("app:play.notifySummaryOff");
+  }
+
+  /** Redraw whichever notification indicators are visible (start screen summary and/or in-game bell). */
+  private updateNotifyUi() {
+    const summary = document.getElementById("start-notify-summary");
+    if (summary) summary.textContent = this.notifySummaryText();
+    if (this.online) this.renderStatus();
+  }
+
+  /** Ensure this device has an active browser PushSubscription matching the relay's VAPID key. */
+  private async ensureBrowserSubscription(): Promise<{ endpoint: string; keys: { p256dh: string; auth: string } }> {
     const key = await pushKey(PLAY_ENDPOINT);
     if (!key) throw new Error(t("app:play.notifyNoRelay"));
     const keyBytes = urlB64ToBytes(key);
@@ -558,26 +630,58 @@ class PlayApp {
     }
     sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
     const json = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
-    await subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: json, url: location.href });
-    try { localStorage.setItem(this.notifyKey, json.endpoint); } catch { /* no storage */ }
+    try { localStorage.setItem(BROWSER_NOTIFY_KEY, json.endpoint); } catch { /* no storage */ }
+    return json;
   }
 
-  /** On opening a game whose notifications are on: register again, quietly. A browser may replace
-   *  its subscription, the relay drops one its push service calls gone, and a saved ntfy topic
-   *  applies to every game opened on this device. */
+  /** Subscribe every saved seat on this device to `sub`; returns seats that succeeded. */
+  private async syncBrowserPushAll(sub: { endpoint: string; keys: { p256dh: string; auth: string } }):
+      Promise<Array<{ room: string; seat: string; url: string }>> {
+    const seats = this.allSavedSeats();
+    const ok: Array<{ room: string; seat: string; url: string }> = [];
+    if (this.room && this.seat) {
+      await subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: sub, url: location.href });
+      ok.push({ room: this.room, seat: this.seat, url: location.href });
+    }
+    const others = seats.filter(s => s.room !== this.room);
+    const settled = await Promise.allSettled(others.map(s =>
+      subscribeSeat(PLAY_ENDPOINT, s.room, s.seat, { subscription: sub, url: s.url }).then(() => s)));
+    for (const r of settled) if (r.status === "fulfilled") ok.push(r.value);
+    return ok;
+  }
+
+  /** Set or clear `topic` on every saved seat on this device; returns seats that succeeded. */
+  private async syncNtfyAll(topic: string): Promise<Array<{ room: string; seat: string; url: string }>> {
+    const seats = this.allSavedSeats();
+    const ok: Array<{ room: string; seat: string; url: string }> = [];
+    if (this.room && this.seat) {
+      await setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic, url: topic ? location.href : "" });
+      ok.push({ room: this.room, seat: this.seat, url: location.href });
+    }
+    const others = seats.filter(s => s.room !== this.room);
+    const settled = await Promise.allSettled(others.map(s =>
+      setNtfySeat(PLAY_ENDPOINT, s.room, s.seat, { topic, url: topic ? s.url : "" }).then(() => s)));
+    for (const r of settled) if (r.status === "fulfilled") ok.push(r.value);
+    return ok;
+  }
+
+  /** On opening any online game: register this device's active global notification channel(s). */
   private refreshNotifications() {
+    if (!PLAY_ENDPOINT || !this.room || !this.seat) return;
     if (this.browserNotifyState() === "on") {
-      this.registerDevice().catch(e => console.warn("notifications:", e));
+      this.ensureBrowserSubscription()
+        .then(sub => subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: sub, url: location.href }))
+        .catch(e => console.warn("notifications:", e));
     }
     const topic = this.ntfyTopic();
-    if (topic && PLAY_ENDPOINT && this.room && this.seat) {
+    if (topic) {
       setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic, url: location.href }).catch(e => console.warn("ntfy:", e));
     }
   }
 
-  /** Open the Notifications sheet: ntfy app (reliable on Android) and Browser Web Push. */
+  /** Open the global Notifications sheet (from the start screen or any game): ntfy + Browser Web Push. */
   private openNotificationsSheet(note?: { ntfy?: string; browser?: string }) {
-    if (this.notifyState() === "none") return;
+    if (!PLAY_ENDPOINT) return;
     const activeNtfy = this.ntfyTopic();
     const topic = activeNtfy || this.ntfyDraftTopic();
     const b = this.browserNotifyState();
@@ -636,20 +740,44 @@ class PlayApp {
     if (input) input.value = topic;
     say(t("app:play.ntfySaving"));
     try {
-      await setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic, url: location.href });
+      const okSeats = await this.syncNtfyAll(topic);
       try {
         localStorage.setItem(NTFY_KEY, topic);
         localStorage.removeItem(NTFY_DRAFT_KEY);
       } catch { /* no storage */ }
-      this.renderStatus();
-      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat, "ntfy");
-      if (sent.some(x => x.status >= 200 && x.status < 300)) {
-        this.openNotificationsSheet({ ntfy: t("app:play.ntfySent") });
-      } else {
-        const detail = sent.length
-          ? sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : (x.error ?? "?")}`).join(", ")
-          : "no response";
-        this.openNotificationsSheet({ ntfy: t("app:play.ntfyRefused", { detail }) });
+      this.updateNotifyUi();
+      const target = okSeats[0];
+      if (target) {
+        const sent = await testPushSeat(PLAY_ENDPOINT, target.room, target.seat, "ntfy");
+        if (sent.some(x => x.status >= 200 && x.status < 300)) {
+          this.openNotificationsSheet({ ntfy: t("app:play.ntfySent") });
+        } else {
+          const detail = sent.length
+            ? sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : (x.error ?? "?")}`).join(", ")
+            : "no response";
+          this.openNotificationsSheet({ ntfy: t("app:play.ntfyRefused", { detail }) });
+        }
+        return;
+      }
+      // No saved games yet on this device: send a direct test to ntfy.sh so setup can be verified
+      // from the start screen before starting a game.
+      try {
+        const res = await fetch("https://ntfy.sh", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            topic,
+            title: "Twilight Struggle",
+            message: "Test: notifications reach this phone",
+            priority: 4,
+            click: location.href,
+          }),
+        });
+        this.openNotificationsSheet({
+          ntfy: res.ok ? t("app:play.ntfySent") : t("app:play.ntfyRefused", { detail: `ntfy.sh: HTTP ${res.status}` }),
+        });
+      } catch {
+        this.openNotificationsSheet({ ntfy: t("app:play.ntfySavedNoTest") });
       }
     } catch (e) {
       say(t("app:play.ntfyFailed", { error: e instanceof Error ? e.message : String(e) }));
@@ -659,12 +787,12 @@ class PlayApp {
   private async disableNtfy() {
     const prev = this.ntfyTopic();
     try {
-      await setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic: "", url: "" });
+      await this.syncNtfyAll("");
       try {
         localStorage.removeItem(NTFY_KEY);
         if (prev) localStorage.setItem(NTFY_DRAFT_KEY, prev);
       } catch { /* no storage */ }
-      this.renderStatus();
+      this.updateNotifyUi();
       this.openNotificationsSheet({ ntfy: t("app:play.ntfyOffDone") });
     } catch (e) {
       const out = document.getElementById("ntfy-result");
@@ -690,12 +818,13 @@ class PlayApp {
     try {
       const answer = await Notification.requestPermission();
       if (answer !== "granted") {
-        this.renderStatus();
+        this.updateNotifyUi();
         this.openNotificationsSheet();
         return;
       }
-      await this.registerDevice();
-      this.renderStatus();
+      const sub = await this.ensureBrowserSubscription();
+      await this.syncBrowserPushAll(sub);
+      this.updateNotifyUi();
       this.openNotificationsSheet({ browser: t("app:play.notifyOn") });
     } catch (e) {
       const out = document.getElementById("notify-result");
@@ -706,8 +835,7 @@ class PlayApp {
   }
 
   private async disableBrowserNotifications() {
-    let endpoint: string | null = null;
-    try { endpoint = localStorage.getItem(this.notifyKey); } catch { /* no storage */ }
+    let endpoint = readBrowserNotifyEndpoint();
     if (!endpoint && "serviceWorker" in navigator) {
       try {
         const reg = await navigator.serviceWorker.ready;
@@ -716,9 +844,14 @@ class PlayApp {
       } catch { /* ignore */ }
     }
     try {
-      if (endpoint) await unsubscribeSeat(PLAY_ENDPOINT, this.room, this.seat, endpoint);
-      try { localStorage.removeItem(this.notifyKey); } catch { /* no storage */ }
-      this.renderStatus();
+      if (endpoint) {
+        const seats = this.allSavedSeats();
+        if (this.room && this.seat) await unsubscribeSeat(PLAY_ENDPOINT, this.room, this.seat, endpoint);
+        await Promise.allSettled(seats.filter(s => s.room !== this.room)
+          .map(s => unsubscribeSeat(PLAY_ENDPOINT, s.room, s.seat, endpoint!)));
+      }
+      clearBrowserNotifyEndpoint();
+      this.updateNotifyUi();
       this.openNotificationsSheet({ browser: t("app:play.notifyBrowserOffDone") });
     } catch (e) {
       const out = document.getElementById("notify-result");
@@ -733,9 +866,12 @@ class PlayApp {
     };
     say(t("app:play.notifyTesting"));
     try {
-      await this.registerDevice();
+      const sub = await this.ensureBrowserSubscription();
+      const okSeats = await this.syncBrowserPushAll(sub);
+      const target = okSeats[0];
+      if (!target) return say(t("app:play.notifyTestNoGames"));
       const arrived = nextPush(15000);
-      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat, "web");
+      const sent = await testPushSeat(PLAY_ENDPOINT, target.room, target.seat, "web");
       if (!sent.length) return say(t("app:play.notifyTestNoPhone"));
       if (sent.every(x => x.status < 200 || x.status >= 300)) {
         const detail = sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : escapeHtml(x.error ?? "?")}`).join(", ");

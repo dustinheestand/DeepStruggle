@@ -685,23 +685,26 @@ web/ui/
      (open behind something: a background tab, a locked phone) or red (not connected), from each
      socket's `visible` (`OnlineGame.setVisible`, on `visibilitychange`). Each tap (`pointerdown`)
      sends a content-free `activity`, at most every 2 s, which the other page shows as a pulse.
-   - **Turn notifications (ntfy & Web Push)**: the page is installable (`public/manifest.webmanifest`, no
-     `start_url`, so a Home Screen app opens the seat it was added from; `public/sw.js` shows a push
-     and opens its seat; its small icon is `badge-96.png`, white on clear, since Android draws a
-     badge from its alpha alone and an opaque icon shows as a white square). Tapping the bell in the
-     status line opens a unified Notifications sheet offering both:
-     - **ntfy app** (`setNtfySeat`, relay's `/ntfy`): generates a private 128-bit topic (`ts-...`,
-       kept in `ts.play.ntfy.draft` across app switches and saved per device in `ts.play.ntfy` once
-       confirmed), links `ntfy://ntfy.sh/<topic>` to subscribe in the native `ntfy` app, tests via
-       `testPushSeat(..., "ntfy")`, and auto-registers the saved topic on every game opened on this
-       device (`refreshNotifications`). Works reliably on Android while locked.
-     - **Browser notifications (Web Push)** (`registerDevice`: `pushKey`, `subscribeSeat`,
-       `unsubscribeSeat`): shows as on only when this device's `Notification.permission` is
-       `granted` *and* it subscribed for the game (a flag set in an Android browser tab says nothing
-       of the installed app, whose permission Android keeps apart), re-registers on open
-       (`refreshNotifications`), offers *Send a test* (`testPushSeat(..., "web")`, reporting where a
-       push stops -- the relay has no device, the push service refused it, it never reached the
-       service worker, or the device hides it) and *Turn off* (`/push-remove`).
+   - **Turn notifications (global per device: ntfy & Web Push)**: the page is installable
+     (`public/manifest.webmanifest`, no `start_url`, so a Home Screen app opens the seat it was
+     added from; `public/sw.js` shows a push and opens its seat; its small icon is `badge-96.png`,
+     white on clear, since Android draws a badge from its alpha alone and an opaque icon shows as a
+     white square). Notification settings are **global on this device** — configured from the
+     *Notifications* section on the start screen or via the 🔔 shortcut in any game's status bar,
+     automatically synced across every seat in `ts.play.games` whenever changed, and auto-registered
+     on every game opened (`refreshNotifications`):
+     - **ntfy app** (`setNtfySeat`, relay's `/ntfy`): one private 128-bit topic (`ts-...`, kept in
+       `ts.play.ntfy.draft` across app switches and saved globally in `ts.play.ntfy`) shared by all
+       games on this device, linking `ntfy://ntfy.sh/<topic>` to subscribe in the native `ntfy` app
+       and testing via `testPushSeat(..., "ntfy")` (or directly to `ntfy.sh` if no games exist yet).
+       Works reliably on Android while locked.
+     - **Browser notifications (Web Push)** (`ensureBrowserSubscription`, `subscribeSeat`,
+       `unsubscribeSeat`): stored globally in `ts.play.notify.browser` (migrating any legacy
+       per-room `ts.play.notify.<room>` key), showing as on only when `Notification.permission` is
+       `granted` *and* enabled globally (a flag set in an Android browser tab says nothing of the
+       installed app, whose permission Android keeps apart), offering *Send a test*
+       (`testPushSeat(..., "web")`, reporting where a push stops) and *Turn off* (`/push-remove`
+       across all saved games).
      The last batch of a send carries `next` (`OnlineHost.next`: who moves now, and the mover's last
      play as the next player's view reads it -- a face-down headline stays face down); the relay
      pushes to that seat's Web Push targets and/or `ntfy` topic unless one of its pages is visible
