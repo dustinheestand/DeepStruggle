@@ -26,9 +26,15 @@ import { GameState, MicroAction, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
-import { OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, subscribeSeat, testPushSeat, webSocketConnect } from "../game/online";
-import { RoomSnapshot, Seat, otherSeat } from "../game/online_protocol";
-import { applyWireSteps, sessionSteps, startOnlineGame } from "../game/online_session";
+import {
+  OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setNtfySeat, subscribeSeat, testPushSeat,
+  unsubscribeSeat, webSocketConnect,
+} from "../game/online";
+import { RoomSnapshot, Seat, WireStep, otherSeat } from "../game/online_protocol";
+import {
+  applyWireSteps, isSimultaneousHeadline, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
+  viewForSimultaneousHeadline,
+} from "../game/online_session";
 import { PLAY_ENDPOINT } from "../build_info";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { escapeHtml } from "../html";
@@ -63,6 +69,23 @@ function deciderOf(s: GameState): Seat | null {
 }
 
 const GAMES_KEY = "ts.play.games";
+const NTFY_KEY = "ts.play.ntfy";
+const NTFY_DRAFT_KEY = "ts.play.ntfy.draft";
+const NTFY_TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Extract an ntfy.sh topic from a bare topic or an ntfy.sh / ntfy:// URL, or null if invalid. */
+function parseNtfyTopic(raw: string): string | null {
+  let s = raw.trim();
+  s = s.replace(/^(?:https?|ntfy):\/\/ntfy\.sh\//i, "").replace(/\/+$/, "");
+  return NTFY_TOPIC_RE.test(s) ? s : null;
+}
+
+/** A random private ntfy topic (128 bits of entropy, safe to subscribe on ntfy.sh). */
+function randomNtfyTopic(): string {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  const tok = btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `ts-${tok}`;
+}
 
 interface SavedSeat {
   room: string;
@@ -130,6 +153,10 @@ class PlayApp {
   private invited = false;
   /** Steps sent, or that must be: the ones before it cannot be taken back. */
   private committed = 0;
+  /** Simultaneous headline chosen on this device, waiting for Send (take-back until sent). */
+  private pendingHeadline: { at: number; step: WireStep } | null = null;
+  /** The last headline status drawn, so a change from the relay forces a redraw. */
+  private lastHeadlineKey = "";
   private tab: Tab = "board";
   private region: string | null = null;
   private expanded = new Set<number>();
@@ -348,8 +375,14 @@ class PlayApp {
       return { html: winner ? t("app:play.gameWon", { side: `<span class="${sideCls(winner)}">${sideName(winner)}</span>`, turn: s.turn })
         : t("app:play.gameDrawn"), mine: false, over: true };
     }
-    const round = s.current_phase_name === "HEADLINE" ? t("app:play.headline") : s.current_phase_name === "SETUP" ? t("app:play.setup") : arText(s);
-    const d = deciderOf(s);
+    const isDiscard = s.decision_context.resolving_card === e.layout.card_ids.EAGLE_BEAR_LANDED_DISCARD;
+    const round = s.current_phase_name === "HEADLINE" ? t("app:play.headline")
+      : s.current_phase_name === "SETUP" ? t("app:play.setup")
+      : isDiscard ? t("app:play.turnEnd")
+      : arText(s);
+    const sim = isSimultaneousHeadline(s);
+    const picked = sim && snap.headline?.at === snap.steps.length && !!snap.headline.mine;
+    const d = sim ? (picked ? otherSeat(snap.side) : snap.side) : deciderOf(s);
     const mine = d === snap.side;
     const who = mine ? `<b>${t("app:online.yourMove")}</b>` : d ? t("app:online.theirMove", { side: sideName(d) }) : "";
     return { html: `T${s.turn} ${round} · ${vpText} · ${who}`, mine, over: false };
@@ -383,6 +416,7 @@ class PlayApp {
         startOnlineGame(s, seed);
         this.boardDirty = true;
         this.committed = 0;
+        this.pendingHeadline = null;
         queueMicrotask(() => {
           this.rememberGame();
           this.refreshNotifications();
@@ -400,11 +434,13 @@ class PlayApp {
       // Presence and the connection redraw the status line only: a redraw of the board under a
       // finger would swallow the tap.
       changed: () => {
-        // A game abandoned or resigned changes the bar and the tabs too.
+        // A game abandoned or resigned, or a simultaneous headline update, changes the bar and board too.
         const ended = !!this.online?.abandoned;
-        if (this.full && !this.boardDirty && ended === this.ended) this.renderStatus();
+        const hlKey = this.headlineKey();
+        if (this.full && !this.boardDirty && ended === this.ended && hlKey === this.lastHeadlineKey) this.renderStatus();
         else this.update(false);
         this.ended = ended;
+        this.lastHeadlineKey = hlKey;
       },
       pushable: () => this.committed,
       next: () => this.nextToMove(),
@@ -429,15 +465,26 @@ class PlayApp {
     document.addEventListener("pointerdown", () => this.online?.activity(), { passive: true });
   }
 
+  private headlineKey(): string {
+    const h = this.online?.headline;
+    return h ? `${h.at}:${h.mine?.join(",") ?? ""}:${h.otherPicked ? 1 : 0}` : "";
+  }
+
   /** Who moves after what is being sent, and this side's last play as the other side may read it. */
   private nextToMove(): { side: Seat; note: string } | null {
     const me = this.me;
     if (!me) return null;
+    if (this.pendingHeadline?.at === this.session.steps.length) return null;
     const full = this.session.state();
+    if (isSimultaneousHeadline(full)) {
+      const otherPicked = this.online?.headline?.at === this.session.steps.length && this.online.headline.otherPicked;
+      if (otherPicked) return null;
+      return { side: otherSeat(me), note: `Turn ${full.turn} Headline` };
+    }
     const d = deciderOf(full);
     if (!d || d === me) return null;
     const entries = groupLog(redactState(full, d).action_logs || []);
-    const mine = [...entries].reverse().find(e => e.player === me);
+    const mine = [...entries].reverse().find(e => e.player === me || (e.phase === "HEADLINE" && e.player === "SYSTEM"));
     return { side: d, note: mine ? renderEnglish(mine.title) : "" };
   }
 
@@ -453,7 +500,27 @@ class PlayApp {
     return `ts.play.notify.${this.room}`;
   }
 
-  private notifyState(): "on" | "ask" | "install" | "blocked" | "none" {
+  /** This device's saved ntfy topic (shared across games), or empty when off. */
+  private ntfyTopic(): string {
+    try { return parseNtfyTopic(localStorage.getItem(NTFY_KEY) ?? "") ?? ""; } catch { return ""; }
+  }
+
+  /** Topic to pre-fill in the Notifications sheet: saved topic, draft across app switch, or fresh random. */
+  private ntfyDraftTopic(): string {
+    const saved = this.ntfyTopic();
+    if (saved) return saved;
+    try {
+      const draft = parseNtfyTopic(localStorage.getItem(NTFY_DRAFT_KEY) ?? "");
+      if (draft) return draft;
+      const fresh = randomNtfyTopic();
+      localStorage.setItem(NTFY_DRAFT_KEY, fresh);
+      return fresh;
+    } catch {
+      return randomNtfyTopic();
+    }
+  }
+
+  private browserNotifyState(): "on" | "ask" | "install" | "blocked" | "none" {
     if (!this.online || !this.me || this.online.abandoned) return "none";
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
     const standalone = (navigator as unknown as { standalone?: boolean }).standalone === true ||
@@ -466,6 +533,14 @@ class PlayApp {
     // On only with both: the flag alone outlives a permission taken away, and a flag set in a
     // browser tab says nothing of the installed Android app, whose permission Android keeps apart.
     return stored && permission === "granted" ? "on" : "ask";
+  }
+
+  private notifyState(): "on" | "ask" | "blocked" | "none" {
+    if (!this.online || !this.me || this.online.abandoned || !PLAY_ENDPOINT) return "none";
+    const b = this.browserNotifyState();
+    if (this.ntfyTopic() || b === "on") return "on";
+    if (b === "blocked") return "blocked";
+    return "ask";
   }
 
   /** Give the relay this device's push subscription for this seat (made now if there is none, or
@@ -488,39 +563,167 @@ class PlayApp {
   }
 
   /** On opening a game whose notifications are on: register again, quietly. A browser may replace
-   *  its subscription, and the relay drops one its push service calls gone. */
+   *  its subscription, the relay drops one its push service calls gone, and a saved ntfy topic
+   *  applies to every game opened on this device. */
   private refreshNotifications() {
-    if (this.notifyState() !== "on") return;
-    this.registerDevice().catch(e => console.warn("notifications:", e));
+    if (this.browserNotifyState() === "on") {
+      this.registerDevice().catch(e => console.warn("notifications:", e));
+    }
+    const topic = this.ntfyTopic();
+    if (topic && PLAY_ENDPOINT && this.room && this.seat) {
+      setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic, url: location.href }).catch(e => console.warn("ntfy:", e));
+    }
   }
 
-  private async enableNotifications() {
-    const state = this.notifyState();
-    if (state === "install") {
-      this.sheet(`<h2>${t("app:play.notifyTitle")}</h2><p>${t("app:play.notifyInstall")}</p>`);
-      return;
+  /** Open the Notifications sheet: ntfy app (reliable on Android) and Browser Web Push. */
+  private openNotificationsSheet(note?: { ntfy?: string; browser?: string }) {
+    if (this.notifyState() === "none") return;
+    const activeNtfy = this.ntfyTopic();
+    const topic = activeNtfy || this.ntfyDraftTopic();
+    const b = this.browserNotifyState();
+    const ua = navigator.userAgent;
+    const how = /iPhone|iPad|iPod/.test(ua) ? t("app:play.unblock.ios")
+      : /Android/.test(ua) ? t("app:play.unblock.android") : t("app:play.unblock.desktop");
+    const browserHtml = b === "on"
+      ? `<p>${t("app:play.notifyOnSheet")}</p>
+         <div class="play-row">
+           <button class="btn btn-secondary" data-notify-test>${t("app:play.notifyTest")}</button>
+           <button class="btn btn-secondary" data-notify-off>${t("app:play.notifyBrowserOff")}</button>
+         </div>
+         <p id="notify-result" class="notify-result">${note?.browser ? escapeHtml(note.browser) : ""}</p>`
+      : b === "ask"
+      ? `<button class="btn btn-secondary" data-notify-browser>${t("app:play.notifyBrowserEnable")}</button>
+         <p id="notify-result" class="notify-result">${note?.browser ? escapeHtml(note.browser) : ""}</p>`
+      : b === "install"
+      ? `<p>${t("app:play.notifyInstall")}</p>`
+      : b === "blocked"
+      ? `<p>${t("app:play.notifyBlocked")}</p><p>${how}</p>`
+      : `<p class="play-dim">${t("app:play.notifyBrowserNone")}</p>`;
+    this.sheet(`<h2>${t("app:play.notifyTitle")}</h2>
+      <h3>${t("app:play.ntfyTitle")}</h3>
+      <p class="play-dim">${t("app:play.ntfyIntro")}</p>
+      <input id="ntfy-topic" class="invite-link ntfy-input" autocomplete="off" spellcheck="false"
+        value="${escapeHtml(topic)}" placeholder="${escapeHtml(t("app:play.ntfyPlaceholder"))}">
+      <div class="ntfy-actions">
+        <a class="btn btn-secondary" data-ntfy-open href="ntfy://ntfy.sh/${encodeURIComponent(topic)}">${t("app:play.ntfyOpen")}</a>
+        <button class="btn btn-secondary" data-ntfy-copy>${t("app:play.ntfyCopy")}</button>
+        <button class="btn btn-primary" data-ntfy-save>${t("app:play.ntfySave")}</button>
+        ${activeNtfy ? `<button class="btn btn-secondary" data-ntfy-off>${t("app:play.ntfyOff")}</button>` : ""}
+      </div>
+      <p id="ntfy-result" class="notify-result">${note?.ntfy ? escapeHtml(note.ntfy) : ""}</p>
+      <hr class="sheet-sep">
+      <h3>${t("app:play.notifyBrowserTitle")}</h3>
+      ${browserHtml}`);
+    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
+    const open = document.querySelector<HTMLAnchorElement>("[data-ntfy-open]");
+    input?.addEventListener("input", () => {
+      const parsed = parseNtfyTopic(input.value);
+      if (parsed) {
+        try { localStorage.setItem(NTFY_DRAFT_KEY, parsed); } catch { /* no storage */ }
+        if (open) open.href = `ntfy://ntfy.sh/${encodeURIComponent(parsed)}`;
+      }
+    });
+  }
+
+  private async saveNtfy() {
+    const say = (text: string) => {
+      const out = document.getElementById("ntfy-result");
+      if (out) out.textContent = text;
+    };
+    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
+    const topic = parseNtfyTopic(input?.value ?? "");
+    if (!topic) return say(t("app:play.ntfyBadTopic"));
+    if (input) input.value = topic;
+    say(t("app:play.ntfySaving"));
+    try {
+      await setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic, url: location.href });
+      try {
+        localStorage.setItem(NTFY_KEY, topic);
+        localStorage.removeItem(NTFY_DRAFT_KEY);
+      } catch { /* no storage */ }
+      this.renderStatus();
+      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat, "ntfy");
+      if (sent.some(x => x.status >= 200 && x.status < 300)) {
+        this.openNotificationsSheet({ ntfy: t("app:play.ntfySent") });
+      } else {
+        const detail = sent.length
+          ? sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : (x.error ?? "?")}`).join(", ")
+          : "no response";
+        this.openNotificationsSheet({ ntfy: t("app:play.ntfyRefused", { detail }) });
+      }
+    } catch (e) {
+      say(t("app:play.ntfyFailed", { error: e instanceof Error ? e.message : String(e) }));
     }
-    if (state === "blocked") return this.notifyBlocked();
-    if (state === "on") return this.notifyOnSheet();
-    if (state !== "ask") return;
+  }
+
+  private async disableNtfy() {
+    const prev = this.ntfyTopic();
+    try {
+      await setNtfySeat(PLAY_ENDPOINT, this.room, this.seat, { topic: "", url: "" });
+      try {
+        localStorage.removeItem(NTFY_KEY);
+        if (prev) localStorage.setItem(NTFY_DRAFT_KEY, prev);
+      } catch { /* no storage */ }
+      this.renderStatus();
+      this.openNotificationsSheet({ ntfy: t("app:play.ntfyOffDone") });
+    } catch (e) {
+      const out = document.getElementById("ntfy-result");
+      if (out) out.textContent = t("app:play.ntfyFailed", { error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  private async copyNtfy(btn: HTMLElement) {
+    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
+    const text = parseNtfyTopic(input?.value ?? "") ?? (input?.value.trim() ?? "");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      input?.select();
+      document.execCommand("copy");
+    }
+    btn.textContent = t("app:online.copied");
+  }
+
+  private async enableBrowserNotifications() {
+    if (this.browserNotifyState() !== "ask") return this.openNotificationsSheet();
     try {
       const answer = await Notification.requestPermission();
-      // Denied -- or never asked (Chrome blocks a prompt it judges unwanted, quietly): only the
-      // device's settings can change it now, so say where.
-      if (answer !== "granted") return this.notifyBlocked();
+      if (answer !== "granted") {
+        this.renderStatus();
+        this.openNotificationsSheet();
+        return;
+      }
       await this.registerDevice();
-      this.toast(t("app:play.notifyOn"));
+      this.renderStatus();
+      this.openNotificationsSheet({ browser: t("app:play.notifyOn") });
     } catch (e) {
-      this.toast(t("app:play.notifyFailed", { error: e instanceof Error ? e.message : String(e) }), 6000);
+      const out = document.getElementById("notify-result");
+      const msg = t("app:play.notifyFailed", { error: e instanceof Error ? e.message : String(e) });
+      if (out) out.textContent = msg;
+      else this.toast(msg, 6000);
     }
-    this.renderStatus();
   }
 
-  /** Notifications are on: a test that says where a push stops on its way to this device. */
-  private notifyOnSheet() {
-    this.sheet(`<h2>${t("app:play.notifyTitle")}</h2><p>${t("app:play.notifyOnSheet")}</p>
-      <button class="btn btn-primary" data-notify-test>${t("app:play.notifyTest")}</button>
-      <p id="notify-result" class="notify-result"></p>`);
+  private async disableBrowserNotifications() {
+    let endpoint: string | null = null;
+    try { endpoint = localStorage.getItem(this.notifyKey); } catch { /* no storage */ }
+    if (!endpoint && "serviceWorker" in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        endpoint = sub?.endpoint ?? null;
+      } catch { /* ignore */ }
+    }
+    try {
+      if (endpoint) await unsubscribeSeat(PLAY_ENDPOINT, this.room, this.seat, endpoint);
+      try { localStorage.removeItem(this.notifyKey); } catch { /* no storage */ }
+      this.renderStatus();
+      this.openNotificationsSheet({ browser: t("app:play.notifyBrowserOffDone") });
+    } catch (e) {
+      const out = document.getElementById("notify-result");
+      if (out) out.textContent = t("app:play.notifyFailed", { error: e instanceof Error ? e.message : String(e) });
+    }
   }
 
   private async testNotifications() {
@@ -532,9 +735,9 @@ class PlayApp {
     try {
       await this.registerDevice();
       const arrived = nextPush(15000);
-      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat);
+      const sent = await testPushSeat(PLAY_ENDPOINT, this.room, this.seat, "web");
       if (!sent.length) return say(t("app:play.notifyTestNoPhone"));
-      if (sent.every(x => x.status !== 201)) {
+      if (sent.every(x => x.status < 200 || x.status >= 300)) {
         const detail = sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : escapeHtml(x.error ?? "?")}`).join(", ");
         return say(t("app:play.notifyTestRefused", { detail }));
       }
@@ -544,15 +747,6 @@ class PlayApp {
     } catch (e) {
       say(t("app:play.notifyFailed", { error: escapeHtml(e instanceof Error ? e.message : String(e)) }));
     }
-  }
-
-  /** Notifications are off for this site: where this device turns them back on. */
-  private notifyBlocked() {
-    const ua = navigator.userAgent;
-    const how = /iPhone|iPad|iPod/.test(ua) ? t("app:play.unblock.ios")
-      : /Android/.test(ua) ? t("app:play.unblock.android") : t("app:play.unblock.desktop");
-    this.sheet(`<h2>${t("app:play.notifyTitle")}</h2><p>${t("app:play.notifyBlocked")}</p><p>${how}</p>`);
-    this.renderStatus();
   }
 
   // ---- your games -------------------------------------------------------------------------------
@@ -572,10 +766,25 @@ class PlayApp {
     return this.online?.side ?? null;
   }
 
+  /** Online, in a simultaneous headline (neither side holds Space Race box 4 alone). */
+  private simHeadline(): boolean {
+    return !!this.online && !this.practice && !!this.full && isSimultaneousHeadline(this.full);
+  }
+
+  /** This seat's chosen simultaneous headline at the current step (pending Send or already on the relay). */
+  private myHeadlinePick(): WireStep | null {
+    if (!this.simHeadline()) return null;
+    const at = this.session.steps.length;
+    if (this.pendingHeadline?.at === at) return this.pendingHeadline.step;
+    if (this.online?.headline?.at === at && this.online.headline.mine) return this.online.headline.mine;
+    return null;
+  }
+
   private canMove(): boolean {
     if (this.practice) return true;
     const g = this.online;
     if (!g || g.seed === null || g.status === "desync" || g.abandoned || !this.full) return false;
+    if (isSimultaneousHeadline(this.full)) return !this.myHeadlinePick();
     return deciderOf(this.full) === g.side;
   }
 
@@ -588,6 +797,19 @@ class PlayApp {
   private act(action: MicroAction) {
     if (!this.canMove() || !this.full) return;
     const a: MicroAction = { ...action, secondary_id: action.secondary_id ?? 0 };
+    if (this.simHeadline() && this.me) {
+      const why = validateSimultaneousHeadline(this.engine, this.full, this.me, a);
+      if (why) {
+        this.toast(why);
+        return;
+      }
+      this.pendingHeadline = {
+        at: this.session.steps.length,
+        step: [a.decision_type, a.primary_id, a.secondary_id ?? 0, a.flags ?? 0],
+      };
+      this.update(false);
+      return;
+    }
     const how = { source: "human" as const, analysis: false };
     const side = this.viewSide;
     const before = redactState(this.full, side).card_locations;
@@ -656,10 +878,17 @@ class PlayApp {
   }
 
   private pending(): number {
-    return this.practice ? 0 : this.session.steps.length - this.committed;
+    if (this.practice) return 0;
+    const hl = this.pendingHeadline?.at === this.session.steps.length ? 1 : 0;
+    return (this.session.steps.length - this.committed) + hl;
   }
 
   private undo() {
+    if (this.pendingHeadline && this.pendingHeadline.at === this.session.steps.length) {
+      this.pendingHeadline = null;
+      this.update(false);
+      return;
+    }
     if (this.practice ? this.session.canUndo : this.pending() > 0) {
       this.session.undo(false);
       this.update();
@@ -667,7 +896,20 @@ class PlayApp {
   }
 
   private send() {
-    this.committed = this.session.steps.length;
+    const at = this.session.steps.length;
+    const ph = this.pendingHeadline?.at === at ? this.pendingHeadline : null;
+    this.committed = at;
+    if (ph && this.me) {
+      // Push any preceding steps (e.g., end of Setup) first without a duplicate push, then commit the headline.
+      this.online?.push();
+      this.pendingHeadline = null;
+      const other = otherSeat(this.me);
+      const otherPicked = this.online?.headline?.at === at && this.online.headline.otherPicked;
+      const next = otherPicked ? undefined : { side: other, note: `${this.me} chose a headline` };
+      this.online?.sendHeadline(at, ph.step, next);
+      this.update(false);
+      return;
+    }
     this.update();
   }
 
@@ -679,12 +921,19 @@ class PlayApp {
       this.renderStatus();
       return;
     }
+    if (this.pendingHeadline && this.pendingHeadline.at !== this.session.steps.length) {
+      this.pendingHeadline = null;
+    }
     const full = this.session.state();
     this.full = full;
     this.boardDirty = false;
+    this.lastHeadlineKey = this.headlineKey();
     if (this.me) this.viewSide = this.me;
     else this.viewSide = deciderOf(full) ?? this.viewSide;
-    const shown = redactState(full, this.viewSide);
+    let shown = redactState(full, this.viewSide);
+    if (this.online && this.me && isSimultaneousHeadline(full)) {
+      shown = viewForSimultaneousHeadline(this.engine, full, shown, this.me, !!this.myHeadlinePick());
+    }
     shown.last_turn = lastTurnOf(this.session.start, this.session.steps, otherSeat(this.viewSide));
     this.shown = shown;
     try {
@@ -717,13 +966,23 @@ class PlayApp {
     const s = this.shown!;
     const vp = s.victory_points;
     const vpText = vp === 0 ? t("app:play.vpEven") : `${Math.abs(vp)} ${sideName(vp > 0 ? "US" : "USSR")}`;
-    const round = s.current_phase_name === "HEADLINE" ? t("app:play.headline")
-      : s.current_phase_name === "SETUP" ? t("app:play.setup") : arText(s);
-    const phasing = s.phasing_player === "US" || s.phasing_player === "USSR" ? s.phasing_player : "";
+    const isDiscard = s.decision_context.resolving_card === this.engine.layout.card_ids.EAGLE_BEAR_LANDED_DISCARD;
+    const round = s.current_phase_name === "GAME_OVER" ? t("app:play.gameOver")
+      : s.current_phase_name === "HEADLINE" ? t("app:play.headline")
+      : s.current_phase_name === "SETUP" ? t("app:play.setup")
+      : isDiscard ? t("app:play.turnEnd")
+      : arText(s);
+    // In SETUP `phasing_player` stays USSR while US places; during HEADLINE selection
+    // (`headline_stage === 0`) neither side is phasing; during turn-end discard `phasing_player`
+    // is the rolled-over USSR.
+    const side: Seat | "" = s.current_phase_name === "GAME_OVER" ? ""
+      : s.current_phase_name === "SETUP" || isDiscard ? (deciderOf(s) ?? "")
+      : s.current_phase_name === "HEADLINE" && s.headline_stage === 0 ? ""
+      : (s.phasing_player === "US" || s.phasing_player === "USSR" ? s.phasing_player : "");
     const china = s.china_card;
     document.getElementById("play-tracks")!.innerHTML = `
       <div class="trk-row">
-        <span class="trk"><b>T${s.turn}</b> ${round}${phasing ? ` <span class="${sideCls(phasing)}">${sideName(phasing)}</span>` : ""}</span>
+        <span class="trk"><b>T${s.turn}</b> ${round}${side ? ` <span class="${sideCls(side)}">${sideName(side)}</span>` : ""}</span>
         <span class="trk defcon defcon-${s.defcon}">DEFCON <b>${s.defcon}</b></span>
         <span class="trk ${vp > 0 ? "us" : vp < 0 ? "ussr" : ""}">VP <b>${escapeHtml(vpText)}</b></span>
       </div>
@@ -732,6 +991,12 @@ class PlayApp {
         <span class="trk">${t("app:play.space")} <span class="us">${s.space.US}</span>/<span class="ussr">${s.space.USSR}</span></span>
         <span class="trk">${t("app:play.china")} <span class="${sideCls(china.holder)}">${sideName(china.holder)}</span>${china.playable ? "" : ` <span class="play-dim">${t("app:play.faceDown")}</span>`}</span>
       </div>`;
+  }
+
+  private headlineCardHtml(step: WireStep): string {
+    const id = step[1];
+    const meta = CARD.get(id);
+    return meta ? cardSpan(id, cardName(id, meta.name)) : escapeHtml(t("hud:pass.default"));
   }
 
   private renderStatus() {
@@ -761,7 +1026,19 @@ class PlayApp {
       } else if (g.abandoned) parts.push(`<b>${t("app:play.abandonedBy", { side: sideName(g.abandoned.by) })}</b>`);
       else if (this.full && g.side && g.seed !== null) {
         if (this.full.is_terminal) parts.push(t("app:online.over"));
-        else {
+        else if (isSimultaneousHeadline(this.full)) {
+          const them = otherSeat(g.side);
+          const picked = this.myHeadlinePick();
+          const otherPicked = g.headline?.at === this.session.steps.length && g.headline.otherPicked;
+          if (!picked) {
+            mine = true;
+            if (otherPicked) parts.push(t("app:online.headlineReady", { side: sideName(them) }));
+            parts.push(`<b>${t("app:online.yourMove")}</b>`);
+          } else {
+            if (!this.pendingHeadline) parts.push(t("app:online.headlineChosen", { card: this.headlineCardHtml(picked) }));
+            parts.push(t("app:online.theirMove", { side: sideName(them) }));
+          }
+        } else {
           const d = deciderOf(this.full);
           mine = d === g.side;
           if (mine) parts.push(`<b>${t("app:online.yourMove")}</b>`);
@@ -772,7 +1049,7 @@ class PlayApp {
       el.dataset.status = g.status;
     }
     const bell = this.notifyState();
-    if (bell === "ask" || bell === "install") text += ` <button class="btn btn-bell" data-notify>${t("app:play.notify")}</button>`;
+    if (bell === "ask") text += ` <button class="btn btn-bell" data-notify>${t("app:play.notify")}</button>`;
     else if (bell === "blocked") text += ` <button class="btn btn-bell" data-notify title="${escapeHtml(t("app:play.notifyBlocked"))}">🔕</button>`;
     else if (bell === "on") text += ` <button class="btn btn-bell btn-bell-on" data-notify title="${escapeHtml(t("app:play.notifyOn"))}">🔔</button>`;
     // The bar is hidden: its way back is up here too, so it never depends on the screen's foot.
@@ -1313,7 +1590,18 @@ class PlayApp {
   private renderDecision() {
     const s = this.shown!;
     const L = this.engine.layout;
-    this.hud.render(s);
+    const ph = this.pendingHeadline?.at === this.session.steps.length ? this.pendingHeadline : null;
+    if (ph) {
+      const badge = document.getElementById("decision-type-badge");
+      if (badge) {
+        badge.textContent = t("app:play.headline");
+        badge.className = `badge badge-${sideCls(this.viewSide)}`;
+      }
+      document.getElementById("decision-body")!.innerHTML =
+        `<div class="decision-prompt" style="font-size: 13px; line-height: 1.4;">${t("app:online.headlineChosen", { card: this.headlineCardHtml(ph.step) })}</div>`;
+    } else {
+      this.hud.render(s);
+    }
     const cards = document.getElementById("play-decision-cards")!;
     const mine = this.canMove();
     const ctx = s.decision_context;
@@ -1334,7 +1622,7 @@ class PlayApp {
       html += `<button class="btn btn-secondary" data-undo>${t("app:play.undo")}</button>`;
     } else if (pending > 0) {
       html += `<button class="btn btn-secondary" data-undo>${t("app:play.undo")}</button>`;
-      if (!mine || s.is_terminal) html += `<button class="btn btn-primary" data-send>${t("app:play.send")}</button>`;
+      if (!mine || s.is_terminal || this.simHeadline()) html += `<button class="btn btn-primary" data-send>${t("app:play.send")}</button>`;
     }
     commit.innerHTML = html;
     const bar = document.getElementById("play-decision")!;
@@ -1497,8 +1785,14 @@ class PlayApp {
         this.renderMain();
         return;
       }
-      if (el.closest("[data-notify]")) return void this.enableNotifications();
+      if (el.closest("[data-notify]")) return this.openNotificationsSheet();
+      if (el.closest("[data-notify-browser]")) return void this.enableBrowserNotifications();
+      if (el.closest("[data-notify-off]")) return void this.disableBrowserNotifications();
       if (el.closest("[data-notify-test]")) return void this.testNotifications();
+      if (el.closest("[data-ntfy-save]")) return void this.saveNtfy();
+      if (el.closest("[data-ntfy-off]")) return void this.disableNtfy();
+      const copyNtfyBtn = el.closest<HTMLElement>("[data-ntfy-copy]");
+      if (copyNtfyBtn) return void this.copyNtfy(copyNtfyBtn);
       if (el.closest("[data-close-sheet]")) return this.closeSheet();
       if (el.closest("[data-space]")) return this.showSpace();
       const effect = el.closest<HTMLElement>("[data-effect]");

@@ -6,8 +6,10 @@
  *   GET  /rooms/<room>?seat=<secret>                   -> the game so far (RoomSnapshot)
  *   GET  /rooms/<room>/ws?seat=<secret>  (WebSocket)   -> the live game (online_protocol.ts)
  *   POST /rooms/<room>/push?seat=<secret> {subscription, url} -> tell this phone when it is the seat's move
- *   POST /rooms/<room>/push-test?seat=<secret>        -> push to the seat's phones now; what each push
- *                                                         service said (PushTestResponse)
+ *   POST /rooms/<room>/push-remove?seat=<secret> {endpoint}   -> stop telling this browser endpoint
+ *   POST /rooms/<room>/ntfy?seat=<secret> {topic, url}        -> tell this ntfy topic when it is the seat's move (empty topic clears)
+ *   POST /rooms/<room>/push-test?seat=<secret> {channel?}     -> push to the seat's targets now; what each
+ *                                                                service said (PushTestResponse)
  *   POST /rooms/<room>/abandon?seat=<secret> {forfeit?} -> give the game up: abandon it (both lists
  *                                                         drop it) or resign it (the other side wins)
  *   POST /rooms/<room>/rewind?seat=<secret> {to, from} -> take the game back to its first `to` steps
@@ -16,26 +18,36 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import {
-  AbandonRequest, CreateRoomRequest, RewindRequest, CreateRoomResponse, NextToMove, PushKeyResponse, PushPayload, PushTestResponse, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest,
+  AbandonRequest, CreateRoomRequest, CreateRoomResponse, NextToMove, NtfyRequest, PushKeyResponse, PushPayload, PushTestRequest,
+  PushTestResponse, RewindRequest, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
-  RoomData, addPushTarget, applyMove, inFrontOf, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, snapshot,
-  syncMessage,
+  NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf, parseClientMessage, presenceOf,
+  removePushTarget, rewindRoom, seatOf, setNtfyTarget, snapshot, syncMessage,
 } from "./room";
-import { isPushEndpoint, isSubscription, sendPush } from "./push";
+import { DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, sendNtfy, sendPush } from "./push";
 
 export interface Env {
   ROOMS: DurableObjectNamespace<Room>;
   /** Comma-separated origins the page is served from; unset or "*": any. */
   ALLOWED_ORIGINS?: string;
   /** VAPID (RFC 8292): the public key (uncompressed point, base64url), its private JWK (a secret),
-   *  and the contact the push services are given. Without them no push is sent. */
+   *  and the contact the push services are given. Without them no Web Push is sent. */
   VAPID_PUBLIC?: string;
   VAPID_PRIVATE_JWK?: string;
   VAPID_SUBJECT?: string;
+  /** Optional ntfy server origin (default: https://ntfy.sh; set "off" to disable ntfy). */
+  NTFY_ORIGIN?: string;
   /** The password for making rooms (a secret): unset, anyone may make one. Joining and playing a
    *  room need only its seat's link. */
   CREATE_PASSWORD?: string;
+}
+
+function ntfyOrigin(env: Env): string | null {
+  const raw = env.NTFY_ORIGIN?.trim();
+  if (raw === undefined) return DEFAULT_NTFY_ORIGIN;
+  if (!raw || raw.toLowerCase() === "off") return null;
+  return raw.replace(/\/+$/, "");
 }
 
 /** `a === b`, in time that does not depend on where they differ. */
@@ -121,7 +133,7 @@ export default {
       return json(reply, 200, origin);
     }
 
-    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-test|\/abandon|\/rewind)?$/);
+    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-remove|\/push-test|\/ntfy|\/abandon|\/rewind)?$/);
     if (m && ROOM_RE.test(m[1])) {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       const seat = url.searchParams.get("seat");
@@ -141,10 +153,39 @@ export default {
         const ok = await stub.subscribe(seat, { subscription: body.subscription, url: body.url });
         return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
       }
+      if (m[2] === "/push-remove" && req.method === "POST") {
+        if (!origin) return json({ error: "origin not allowed" }, 403, null);
+        const body = await req.json().catch(() => null) as Partial<UnsubscribeRequest> | null;
+        if (!body || typeof body.endpoint !== "string" || !body.endpoint) {
+          return json({ error: "endpoint required" }, 400, origin);
+        }
+        const ok = await stub.unsubscribe(seat, body.endpoint);
+        return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
+      }
+      if (m[2] === "/ntfy" && req.method === "POST") {
+        if (!origin) return json({ error: "origin not allowed" }, 403, null);
+        if (!ntfyOrigin(env)) return json({ error: "ntfy is disabled on this relay" }, 404, origin);
+        const body = await req.json().catch(() => null) as Partial<NtfyRequest> | null;
+        if (!body || typeof body.topic !== "string") return json({ error: "no JSON body" }, 400, origin);
+        const topic = body.topic.trim();
+        let target: NtfyTarget | null = null;
+        if (topic) {
+          if (!isNtfyTopic(topic)) return json({ error: "ntfy topic must be 1-64 letters, digits, hyphens or underscores" }, 400, origin);
+          const why = seatPageProblem(body.url, m[1], env);
+          if (why || typeof body.url !== "string") return json({ error: `not a valid page address for this room: ${why}` }, 400, origin);
+          target = { topic, url: body.url };
+        }
+        const ok = await stub.setNtfy(seat, target);
+        return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
+      }
       if (m[2] === "/push-test" && req.method === "POST") {
         if (!origin) return json({ error: "origin not allowed" }, 403, null);
-        if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return json({ error: "no push here" }, 404, origin);
-        const sent = await stub.testPush(seat);
+        const body = await req.json().catch(() => null) as PushTestRequest | null;
+        const channel = body?.channel === "web" || body?.channel === "ntfy" ? body.channel : undefined;
+        if (channel === "web" && (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK)) return json({ error: "no push here" }, 404, origin);
+        if (channel === "ntfy" && !ntfyOrigin(env)) return json({ error: "ntfy is disabled on this relay" }, 404, origin);
+        if (!channel && (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) && !ntfyOrigin(env)) return json({ error: "no push here" }, 404, origin);
+        const sent = await stub.testPush(seat, channel);
         if (!sent) return json({ error: "no such room or seat" }, 404, origin);
         const reply: PushTestResponse = { sent };
         return json(reply, 200, origin);
@@ -249,13 +290,31 @@ export class Room extends DurableObject<Env> {
     return true;
   }
 
-  /** A test push to the seat's phones, whether or not the game is in front of it (the page's
-   *  notification check): what each push service said, or null for no such seat. */
-  async testPush(secret: string | null): Promise<PushTestResponse["sent"] | null> {
+  async unsubscribe(secret: string | null, endpoint: string): Promise<boolean> {
+    const d = await this.load();
+    const side = d ? seatOf(d, secret) : null;
+    if (!d || !side) return false;
+    removePushTarget(d, side, endpoint);
+    await this.save();
+    return true;
+  }
+
+  async setNtfy(secret: string | null, target: NtfyTarget | null): Promise<boolean> {
+    const d = await this.load();
+    const side = d ? seatOf(d, secret) : null;
+    if (!d || !side) return false;
+    setNtfyTarget(d, side, target);
+    await this.save();
+    return true;
+  }
+
+  /** A test push to the seat's targets, whether or not the game is in front of it (the page's
+   *  notification check): what each service said, or null for no such seat. */
+  async testPush(secret: string | null, channel?: "web" | "ntfy"): Promise<PushTestResponse["sent"] | null> {
     const d = await this.load();
     const side = d ? seatOf(d, secret) : null;
     if (!d || !side) return null;
-    return this.tell(d, side, "Test: notifications reach this phone", true);
+    return this.tell(d, side, "Test: notifications reach this phone", true, channel);
   }
 
   /** Abandon the game, or resign it (`forfeit`): either way no more moves. A resignation is told to
@@ -359,6 +418,36 @@ export class Room extends DurableObject<Env> {
       for (const s of this.sockets()) if (s.a.side !== a.side) this.send(s.ws, { t: "activity", by: a.side });
       return;
     }
+    if (msg.t === "notify") {
+      if (!d.abandoned && msg.at === d.steps.length && msg.next.side !== a.side && (d.notifiedAt ?? -1) < msg.at) {
+        d.notifiedAt = msg.at;
+        await this.save();
+        await this.notify(d, msg.next);
+      }
+      return;
+    }
+    if (msg.t === "headline") {
+      const r = applyHeadline(d, msg, a.side);
+      if (r.kind === "stale") {
+        this.send(ws, syncMessage(d, a.side, this.seen()));
+        return;
+      }
+      if (r.kind === "bad") {
+        this.send(ws, { t: "error", why: r.why });
+        return;
+      }
+      await this.save();
+      if (r.kind === "resolved") {
+        this.broadcast(r.message);
+      } else {
+        for (const s of this.sockets()) {
+          const h = headlineFor(d, s.a.side);
+          if (h) this.send(s.ws, { t: "headline", headline: h });
+        }
+        if (r.changed && msg.next && msg.next.side !== a.side) await this.notify(d, msg.next);
+      }
+      return;
+    }
     const r = applyMove(d, msg, a.side);
     if (r.kind === "stale") {
       this.send(ws, syncMessage(d, a.side, this.seen()));
@@ -368,6 +457,7 @@ export class Room extends DurableObject<Env> {
       this.send(ws, { t: "error", why: r.why });
       return;
     }
+    if (msg.next && msg.next.side !== a.side) d.notifiedAt = d.steps.length;
     await this.save();
     this.broadcast(r.message);
     if (msg.next && msg.next.side !== a.side) await this.notify(d, msg.next);
@@ -379,46 +469,67 @@ export class Room extends DurableObject<Env> {
     await this.tell(d, next.side, next.note ? `${next.note} -- your move` : "Your move");
   }
 
-  /** Push `body` to `side`'s phones, unless it has the game in front of it (`always`: even so).
-   *  What each push service said. */
-  private async tell(d: RoomData, side: Seat, body: string, always = false): Promise<PushTestResponse["sent"]> {
+  /** Push `body` to `side`'s targets (Web Push and/or ntfy), unless it has the game in front of it
+   *  (`always`: even so). What each service said. */
+  private async tell(d: RoomData, side: Seat, body: string, always = false, channel?: "web" | "ntfy"): Promise<PushTestResponse["sent"]> {
     const env = this.env;
-    if (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) return [];
-    const targets = d.push?.[side] ?? [];
+    const hasVapid = !!(env.VAPID_PUBLIC && env.VAPID_PRIVATE_JWK);
+    const targets = channel !== "ntfy" && hasVapid ? (d.push?.[side] ?? []) : [];
+    const ntfyBase = channel !== "web" ? ntfyOrigin(env) : null;
+    const ntfy = ntfyBase ? d.ntfy?.[side] : undefined;
     if (!always && inFrontOf(this.sockets().map(s => ({ side: s.a.side, visible: s.a.visible !== false, at: s.a.at })), side, Date.now())) {
       console.log(`not telling ${side}: a page of it is in front of its player`);
       return [];
     }
-    console.log(`telling ${side}: ${targets.length} phone(s)`);
-    if (!targets.length) return [];
-    const vapid = {
-      subject: env.VAPID_SUBJECT || "https://github.com/",
-      publicKey: env.VAPID_PUBLIC,
-      privateJwk: JSON.parse(env.VAPID_PRIVATE_JWK) as JsonWebKey,
-    };
+    console.log(`telling ${side}: ${targets.length} phone(s)${ntfy ? " + ntfy" : ""}`);
+    if (!targets.length && !ntfy) return [];
+    const jobs: Array<Promise<{ host: string; status: number; error?: string }>> = [];
     let changed = false;
-    const sent = await Promise.all(targets.map(async t => {
-      const host = new URL(t.subscription.endpoint).host;
-      const payload: PushPayload = {
-        title: "Twilight Struggle",
-        body,
-        url: t.url,
-        tag: d.room,
-        ...(always ? { always: true } : {}),
+    if (targets.length) {
+      const vapid = {
+        subject: env.VAPID_SUBJECT || "https://github.com/",
+        publicKey: env.VAPID_PUBLIC!,
+        privateJwk: JSON.parse(env.VAPID_PRIVATE_JWK!) as JsonWebKey,
       };
-      try {
-        const status = await sendPush(t.subscription, payload, vapid);
-        console.log(`push to ${host}: HTTP ${status}`);
-        if (status === 404 || status === 410) {
-          removePushTarget(d, side, t.subscription.endpoint);
-          changed = true;
-        }
-        return { host, status };
-      } catch (e) {
-        console.warn("push failed:", e);
-        return { host, status: 0, error: String(e) };
+      for (const t of targets) {
+        jobs.push((async () => {
+          const host = new URL(t.subscription.endpoint).host;
+          const payload: PushPayload = {
+            title: "Twilight Struggle",
+            body,
+            url: t.url,
+            tag: d.room,
+            ...(always ? { always: true } : {}),
+          };
+          try {
+            const status = await sendPush(t.subscription, payload, vapid);
+            console.log(`push to ${host}: HTTP ${status}`);
+            if (status === 404 || status === 410) {
+              removePushTarget(d, side, t.subscription.endpoint);
+              changed = true;
+            }
+            return { host, status };
+          } catch (e) {
+            console.warn("push failed:", e);
+            return { host, status: 0, error: String(e) };
+          }
+        })());
       }
-    }));
+    }
+    if (ntfy && ntfyBase) {
+      jobs.push((async () => {
+        const host = new URL(ntfyBase).host;
+        try {
+          const status = await sendNtfy(ntfy.topic, "Twilight Struggle", body, ntfy.url, ntfyBase);
+          console.log(`ntfy to ${host}: HTTP ${status}`);
+          return { host, status };
+        } catch (e) {
+          console.warn("ntfy failed:", e);
+          return { host, status: 0, error: String(e) };
+        }
+      })());
+    }
+    const sent = await Promise.all(jobs);
     if (changed) await this.save();
     return sent;
   }

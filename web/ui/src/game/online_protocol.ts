@@ -46,6 +46,17 @@ export interface CreateRoomResponse {
   seats: Record<Seat, string>;
 }
 
+/** A simultaneous headline waiting for both seats before entering `steps` (US first, then USSR).
+ *  Each seat sees only its own pick and whether the other side has committed (never the other's card). */
+export interface HeadlineStatus {
+  /** Step index (`steps.length`) this headline belongs to. */
+  at: number;
+  /** This seat's committed headline step, once picked. */
+  mine?: WireStep;
+  /** Whether the other seat has committed its headline. */
+  otherPicked: boolean;
+}
+
 /** GET /rooms/<room>?seat=<secret>: the game so far, for a download or a script. */
 export interface RoomSnapshot {
   room: string;
@@ -57,6 +68,8 @@ export interface RoomSnapshot {
   abandoned?: Abandoned;
   /** How many times the game was taken back (POST /rewind); absent, never. */
   rewinds?: number;
+  /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
+  headline?: HeadlineStatus;
 }
 
 /** A game one player gave up on, its steps kept: abandoned, it leaves both players' lists; resigned
@@ -76,9 +89,13 @@ export type ServerMessage =
   | { t: "sync"; seed: number; engine: string; side: Seat; steps: WireStep[]; online: Record<Seat, boolean>; seen?: Record<Seat, Presence>; abandoned?: Abandoned;
       /** The room's rewind count: a page whose list was made before a rewind starts over from this
        *  list instead of sending its own steps back. */
-      rewinds?: number }
+      rewinds?: number;
+      /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
+      headline?: HeadlineStatus }
   /** Steps appended at `at`, by `by`: sent to both pages, so the mover's copy is its ack. */
   | { t: "moves"; at: number; steps: WireStep[]; by: Seat }
+  /** One seat committed its simultaneous headline; the other side's card stays hidden on the relay. */
+  | { t: "headline"; headline: HeadlineStatus }
   | { t: "presence"; online: Record<Seat, boolean>; seen?: Record<Seat, Presence> }
   /** The other player tapped something: no more than that (play.html shows a pulse). */
   | { t: "activity"; by: Seat }
@@ -97,6 +114,12 @@ export type ClientMessage =
    *  from a page on its own count: after a rewind, a page from before it (which does not send the
    *  count) cannot put the steps taken back back. */
   | { t: "move"; at: number; steps: WireStep[]; next?: NextToMove; rewinds?: number }
+  /** Commit one seat's simultaneous headline card: held secret until both seats pick, then appended
+   *  to `steps` as [US, USSR]. */
+  | { t: "headline"; at: number; step: WireStep; next?: NextToMove; rewinds?: number }
+  /** Tell the other seat's phones who moves after a simultaneous headline resolves (the relay does
+   *  not run the engine, so the resolving page reports `next` once both cards are applied). */
+  | { t: "notify"; at: number; next: NextToMove }
   /** The page is in front of its player, or not (a background tab, a locked phone). */
   | { t: "visible"; visible: boolean }
   /** The player tapped something (throttled by the page); passed on to the other seat, not kept. */
@@ -114,8 +137,25 @@ export interface SubscribeRequest {
   url: string;
 }
 
-/** POST /rooms/<room>/push-test?seat=<secret>: what each of the seat's phones' push services said
- *  to a test push (201: accepted; 404/410: the subscription is gone and was dropped). */
+/** POST /rooms/<room>/push-remove?seat=<secret>: drop one Web Push endpoint from this seat. */
+export interface UnsubscribeRequest {
+  endpoint: string;
+}
+
+/** POST /rooms/<room>/ntfy?seat=<secret>: set an ntfy topic for this seat, or clear it when
+ *  `topic` is empty. */
+export interface NtfyRequest {
+  topic: string;
+  url: string;
+}
+
+/** POST /rooms/<room>/push-test?seat=<secret>: optional channel filter (absent: test all). */
+export interface PushTestRequest {
+  channel?: "web" | "ntfy";
+}
+
+/** POST /rooms/<room>/push-test?seat=<secret>: what each of the seat's notification targets said
+ *  to a test push (200/201: accepted; 404/410 on Web Push: the subscription is gone and dropped). */
 export interface PushTestResponse {
   sent: Array<{ host: string; status: number; error?: string }>;
 }

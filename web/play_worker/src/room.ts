@@ -8,8 +8,8 @@
  * room is at, so the list cannot fork.
  */
 import {
-  Abandoned, ClientMessage, MAX_BATCH, MAX_NOTE, MAX_STEPS, NextToMove, Presence, PushSubscriptionJSON, RoomSnapshot, SEAT_NAMES, Seat,
-  ServerMessage, WireStep, isSeat, isWireStep,
+  Abandoned, ClientMessage, HeadlineStatus, MAX_BATCH, MAX_NOTE, MAX_STEPS, NextToMove, Presence, PushSubscriptionJSON, RoomSnapshot, SEAT_NAMES, Seat,
+  ServerMessage, WireStep, isSeat, isWireStep, otherSeat, sameSteps,
 } from "../../ui/src/game/online_protocol";
 
 export interface RoomData {
@@ -22,14 +22,28 @@ export interface RoomData {
   steps: WireStep[];
   /** Each seat's phones to tell when it is that seat's move, with the seat's page to open. */
   push?: Partial<Record<Seat, PushTarget[]>>;
+  /** Optional ntfy topic per seat (an alternative to Web Push on Android). */
+  ntfy?: Partial<Record<Seat, NtfyTarget>>;
   /** Set once a player abandons the game: no more moves, no more pushes. */
   abandoned?: Abandoned;
   /** How many times the game was taken back (rewindRoom). */
   rewinds?: number;
+  /** Simultaneous headline picks held secret until both sides commit, then appended as [US, USSR]. */
+  headline?: {
+    at: number;
+    picks: Partial<Record<Seat, WireStep>>;
+  };
+  /** Step length last notified by `{ t: "notify" }`, so a simultaneous reveal pushes at most once. */
+  notifiedAt?: number;
 }
 
 export interface PushTarget {
   subscription: PushSubscriptionJSON;
+  url: string;
+}
+
+export interface NtfyTarget {
+  topic: string;
   url: string;
 }
 
@@ -47,6 +61,15 @@ export function removePushTarget(d: RoomData, side: Seat, endpoint: string): voi
   if (list) d.push![side] = list.filter(x => x.subscription.endpoint !== endpoint);
 }
 
+/** Set (or clear, when null) a seat's ntfy topic. */
+export function setNtfyTarget(d: RoomData, side: Seat, t: NtfyTarget | null): void {
+  if (!t) {
+    if (d.ntfy) delete d.ntfy[side];
+    return;
+  }
+  (d.ntfy ??= {})[side] = t;
+}
+
 export type MoveResult =
   | { kind: "appended"; message: Extract<ServerMessage, { t: "moves" }> }
   /** The page's list is behind or ahead of the room's: send it the room's. */
@@ -60,9 +83,19 @@ export function seatOf(d: RoomData, secret: string | null): Seat | null {
   return null;
 }
 
+/** What `side` may know of a pending simultaneous headline (never the other seat's card). */
+export function headlineFor(d: RoomData, side: Seat): HeadlineStatus | undefined {
+  if (!d.headline || d.headline.at !== d.steps.length) return undefined;
+  const mine = d.headline.picks[side];
+  const otherPicked = !!d.headline.picks[otherSeat(side)];
+  return mine || otherPicked ? { at: d.headline.at, ...(mine ? { mine } : {}), otherPicked } : undefined;
+}
+
 export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence>): ServerMessage {
+  const headline = headlineFor(d, side);
   return { t: "sync", seed: d.seed, engine: d.engine, side, steps: d.steps, online: onlineOf(seen), seen,
-           ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}) };
+           ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
+           ...(headline ? { headline } : {}) };
 }
 
 /** Connected at all, from the presences (what pages before `seen` read). */
@@ -95,8 +128,17 @@ export function inFrontOf(sockets: Array<{ side: Seat; visible: boolean; at?: nu
 }
 
 export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
+  const headline = headlineFor(d, side);
   return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, side, steps: d.steps,
-           ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}) };
+           ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
+           ...(headline ? { headline } : {}) };
+}
+
+function parseNext(v: unknown): NextToMove | null {
+  if (typeof v !== "object" || v === null) return null;
+  const n = v as Partial<NextToMove>;
+  if (!isSeat(n.side) || typeof n.note !== "string") return null;
+  return { side: n.side, note: n.note.slice(0, MAX_NOTE) };
 }
 
 /** Parse a page's message. */
@@ -111,6 +153,25 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   const m = v as Record<string, unknown>;
   if (m.t === "visible") return typeof m.visible === "boolean" ? { t: "visible", visible: m.visible } : null;
   if (m.t === "activity") return { t: "activity" };
+  if (m.t === "notify") {
+    if (!Number.isInteger(m.at)) return null;
+    const next = parseNext(m.next);
+    return next ? { t: "notify", at: m.at as number, next } : null;
+  }
+  if (m.t === "headline") {
+    if (!Number.isInteger(m.at) || !isWireStep(m.step)) return null;
+    const msg: Extract<ClientMessage, { t: "headline" }> = { t: "headline", at: m.at as number, step: m.step };
+    if (m.rewinds !== undefined) {
+      if (!Number.isInteger(m.rewinds) || (m.rewinds as number) < 0) return null;
+      msg.rewinds = m.rewinds as number;
+    }
+    if (m.next !== undefined) {
+      const next = parseNext(m.next);
+      if (!next) return null;
+      msg.next = next;
+    }
+    return msg;
+  }
   if (m.t !== "move" || !Number.isInteger(m.at) || !Array.isArray(m.steps)) return null;
   if (m.steps.length === 0 || m.steps.length > MAX_BATCH || !m.steps.every(isWireStep)) return null;
   const msg: ClientMessage = { t: "move", at: m.at as number, steps: m.steps as WireStep[] };
@@ -118,10 +179,10 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     if (!Number.isInteger(m.rewinds) || (m.rewinds as number) < 0) return null;
     msg.rewinds = m.rewinds as number;
   }
-  const n = m.next as NextToMove | undefined;
-  if (n !== undefined) {
-    if (typeof n !== "object" || n === null || !isSeat(n.side) || typeof n.note !== "string") return null;
-    msg.next = { side: n.side, note: n.note.slice(0, MAX_NOTE) };
+  if (m.next !== undefined) {
+    const next = parseNext(m.next);
+    if (!next) return null;
+    msg.next = next;
   }
   return msg;
 }
@@ -136,8 +197,39 @@ export function applyMove(d: RoomData, msg: Extract<ClientMessage, { t: "move" }
   }
   if (msg.at !== d.steps.length) return { kind: "stale" };
   if (d.steps.length + msg.steps.length > MAX_STEPS) return { kind: "bad", why: "the game is too long" };
+  delete d.headline;
   d.steps.push(...msg.steps.map(s => [...s] as WireStep));
   return { kind: "appended", message: { t: "moves", at: msg.at, steps: msg.steps, by } };
+}
+
+export type HeadlineResult =
+  | { kind: "waiting"; changed: boolean }
+  | { kind: "resolved"; message: Extract<ServerMessage, { t: "moves" }> }
+  | { kind: "stale" }
+  | { kind: "bad"; why: string };
+
+/** Record one seat's simultaneous headline pick. Held secret until both seats commit, then
+ *  appended to `steps` as [US, USSR] in one atomic pair (matching the engine's order). */
+export function applyHeadline(d: RoomData, msg: Extract<ClientMessage, { t: "headline" }>, by: Seat): HeadlineResult {
+  if (d.abandoned) return { kind: "bad", why: "the game was abandoned" };
+  if ((msg.rewinds ?? 0) !== (d.rewinds ?? 0)) {
+    return msg.rewinds === undefined ? { kind: "bad", why: "the game was taken back: reload the page" } : { kind: "stale" };
+  }
+  if (msg.at !== d.steps.length) return { kind: "stale" };
+  if (d.steps.length + 2 > MAX_STEPS) return { kind: "bad", why: "the game is too long" };
+  if (!d.headline || d.headline.at !== msg.at) d.headline = { at: msg.at, picks: {} };
+  const existing = d.headline.picks[by];
+  if (existing) {
+    return sameSteps([existing], [msg.step]) ? { kind: "waiting", changed: false } : { kind: "stale" };
+  }
+  d.headline.picks[by] = [...msg.step] as WireStep;
+  if (d.headline.picks.US && d.headline.picks.USSR) {
+    const steps: WireStep[] = [d.headline.picks.US, d.headline.picks.USSR];
+    delete d.headline;
+    d.steps.push(...steps);
+    return { kind: "resolved", message: { t: "moves", at: msg.at, steps, by } };
+  }
+  return { kind: "waiting", changed: true };
 }
 
 /** Take the game back to its first `to` steps, if it has `from` now; changes `d` only then. Returns
@@ -148,6 +240,8 @@ export function rewindRoom(d: RoomData, to: unknown, from: unknown): string | nu
   if (from !== d.steps.length) return `the game has ${d.steps.length} steps, not ${from}`;
   if ((to as number) < 0 || (to as number) >= d.steps.length) return `to must be from 0 to ${d.steps.length - 1}`;
   d.steps = d.steps.slice(0, to as number);
+  delete d.headline;
+  delete d.notifiedAt;
   d.rewinds = (d.rewinds ?? 0) + 1;
   return null;
 }

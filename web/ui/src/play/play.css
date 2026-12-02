@@ -447,6 +447,10 @@ body.play-starting .play-decision { display: none; }
 .btn-bell-on { background: none; border-color: transparent; padding: 2px 4px; }
 .notify-result { margin-top: 12px; }
 .notify-result:empty { display: none; }
+.sheet-sep { border: none; border-top: 1px solid var(--border-color); margin: 16px 0; }
+.ntfy-input { margin: 8px 0 10px; }
+.ntfy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ntfy-actions .btn { flex: 1 1 auto; text-align: center; text-decoration: none; }
 
 /* Your games, on the start screen. */
 .game-list { display: flex; flex-direction: column; gap: 6px; }

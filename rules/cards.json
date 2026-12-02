@@ -472,7 +472,7 @@
     "side": "ussr",
     "ops": 2,
     "name": "South African Unrest",
-    "description": "The USSR either adds 2 Influence to South Africa or adds 1 Influence to South Africa and 2 Influence to a single country adjacent to South Africa.",
+    "description": "The USSR either adds 2 Influence to South Africa or adds 1 Influence to South Africa and 2 Influence to any countries adjacent to South Africa.",
     "one_time": false,
     "age": "middle war"
   },

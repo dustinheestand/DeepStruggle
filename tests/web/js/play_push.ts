@@ -1,8 +1,12 @@
-// Bundled by tests/web/test_play_push.py: the relay's Web Push (web/play_worker/src/push.ts), under node.
+// Bundled by tests/web/test_play_push.py: the relay's Web Push and ntfy helpers (web/play_worker/src/push.ts, room.ts), under node.
 //   node play_push.mjs <public dir>
 // Encryption reproduces RFC 8291 Appendix A byte for byte; a VAPID token verifies with its public key
-// and names the push service's origin; only push services are accepted as endpoints.
-import { b64url, encryptPayload, isPushEndpoint, senderKeyFrom, unb64url, vapidAuthorization } from "../../../web/play_worker/src/push";
+// and names the push service's origin; only push services are accepted as endpoints; ntfy topics
+// reject path/URL injection and room ntfy targets set/replace/clear cleanly.
+import {
+  b64url, encryptPayload, isNtfyTopic, isPushEndpoint, ntfyPayload, senderKeyFrom, unb64url, vapidAuthorization,
+} from "../../../web/play_worker/src/push";
+import { RoomData, setNtfyTarget } from "../../../web/play_worker/src/room";
 
 const A = {
   plaintext: "V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24",
@@ -29,6 +33,35 @@ const verified = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, 
                                            new TextEncoder().encode(`${m[1]}.${m[2]}`));
 const claims = JSON.parse(new TextDecoder().decode(unb64url(m[2])));
 
+// ntfy: topic validation, JSON payload shape (high priority for Android Doze wakeup), and room target storage.
+const ntfyTopicsOk =
+  isNtfyTopic("ts-AbC123_xyz") &&
+  isNtfyTopic("a".repeat(64)) &&
+  !isNtfyTopic("") &&
+  !isNtfyTopic("a".repeat(65)) &&
+  !isNtfyTopic("foo/bar") &&
+  !isNtfyTopic("../etc") &&
+  !isNtfyTopic("has space") &&
+  !isNtfyTopic("foo?bar=1") &&
+  !isNtfyTopic("https://ntfy.sh/abc");
+const np = ntfyPayload("ts-abc_123", "Twilight Struggle", "US played Marshall Plan -- your move", "https://example.org/play.html?room=r&seat=s");
+const ntfyPayloadOk =
+  np.topic === "ts-abc_123" &&
+  np.title === "Twilight Struggle" &&
+  np.message === "US played Marshall Plan -- your move" &&
+  np.priority === 4 &&
+  np.click === "https://example.org/play.html?room=r&seat=s";
+const dummyRoom: RoomData = {
+  room: "room123456789012", seed: 1, engine: "fp", created: "2026-01-01T00:00:00Z",
+  seats: { US: "s1", USSR: "s2" }, steps: [],
+};
+setNtfyTarget(dummyRoom, "US", { topic: "ts-first", url: "https://example.org/play.html?room=r&seat=s1" });
+const afterSet = dummyRoom.ntfy?.US?.topic === "ts-first";
+setNtfyTarget(dummyRoom, "US", { topic: "ts-second", url: "https://example.org/play.html?room=r&seat=s1" });
+const afterReplace = dummyRoom.ntfy?.US?.topic === "ts-second";
+setNtfyTarget(dummyRoom, "US", null);
+const afterClear = dummyRoom.ntfy?.US === undefined;
+
 const checks = {
   rfc8291_body: b64url(body) === b64url(want),
   vapid_signature: verified,
@@ -38,5 +71,8 @@ const checks = {
     !isPushEndpoint("https://evilgoogle.com/x") && !isPushEndpoint("https://google.com.evil.example/x") &&
     isPushEndpoint("https://updates.push.services.mozilla.com/wpush/v2/x") && !isPushEndpoint("https://evil.example/push") &&
     !isPushEndpoint("http://fcm.googleapis.com/x") && !isPushEndpoint("https://fcm.googleapis.com.evil.example/x"),
+  ntfy_topics: ntfyTopicsOk,
+  ntfy_payload: ntfyPayloadOk,
+  ntfy_room_target: afterSet && afterReplace && afterClear,
 };
 console.log(JSON.stringify({ checks, body: b64url(body) }));

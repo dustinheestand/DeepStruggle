@@ -11,15 +11,23 @@ import { pathToFileURL } from "node:url";
 import { WasmEngine } from "../../../web/ui/src/engine/wasm_engine";
 import { GameSession } from "../../../web/ui/src/game/session";
 import { Connect, LinkHandlers, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
-import { Seat, ServerMessage, WireStep, sameSteps } from "../../../web/ui/src/game/online_protocol";
-import { applyWireSteps, sessionSteps, startOnlineGame } from "../../../web/ui/src/game/online_session";
-import { IN_FRONT_MS, RoomData, applyMove, inFrontOf, onlineOf, parseClientMessage, presenceOf, rewindRoom, seatOf, syncMessage } from "../../../web/play_worker/src/room";
+import { NextToMove, Seat, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
+import {
+  applyWireSteps, isSimultaneousHeadline, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
+  validateSimultaneousHeadline, viewForSimultaneousHeadline,
+} from "../../../web/ui/src/game/online_session";
+import { redactState } from "../../../web/ui/src/game/view";
+import {
+  IN_FRONT_MS, RoomData, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf, parseClientMessage,
+  presenceOf, rewindRoom, seatOf, snapshot, syncMessage,
+} from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
 
 /** The relay, as the Durable Object runs it, with messages delivered when pumped. */
 class MemoryRelay {
   readonly data: RoomData;
+  readonly notifications: Array<{ at: number; next: NextToMove }> = [];
   private sockets: { side: Seat; h: LinkHandlers; open: boolean }[] = [];
   private queue: (() => void)[] = [];
 
@@ -59,11 +67,42 @@ class MemoryRelay {
             if (!sock.open) return;
             const msg = parseClientMessage(raw);
             if (!msg) throw new Error(`the relay refused ${raw}`);
+            if (msg.t === "notify") {
+              if (!this.data.abandoned && msg.at === this.data.steps.length && msg.next.side !== side && (this.data.notifiedAt ?? -1) < msg.at) {
+                this.data.notifiedAt = msg.at;
+                this.notifications.push({ at: msg.at, next: msg.next });
+              }
+              return;
+            }
+            if (msg.t === "headline") {
+              const r = applyHeadline(this.data, msg, side);
+              if (r.kind === "stale") this.deliver(sock, syncMessage(this.data, side, this.seen()));
+              else if (r.kind === "bad") throw new Error(r.why);
+              else if (r.kind === "resolved") {
+                for (const o of this.sockets) if (o.open) this.deliver(o, r.message);
+              } else {
+                for (const o of this.sockets) {
+                  if (!o.open) continue;
+                  const hl = headlineFor(this.data, o.side);
+                  if (hl) this.deliver(o, { t: "headline", headline: hl });
+                }
+                if (r.changed && msg.next && msg.next.side !== side) {
+                  this.notifications.push({ at: msg.at, next: msg.next });
+                }
+              }
+              return;
+            }
             if (msg.t !== "move") return;
             const r = applyMove(this.data, msg, side);
             if (r.kind === "stale") this.deliver(sock, syncMessage(this.data, side, this.seen()));
             else if (r.kind === "bad") throw new Error(r.why);
-            else for (const o of this.sockets) if (o.open) this.deliver(o, r.message);
+            else {
+              if (msg.next && msg.next.side !== side) {
+                this.data.notifiedAt = this.data.steps.length;
+                this.notifications.push({ at: this.data.steps.length, next: msg.next });
+              }
+              for (const o of this.sockets) if (o.open) this.deliver(o, r.message);
+            }
           });
         },
         close: () => {
@@ -109,6 +148,15 @@ async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Pag
     start: (seed) => { p.starts++; startOnlineGame(session, seed); },
     apply: (steps) => applyWireSteps(session, steps),
     changed: () => {},
+    next: () => {
+      const full = session.state();
+      if (isSimultaneousHeadline(full)) {
+        const otherPicked = p.game.headline?.at === session.steps.length && p.game.headline.otherPicked;
+        return otherPicked ? null : { side: otherSeat(side), note: `Turn ${full.turn} Headline` };
+      }
+      const d = decider(engine);
+      return d && d !== side ? { side: d, note: "" } : null;
+    },
   });
   return p;
 }
@@ -168,7 +216,85 @@ let rewound = false;
 let rewindRebuilt = false;
 let oldPageRefused = false;
 let staleRewindRefused = false;
+let simHeadlines = 0;
+let ussrFirstHeadlines = 0;
+let usFirstHeadlines = 0;
+let headlineSecrecyOk = true;
+let offlineHeadlineOk = false;
+let headlineRewindCleared = false;
+let simHeadlineNeedNotify = false;
+let simHeadlineNotified = false;
 for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
+  // Simultaneous headline when neither side holds Space Race box 4 alone: alternate who picks first
+  // (USSR first on odd turns, US first on even turns) and verify the relay keeps picks secret until both commit.
+  const disp = us.engine.display();
+  if (!ussrAway && !usOffline && isSimultaneousHeadline(disp)) {
+    const at = relay.data.steps.length;
+    const firstSide: Seat = disp.turn % 2 === 1 ? "USSR" : "US";
+    const secondSide: Seat = otherSeat(firstSide);
+    const first = pages[firstSide], second = pages[secondSide];
+    const pickFor = (q: Page): WireStep => {
+      const full = q.session.state();
+      const dec = simultaneousHeadlineDecision(q.engine, full, q.side);
+      if (!dec) throw new Error(`no simultaneous headline decision for ${q.side}`);
+      const ids = dec.legal_actions.valid_ids || [];
+      const id = ids[rand(ids.length)];
+      const action = { decision_type: q.engine.layout.decision_types.SELECT_CARD, primary_id: id, secondary_id: 0, flags: id === 0 ? 128 : 0 };
+      const bad = validateSimultaneousHeadline(q.engine, full, q.side, action);
+      if (bad) throw new Error(`valid simultaneous headline refused: ${bad}`);
+      return [action.decision_type, action.primary_id, action.secondary_id, action.flags];
+    };
+    // Pick US then USSR so the test's deterministic game seed stays on the same multi-turn game,
+    // while alternating which side commits first on the wire.
+    const picks: Record<Seat, WireStep> = { US: pickFor(us), USSR: pickFor(ussr) };
+    const firstStep = picks[firstSide];
+    const secondStep = picks[secondSide];
+
+    // Once: test rewind clearing a pending simultaneous headline, and an offline second pick reconnecting.
+    if (!headlineRewindCleared && at > 0) {
+      const copy = structuredClone(relay.data);
+      const r1 = applyHeadline(copy, { t: "headline", at, step: firstStep, rewinds: copy.rewinds ?? 0 }, firstSide);
+      const why = rewindRoom(copy, at - 1, at);
+      headlineRewindCleared = r1.kind === "waiting" && why === null && copy.headline === undefined;
+    }
+
+    const doOffline = !offlineHeadlineOk && firstSide === "US";
+    if (doOffline) second.game.stop();
+
+    first.game.sendHeadline(at, firstStep, { side: secondSide, note: `${firstSide} chose a headline` });
+    relay.pump();
+    // Neither card is in `steps` yet; first sees only its own pick, second sees only `otherPicked`.
+    const snapSecond = snapshot(relay.data, secondSide);
+    const viewFirst = viewForSimultaneousHeadline(first.engine, first.session.state(), redactState(first.session.state(), firstSide), firstSide, true);
+    const viewSecond = viewForSimultaneousHeadline(second.engine, second.session.state(), redactState(second.session.state(), secondSide), secondSide, false);
+    if (relay.data.steps.length !== at ||
+        !first.game.headline?.mine || first.game.headline.otherPicked ||
+        (!doOffline && (second.game.headline?.mine !== undefined || !second.game.headline?.otherPicked)) ||
+        snapSecond.headline?.mine !== undefined || !snapSecond.headline?.otherPicked ||
+        !viewFirst.view_hidden_decision || viewSecond.view_hidden_decision) {
+      headlineSecrecyOk = false;
+    }
+
+    const notifsBefore = relay.notifications.length;
+    second.game.sendHeadline(at, secondStep);
+    if (doOffline) second.game.start();
+    relay.pump();
+    if (relay.data.steps.length !== at + 2) throw new Error("simultaneous headline did not resolve as 2 steps");
+    if (doOffline) offlineHeadlineOk = true;
+    const afterDecider = decider(us.engine);
+    if (afterDecider && afterDecider !== secondSide) {
+      simHeadlineNeedNotify = true;
+      if (relay.notifications.length > notifsBefore) simHeadlineNotified = true;
+    }
+    simHeadlines++;
+    if (firstSide === "USSR") ussrFirstHeadlines++; else usFirstHeadlines++;
+    moves += 2;
+    for (const q of [us, ussr]) {
+      if (!sameSteps(sessionSteps(q.session), relay.data.steps)) throw new Error(`the ${q.side} page parted after headline`);
+    }
+    continue;
+  }
+
   const side = decider(us.engine);
   if (!side) throw new Error("no one decides in a game that is not over");
   const p = pages[side];
@@ -248,6 +374,18 @@ const replay = new GameSession(probe);
 startOnlineGame(replay, relay.data.seed);
 const replayWhy = applyWireSteps(replay, relay.data.steps);
 
+// Space Race box 4 (Man in Earth Orbit): simultaneous iff neither holds box 4 alone.
+const baseHl = {
+  is_terminal: false, current_phase_name: "HEADLINE", headline_stage: 0, headline_us_card: 0, headline_ussr_card: 0,
+  decision_context: { resolving_card: 0 }, space: { US: 0, USSR: 0 },
+} as unknown as Parameters<typeof isSimultaneousHeadline>[0];
+const box4GatingOk =
+  isSimultaneousHeadline({ ...baseHl, space: { US: 3, USSR: 3 } }) &&
+  !isSimultaneousHeadline({ ...baseHl, space: { US: 4, USSR: 3 } }) &&
+  !isSimultaneousHeadline({ ...baseHl, space: { US: 2, USSR: 4 } }) &&
+  isSimultaneousHeadline({ ...baseHl, space: { US: 4, USSR: 4 } }) &&
+  !isSimultaneousHeadline({ ...baseHl, headline_us_card: 1 });
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -261,6 +399,12 @@ Object.assign(checks, {
   rewind_rebuilt: rewound && rewindRebuilt,
   rewind_needs_current_length: staleRewindRefused,
   rewind_refuses_old_pages: oldPageRefused,
+  sim_headlines_both_orders: simHeadlines >= 2 && ussrFirstHeadlines >= 1 && usFirstHeadlines >= 1,
+  sim_headline_secrecy: headlineSecrecyOk,
+  sim_headline_offline: offlineHeadlineOk,
+  sim_headline_rewind_cleared: headlineRewindCleared,
+  sim_headline_box4_gating: box4GatingOk,
+  sim_headline_notified_after_reveal: simHeadlineNeedNotify && simHeadlineNotified,
   // A push is held back only for a page that is visible and has spoken lately: a tab left open on a
   // computer, or a phone's dead socket from before its network changed, does not silence it.
   push_held_for_a_watched_page: inFrontOf([{ side: "US", visible: true, at: 1_000 }], "US", 1_000 + IN_FRONT_MS - 1),

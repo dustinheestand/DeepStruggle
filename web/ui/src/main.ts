@@ -39,7 +39,10 @@ import { ResultDialog } from "./result_dialog";
 import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
 import { OnlineGame, createRoomAsking, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
 import { Seat, otherSeat } from "./game/online_protocol";
-import { applyWireSteps, sessionSteps, startOnlineGame } from "./game/online_session";
+import {
+  applyWireSteps, isSimultaneousHeadline, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
+  viewForSimultaneousHeadline,
+} from "./game/online_session";
 import { escapeHtml, num } from "./html";
 import { bindLanguageSelects, initLanguage, onLanguageChange, sideName, t } from "./i18n";
 
@@ -869,6 +872,10 @@ export class TSApp {
   private hiddenSideToMove(): boolean {
     const opp = opponentOf(this.view);
     if (!opp || !this.engine) return false;
+    if (this.online?.side && this.state && isSimultaneousHeadline(this.state)) {
+      const h = this.online.headline;
+      return !!h && h.at === this.session?.steps.length && !!h.mine;
+    }
     const p = this.engine.decisionPlayer();
     return (p > 0 ? "US" : p < 0 ? "USSR" : "") === opp;
   }
@@ -1088,7 +1095,11 @@ export class TSApp {
   private renderState() {
     if (!this.state) return;
     // Every panel draws the view's redaction, never the full state (game/view.ts).
-    const shown = redactState(this.state, this.view);
+    let shown = redactState(this.state, this.view);
+    if (this.online?.side && !this.isReplayMode && this.engine && this.session && isSimultaneousHeadline(this.state)) {
+      const picked = this.online.headline?.at === this.session.steps.length && !!this.online.headline.mine;
+      shown = viewForSimultaneousHeadline(this.engine, this.state, shown, this.online.side, picked);
+    }
     // A player's view marks what the other side's latest turn did to the map.
     const opp = opponentOf(this.view);
     if (opp && !this.isReplayMode && this.session) shown.last_turn = lastTurnOf(this.session.start, this.session.steps, opp);
@@ -1370,6 +1381,21 @@ export class TSApp {
       return;
     }
     if (this.online && (this.online.seed === null || this.online.status === "desync")) return;
+    if (this.online?.side && this.state && this.engine && isSimultaneousHeadline(this.state)) {
+      const why = validateSimultaneousHeadline(this.engine, this.state, this.online.side, action);
+      if (why) {
+        this.refused(why);
+        return;
+      }
+      const at = this.session.steps.length;
+      const other = otherSeat(this.online.side);
+      const otherPicked = this.online.headline?.at === at && this.online.headline.otherPicked;
+      const next = otherPicked ? undefined : { side: other, note: `${this.online.side} chose a headline` };
+      this.online.sendHeadline(at, [action.decision_type, action.primary_id, 0, action.flags ?? 0], next);
+      this.renderState();
+      this.renderOnlineBar();
+      return;
+    }
     this.noteSettings();
     // Online, the engine always rolls: the dice come from the room's seed on both pages.
     const forcedDie = this.online ? 0 : action.secondary_id ?? 0;
@@ -1512,9 +1538,16 @@ export class TSApp {
       },
       // The side to move once the steps are in: the relay notifies that player's phone.
       next: () => {
+        const me = this.online?.side;
+        if (!me) return null;
+        const full = session.state();
+        if (isSimultaneousHeadline(full)) {
+          const otherPicked = this.online?.headline?.at === session.steps.length && this.online.headline.otherPicked;
+          return otherPicked ? null : { side: otherSeat(me), note: `Turn ${full.turn} Headline` };
+        }
         const p = engine.decisionPlayer();
         const d: Seat | null = p > 0 ? "US" : p < 0 ? "USSR" : null;
-        return d && d !== this.online?.side ? { side: d, note: "" } : null;
+        return d && d !== me ? { side: d, note: "" } : null;
       },
     });
     this.renderOnlineBar();
@@ -1552,6 +1585,18 @@ export class TSApp {
     if (me && this.engine && g.seed !== null) {
       if (this.engine.isTerminal()) {
         parts.push(t("app:online.over"));
+      } else if (this.liveState && isSimultaneousHeadline(this.liveState)) {
+        const them = otherSeat(me);
+        const at = this.session?.steps.length ?? 0;
+        const picked = g.headline?.at === at && !!g.headline.mine;
+        const otherPicked = g.headline?.at === at && g.headline.otherPicked;
+        if (!picked) {
+          mine = true;
+          if (otherPicked) parts.push(t("app:online.headlineReady", { side: sideName(them) }));
+          parts.push(t("app:online.yourMove"));
+        } else {
+          parts.push(t("app:online.theirMove", { side: sideName(them) }));
+        }
       } else {
         const p = this.engine.decisionPlayer();
         const mover: Seat | "" = p > 0 ? "US" : p < 0 ? "USSR" : "";

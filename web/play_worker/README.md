@@ -13,10 +13,18 @@ list and pushes each new step to both pages over a WebSocket.
   that player's link (`?room=<room>&seat=<secret>`). The maker's own link also carries
   `&invite=<the other secret>`, so the maker's page can show the invite again.
 * `GET /rooms/<room>/ws?seat=<secret>`: the live game (`web/ui/src/game/online_protocol.ts`). On
-  connect the relay sends `sync` (seed, side, every step); after that it sends `moves` (to both
-  pages, so the mover's copy acts as its ack) and `presence`. A `move` is appended only at the index
-  the room is at. Otherwise the relay answers with a fresh `sync`, and the page reconciles
-  (`web/ui/src/game/online.ts`).
+  connect the relay sends `sync` (seed, side, every step, and any pending simultaneous headline);
+  after that it sends `moves` (to both pages, so the mover's copy acts as its ack), `headline` and
+  `presence`. A `move` is appended only at the index the room is at. Otherwise the relay answers
+  with a fresh `sync`, and the page reconciles (`web/ui/src/game/online.ts`).
+* **Simultaneous headlines.** When neither side holds Space Race box 4 (Man in Earth Orbit) alone,
+  either seat may send `headline` (`{t: "headline", at, step, rewinds?, next?}`) in any order. The
+  relay keeps each seat's pick secret until both seats have committed (sending each seat only its
+  own pick and `otherPicked: boolean` in `headline` / `sync` / `RoomSnapshot`), then atomically
+  appends `[US, USSR]` to `steps` and broadcasts `moves`. Once the resolving page plays both cards,
+  it sends `{t: "notify", at, next}` if the other side moves next (deduplicated per `at`). Rewind
+  and normal `move` clear any pending headline. When one side holds box 4, headlines stay sequential
+  through normal `move` so the other side's card is revealed first.
 * `GET /rooms/<room>?seat=<secret>`: the game so far as JSON (seed, steps, `abandoned`), for a
   script or the phone page's list of games.
 * `POST /rooms/<room>/abandon?seat=<secret>` `{forfeit?}`: give the game up. The relay refuses
@@ -33,16 +41,21 @@ list and pushes each new step to both pages over a WebSocket.
   relay refuses one from a page older than this field, which would only send the steps again,
   until it is reloaded.
 * `POST /rooms/<room>/push?seat=<secret>` `{subscription, url}`: notify this phone when it is the
-  seat's move (at most 4 phones a seat), and `GET /push-key`: the VAPID public key to subscribe with.
-  A `move` may carry `next: {side, note}`. When `side` is the other seat and no page of it is in
-  front of its player -- visible *and* heard from (connected, `visible`, `activity`, a move) in the
-  last two minutes (`inFrontOf` in `src/room.ts`; visible alone once let a computer's forgotten tab
-  or a phone's dead socket silence every push) -- the relay sends each of its phones a Web
-  Push (`src/push.ts`: RFC 8291 encryption, RFC 8292 VAPID, on WebCrypto; only to known push
-  services). A 404 or 410 drops the subscription.
-* `POST /rooms/<room>/push-test?seat=<secret>`: push a test to the seat's phones now, in front or not
-  (`always: true` in the payload, so the phone shows it even with the game open),
-  and answer what each push service said (`{sent: [{host, status}]}`): the page's notification check.
+  seat's move (at most 4 phones a seat), `POST /rooms/<room>/push-remove?seat=<secret>` `{endpoint}`:
+  drop one browser subscription, and `GET /push-key`: the VAPID public key to subscribe with.
+* `POST /rooms/<room>/ntfy?seat=<secret>` `{topic, url}`: set an `ntfy` topic for this seat (or
+  clear it with an empty `topic`), as a reliable native-app alternative to Web Push on Android.
+  Topics are validated (`[A-Za-z0-9_-]{1,64}`) and published as JSON (`priority: 4`, `click: url`)
+  only to the Worker's configured `NTFY_ORIGIN` (default `https://ntfy.sh`; set `"off"` to disable).
+  A `move` (or `headline` / `notify`) may carry `next: {side, note}`. When `side` is the other seat
+  and no page of it is in front of its player -- visible *and* heard from (connected, `visible`,
+  `activity`, a move) in the last two minutes (`inFrontOf` in `src/room.ts`; visible alone once let
+  a computer's forgotten tab or a phone's dead socket silence every push) -- the relay sends each of
+  its Web Push targets (`src/push.ts`: RFC 8291 encryption, RFC 8292 VAPID, on WebCrypto; only to
+  known push services; 404/410 drops the subscription) and its `ntfy` topic, if set.
+* `POST /rooms/<room>/push-test?seat=<secret>` `{channel?}`: push a test to the seat's targets now
+  (`channel: "web"` or `"ntfy"`, or all when omitted), in front or not (`always: true` on Web Push),
+  and answer what each service said (`{sent: [{host, status}]}`): the page's notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.
 * `GET /health`: `{"ok": true}`.

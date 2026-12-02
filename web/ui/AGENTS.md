@@ -591,14 +591,21 @@ web/ui/
      each page plays every step in its own engine and the two stay bit-identical. The relay (a
      Durable Object per room) appends a step only at the index it is at and sends it to both pages;
      it does not run the engine.
-   - **The client (`online.ts` `OnlineGame`).** On every (re)connect the relay sends its list, and
-     `reconcile` extends the page's list, pushes what the relay lacks (moves made while offline:
-     only the side to move can move), or replays the relay's list from the seed when the two
-     differ. `moves` before this connection's `sync` are ignored. A step the engine refuses puts
-     the game in `desync` (different builds). It reconnects with backoff, and again whenever the
-     tab comes back to the front (`wake(true)`), since a phone kills a background socket without
-     closing it; a 15 s keep-alive (`ping`, which the relay auto-answers without waking) catches
-     the rest.
+   - **The client (`online.ts` `OnlineGame`, `online_session.ts`).** On every (re)connect the relay
+     sends its list, and `reconcile` extends the page's list, pushes what the relay lacks (moves
+     made while offline: only the side to move can move), or replays the relay's list from the seed
+     when the two differ. `moves` before this connection's `sync` are ignored. A step the engine
+     refuses puts the game in `desync` (different builds). It reconnects with backoff, and again
+     whenever the tab comes back to the front (`wake(true)`), since a phone kills a background
+     socket without closing it; a 15 s keep-alive (`ping`, which the relay auto-answers without
+     waking) catches the rest. **Simultaneous headlines** (`isSimultaneousHeadline`,
+     `simultaneousHeadlineDecision`, `viewForSimultaneousHeadline`): when neither side holds Space
+     Race box 4 (*Man in Earth Orbit*) alone, both seats may choose their headline card in any
+     order (`OnlineGame.sendHeadline`). USSR's legal headline choices come from the engine itself on
+     a restored snapshot (no rules restated in JS, and US's card never shown). The relay holds each
+     pick secret until both commit, then appends `[US, USSR]` atomically as `moves`, after which
+     the resolving page sends `{t: "notify"}` if the other side moves next. When one side holds box
+     4, headlines stay sequential so the opponent reveals first.
    - **The page (`main.ts` `startOnline`).** `?room=&seat=` opens a seat (the maker's link adds
      `&invite=`, the other seat's secret, for the invite dialog). The view is locked to the seat's
      side (`setView`), there is no model, the die is never forced (`sendAction` uses 0), and undo,
@@ -622,8 +629,11 @@ web/ui/
     included); `?workbench`, `?replay` and automated browsers (`navigator.webdriver`, the workbench's
     own mobile tests) stay on the workbench, and the start screen links back to it.
    - **Top strip**: turn and round (`AR3/6`: the rounds the phasing side has this turn, `roundsIn` --
-     6 in turns 1-3, 7 after, 8 for a side with North Sea Oil or the Space Station), DEFCON, VP, Mil Ops, Space Race, China Card; the connection
-     and whose move it is (the tab title too; a vibration on Android when it becomes yours).
+     6 in turns 1-3, 7 after, 8 for a side with North Sea Oil or the Space Station; `Setup` and Space
+     box-6 `End of turn` show the decider, simultaneous `Headline` selection omits a side, `Game over`
+     shows no round), DEFCON, VP, Mil Ops, Space Race, China Card; the connection
+     and whose move it is (including simultaneous headline readiness and your committed headline;
+     the tab title too; a vibration on Android when it becomes yours).
    - **Board**: a tile per region -- each side's `battlegrounds-countries` controlled, as the
      engine's scoring counts them (`regionScores`), US blue / USSR red; the standings, the net if
      scored now, where its scoring card is as you may know it (`cardWhere`), the open decision's
@@ -675,24 +685,30 @@ web/ui/
      (open behind something: a background tab, a locked phone) or red (not connected), from each
      socket's `visible` (`OnlineGame.setVisible`, on `visibilitychange`). Each tap (`pointerdown`)
      sends a content-free `activity`, at most every 2 s, which the other page shows as a pulse.
-   - **Turn notifications (Web Push)**: the page is installable (`public/manifest.webmanifest`, no
+   - **Turn notifications (ntfy & Web Push)**: the page is installable (`public/manifest.webmanifest`, no
      `start_url`, so a Home Screen app opens the seat it was added from; `public/sw.js` shows a push
      and opens its seat; its small icon is `badge-96.png`, white on clear, since Android draws a
-     badge from its alpha alone and an opaque icon shows as a white square). The 🔔 in the status line subscribes (`registerDevice`: `pushKey`,
-     `subscribeSeat`); on an iPhone outside the Home Screen it explains the install instead. It shows
-     as on only when this device's `Notification.permission` is `granted` *and* it subscribed for the
-     game (a flag set in an Android browser tab says nothing of the installed app, whose permission
-     Android keeps apart), and a game whose notifications are on registers again each time it opens
-     (`refreshNotifications`). Tapping the 🔔 when on offers *Send a test* (`testPushSeat`, the
-     relay's `push-test`): it reports where a push stops -- the relay has no device, the push service
-     refused it, it never reached the service worker (sw.js posts each push to the open pages), or it
-     was shown and the device hides it -- with the setting to change. The last batch of a send carries
-     `next` (`OnlineHost.next`: who moves now, and the mover's last play as the next player's view
-     reads it -- a face-down headline stays face down); the relay pushes to that seat's phones unless
-     one of its pages is visible *and* has said something in the last two minutes (`inFrontOf`, the
-     relay's `room.ts`: a computer's tab left open, or a phone's dead socket from before its network
-     changed, once silenced every push), and sw.js drops a push whose game is open, focused and
-     visible on that device (the test push excepted, `always`). The start screen lists this device's games (`ts.play.games`; ☰ in the
+     badge from its alpha alone and an opaque icon shows as a white square). Tapping the bell in the
+     status line opens a unified Notifications sheet offering both:
+     - **ntfy app** (`setNtfySeat`, relay's `/ntfy`): generates a private 128-bit topic (`ts-...`,
+       kept in `ts.play.ntfy.draft` across app switches and saved per device in `ts.play.ntfy` once
+       confirmed), links `ntfy://ntfy.sh/<topic>` to subscribe in the native `ntfy` app, tests via
+       `testPushSeat(..., "ntfy")`, and auto-registers the saved topic on every game opened on this
+       device (`refreshNotifications`). Works reliably on Android while locked.
+     - **Browser notifications (Web Push)** (`registerDevice`: `pushKey`, `subscribeSeat`,
+       `unsubscribeSeat`): shows as on only when this device's `Notification.permission` is
+       `granted` *and* it subscribed for the game (a flag set in an Android browser tab says nothing
+       of the installed app, whose permission Android keeps apart), re-registers on open
+       (`refreshNotifications`), offers *Send a test* (`testPushSeat(..., "web")`, reporting where a
+       push stops -- the relay has no device, the push service refused it, it never reached the
+       service worker, or the device hides it) and *Turn off* (`/push-remove`).
+     The last batch of a send carries `next` (`OnlineHost.next`: who moves now, and the mover's last
+     play as the next player's view reads it -- a face-down headline stays face down); the relay
+     pushes to that seat's Web Push targets and/or `ntfy` topic unless one of its pages is visible
+     *and* has said something in the last two minutes (`inFrontOf`, the relay's `room.ts`: a
+     computer's tab left open, or a phone's dead socket from before its network changed, once
+     silenced every push), and sw.js drops a Web Push whose game is open, focused and visible on
+     that device (the test push excepted, `always`). The start screen lists this device's games (`ts.play.games`; ☰ in the
      tabs opens it) and takes a pasted link, since an installed app keeps its own storage. Each game's
      state -- turn, round, VP, whose move, or how it ended -- is its relay steps played in the page's
      engine (`fetchRoom`, `gameState`), games waiting on you first. *Abandon* (`abandonRoom`) marks

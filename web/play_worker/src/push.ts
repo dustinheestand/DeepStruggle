@@ -129,6 +129,35 @@ export function isSubscription(v: unknown): v is PushSubscriptionJSON {
     typeof s.keys?.p256dh === "string" && s.keys.p256dh.length < 200 && typeof s.keys?.auth === "string" && s.keys.auth.length < 100;
 }
 
+/** Valid ntfy topic name: letters, digits, hyphens, underscores (1..64 chars, no path/query). */
+export const NTFY_TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isNtfyTopic(v: unknown): v is string {
+  return typeof v === "string" && NTFY_TOPIC_RE.test(v);
+}
+
+/** Default public ntfy origin when NTFY_ORIGIN is unset on the Worker. */
+export const DEFAULT_NTFY_ORIGIN = "https://ntfy.sh";
+
+/** Build the JSON body for an ntfy notification (POST to the ntfy origin root). */
+export function ntfyPayload(topic: string, title: string, message: string, click: string): {
+  topic: string; title: string; message: string; priority: number; click: string;
+} {
+  return { topic, title, message, priority: 4, click };
+}
+
+/** Send one ntfy notification to `origin` (defaults to https://ntfy.sh). Returns HTTP status (200 on success). */
+export async function sendNtfy(topic: string, title: string, message: string, click: string,
+                               origin = DEFAULT_NTFY_ORIGIN): Promise<number> {
+  const base = origin.replace(/\/+$/, "");
+  const res = await fetch(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(ntfyPayload(topic, title, message, click)),
+  });
+  return res.status;
+}
+
 /** Send one push. The status: 201 sent; 404 or 410, the subscription is gone. */
 export async function sendPush(sub: PushSubscriptionJSON, payload: object,
                                vapid: { subject: string; publicKey: string; privateJwk: JsonWebKey }): Promise<number> {

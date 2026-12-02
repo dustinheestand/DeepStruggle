@@ -11,8 +11,9 @@
  * The transport is a `Connect` so a test can link two pages without a network.
  */
 import {
-  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, MAX_BATCH, NextToMove, Presence, PushKeyResponse, PushTestResponse,
-  RoomSnapshot, Seat, ServerMessage, SubscribeRequest, WireStep, sameSteps,
+  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, HeadlineStatus, MAX_BATCH, NextToMove, NtfyRequest,
+  Presence, PushKeyResponse, PushTestRequest, PushTestResponse, RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest,
+  WireStep, sameSteps,
 } from "./online_protocol";
 
 export interface Link {
@@ -78,6 +79,10 @@ export class OnlineGame {
   seen: Record<Seat, Presence> = { US: "offline", USSR: "offline" };
   /** Set once either player gave the game up: no more moves. */
   abandoned: Abandoned | null = null;
+  /** Pending simultaneous headline at the current step count, if either seat has committed. */
+  headline: HeadlineStatus | null = null;
+  /** Simultaneous headline committed locally (including while offline), waiting for relay ack. */
+  private queuedHeadline: { at: number; step: WireStep; next?: NextToMove } | null = null;
   /** This page is in front of its player (the relay's presence, and whether to notify). */
   private visible = true;
   private lastActivity = 0;
@@ -128,14 +133,34 @@ export class OnlineGame {
     const local = this.host.steps();
     const limit = Math.min(local.length, this.host.pushable?.() ?? local.length);
     if (this.sent >= limit) return;
-    // Who moves next is the position after every step being sent: told with the last batch.
-    const next = limit === local.length ? this.host.next?.() ?? null : null;
+    // Who moves next is the position after every step being sent: told with the last batch
+    // (omitted when a queued simultaneous headline immediately follows at this step).
+    const next = limit === local.length && this.queuedHeadline?.at !== local.length ? this.host.next?.() ?? null : null;
     while (this.sent < limit) {
       const batch = local.slice(this.sent, Math.min(limit, this.sent + MAX_BATCH));
       const last = this.sent + batch.length >= limit;
       this.link.send({ t: "move", at: this.sent, steps: batch, rewinds: this.rewinds, ...(last && next ? { next } : {}) });
       this.sent += batch.length;
     }
+  }
+
+  /** Commit a simultaneous headline card: held secret on the relay until both seats pick, or
+   *  re-sent on reconnect if committed while offline. */
+  sendHeadline(at: number, step: WireStep, next?: NextToMove): void {
+    if (this.status === "desync") return;
+    this.queuedHeadline = { at, step, ...(next ? { next } : {}) };
+    this.headline = { at, mine: step, otherPicked: this.headline?.at === at ? this.headline.otherPicked : false };
+    this.pushHeadline();
+  }
+
+  private pushHeadline(): void {
+    if (!this.connected || !this.link || this.status === "desync" || !this.queuedHeadline) return;
+    if (this.queuedHeadline.at !== this.host.steps().length) {
+      this.queuedHeadline = null;
+      return;
+    }
+    const { at, step, next } = this.queuedHeadline;
+    this.link.send({ t: "headline", at, step, rewinds: this.rewinds, ...(next ? { next } : {}) });
   }
 
   /** The page came in front of its player, or went behind something. */
@@ -218,6 +243,14 @@ export class OnlineGame {
       this.host.changed();
       return;
     }
+    if (m.t === "headline") {
+      if (m.headline.at === this.host.steps().length) {
+        this.headline = m.headline;
+        if (m.headline.mine && this.queuedHeadline?.at === m.headline.at) this.queuedHeadline = null;
+        this.host.changed();
+      }
+      return;
+    }
     if (m.t === "error") {
       console.warn("play relay:", m.why);
       return;
@@ -250,8 +283,18 @@ export class OnlineGame {
         if (why) return this.fail(why);
       }
       this.sent = m.steps.length;
+      const localLen = this.host.steps().length;
+      this.headline = m.headline && m.headline.at === localLen ? m.headline : null;
+      if (this.queuedHeadline) {
+        if (rewound || this.queuedHeadline.at !== localLen || this.headline?.mine) {
+          this.queuedHeadline = null;
+        } else {
+          this.headline = { at: localLen, mine: this.queuedHeadline.step, otherPicked: this.headline?.otherPicked ?? false };
+        }
+      }
       this.host.changed();
       this.push();
+      this.pushHeadline();
       return;
     }
     // Moves: the other side's, or this page's own coming back.
@@ -261,13 +304,22 @@ export class OnlineGame {
     if (m.at > local.length) return this.resync();
     const overlap = Math.min(local.length - m.at, m.steps.length);
     if (!sameSteps(local.slice(m.at, m.at + overlap), m.steps.slice(0, overlap))) return this.resync();
+    const resolvedHeadline = (this.headline?.at === m.at || this.queuedHeadline?.at === m.at) && m.by === this.side;
     const rest = m.steps.slice(overlap);
+    if (this.headline && this.headline.at < m.at + m.steps.length) this.headline = null;
+    if (this.queuedHeadline && this.queuedHeadline.at < m.at + m.steps.length) this.queuedHeadline = null;
     if (rest.length) {
       const why = this.host.apply(rest);
       if (why) return this.fail(why);
     }
     this.sent = Math.max(this.sent, m.at + m.steps.length);
     this.host.changed();
+    // When our headline commit completed the pair, only now (after applying both cards) does the
+    // page know who moves next: tell the relay so the other side gets pushed if it is their move.
+    if (resolvedHeadline && rest.length > 0 && this.connected && this.link) {
+      const next = this.host.next?.() ?? null;
+      if (next && next.side !== this.side) this.link.send({ t: "notify", at: this.host.steps().length, next });
+    }
   }
 }
 
@@ -398,11 +450,33 @@ export async function subscribeSeat(endpoint: string, room: string, seat: string
   if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
 }
 
-/** Push a test notification to `seat`'s devices now: what each push service said. */
-export async function testPushSeat(endpoint: string, room: string, seat: string): Promise<PushTestResponse["sent"]> {
-  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/push-test?seat=${encodeURIComponent(seat)}`, {
+/** Tell the relay to stop pushing to one browser subscription for `seat` in `room`. */
+export async function unsubscribeSeat(endpoint: string, room: string, seat: string, pushEndpoint: string): Promise<void> {
+  const body: UnsubscribeRequest = { endpoint: pushEndpoint };
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/push-remove?seat=${encodeURIComponent(seat)}`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
+  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+}
+
+/** Set (or clear, with empty `topic`) an ntfy topic for `seat` in `room`. */
+export async function setNtfySeat(endpoint: string, room: string, seat: string, body: NtfyRequest): Promise<void> {
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/ntfy?seat=${encodeURIComponent(seat)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+}
+
+/** Push a test notification to `seat`'s devices now: what each service said. */
+export async function testPushSeat(endpoint: string, room: string, seat: string, channel?: PushTestRequest["channel"]): Promise<PushTestResponse["sent"]> {
+  const init: RequestInit = channel
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ channel } satisfies PushTestRequest) }
+    : { method: "POST" };
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/push-test?seat=${encodeURIComponent(seat)}`, init);
   const body = (await res.json().catch(() => ({}))) as Partial<PushTestResponse> & { error?: string };
   if (!res.ok || !body.sent) throw new Error(body.error ?? `HTTP ${res.status}`);
   return body.sent;
