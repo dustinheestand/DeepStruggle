@@ -448,9 +448,9 @@ body.play-starting .play-decision { display: none; }
 .notify-result { margin-top: 12px; }
 .notify-result:empty { display: none; }
 .sheet-sep { border: none; border-top: 1px solid var(--border-color); margin: 16px 0; }
-.ntfy-input { margin: 8px 0 10px; }
-.ntfy-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.ntfy-actions .btn { flex: 1 1 auto; text-align: center; text-decoration: none; }
+.notify-input { margin: 8px 0 10px; }
+.notify-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.notify-actions .btn { flex: 1 1 auto; text-align: center; text-decoration: none; }
 .notify-bar {
   display: flex;
   align-items: center;

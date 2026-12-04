@@ -685,7 +685,7 @@ web/ui/
      (open behind something: a background tab, a locked phone) or red (not connected), from each
      socket's `visible` (`OnlineGame.setVisible`, on `visibilitychange`). Each tap (`pointerdown`)
      sends a content-free `activity`, at most every 2 s, which the other page shows as a pulse.
-   - **Turn notifications (global per device: ntfy & Web Push)**: the page is installable
+   - **Turn notifications (global per device: Discord webhook & Web Push)**: the page is installable
      (`public/manifest.webmanifest`, no `start_url`, so a Home Screen app opens the seat it was
      added from; `public/sw.js` shows a push and opens its seat; its small icon is `badge-96.png`,
      white on clear, since Android draws a badge from its alpha alone and an opaque icon shows as a
@@ -693,11 +693,12 @@ web/ui/
      *Notifications* section on the start screen or via the 🔔 shortcut in any game's status bar,
      automatically synced across every seat in `ts.play.games` whenever changed, and auto-registered
      on every game opened (`refreshNotifications`):
-     - **ntfy app** (`setNtfySeat`, relay's `/ntfy`): one private 128-bit topic (`ts-...`, kept in
-       `ts.play.ntfy.draft` across app switches and saved globally in `ts.play.ntfy`) shared by all
-       games on this device, linking `ntfy://ntfy.sh/<topic>` to subscribe in the native `ntfy` app
-       and testing via `testPushSeat(..., "ntfy")` (or directly to `ntfy.sh` if no games exist yet).
-       Works reliably on Android while locked.
+     - **Discord webhook** (`setDiscordSeat`, relay's `/discord` and `/discord-test`): one private
+       Discord channel webhook URL saved globally in `ts.play.discord` (never printed on the start
+       screen summary, which shows only `Discord`), validated and canonicalized by
+       `normalizeDiscordWebhook`, synced across all saved games, and tested via
+       `testPushSeat(..., "discord")` (or `/discord-test` if no games exist yet). Reliable on
+       phones without shared-IP rate-limit issues.
      - **Browser notifications (Web Push)** (`ensureBrowserSubscription`, `subscribeSeat`,
        `unsubscribeSeat`): stored globally in `ts.play.notify.browser` (migrating any legacy
        per-room `ts.play.notify.<room>` key), showing as on only when `Notification.permission` is
@@ -705,9 +706,11 @@ web/ui/
        installed app, whose permission Android keeps apart), offering *Send a test*
        (`testPushSeat(..., "web")`, reporting where a push stops) and *Turn off* (`/push-remove`
        across all saved games).
+     - **Legacy `ntfy`** (`setNtfySeat`, relay's `/ntfy`): kept on the relay for compatibility; the
+       sheet shows a *Turn off* section only on devices that still have a saved `ts.play.ntfy`.
      The last batch of a send carries `next` (`OnlineHost.next`: who moves now, and the mover's last
      play as the next player's view reads it -- a face-down headline stays face down); the relay
-     pushes to that seat's Web Push targets and/or `ntfy` topic unless one of its pages is visible
+     pushes to that seat's Web Push targets, Discord webhook, and/or `ntfy` topic unless one of its pages is visible
      *and* has said something in the last two minutes (`inFrontOf`, the relay's `room.ts`: a
      computer's tab left open, or a phone's dead socket from before its network changed, once
      silenced every push), and sw.js drops a Web Push whose game is open, focused and visible on

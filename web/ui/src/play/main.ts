@@ -27,10 +27,10 @@ import { ActionHud } from "../action_hud";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
-  OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setNtfySeat, subscribeSeat, testPushSeat,
-  unsubscribeSeat, webSocketConnect,
+  OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
+  subscribeSeat, testDiscordWebhook, testPushSeat, unsubscribeSeat, webSocketConnect,
 } from "../game/online";
-import { RoomSnapshot, Seat, WireStep, otherSeat } from "../game/online_protocol";
+import { RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
 import {
   applyWireSteps, isSimultaneousHeadline, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -71,6 +71,7 @@ function deciderOf(s: GameState): Seat | null {
 const GAMES_KEY = "ts.play.games";
 const BROWSER_NOTIFY_KEY = "ts.play.notify.browser";
 const LEGACY_NOTIFY_PREFIX = "ts.play.notify.";
+const DISCORD_KEY = "ts.play.discord";
 const NTFY_KEY = "ts.play.ntfy";
 const NTFY_DRAFT_KEY = "ts.play.ntfy.draft";
 const NTFY_TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -114,13 +115,6 @@ function parseNtfyTopic(raw: string): string | null {
   let s = raw.trim();
   s = s.replace(/^(?:https?|ntfy):\/\/ntfy\.sh\//i, "").replace(/\/+$/, "");
   return NTFY_TOPIC_RE.test(s) ? s : null;
-}
-
-/** A random private ntfy topic (128 bits of entropy, safe to subscribe on ntfy.sh). */
-function randomNtfyTopic(): string {
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  const tok = btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return `ts-${tok}`;
 }
 
 interface SavedSeat {
@@ -557,24 +551,14 @@ class PlayApp {
     return [...map.values()];
   }
 
-  /** This device's global ntfy topic (shared across all games), or empty when off. */
-  private ntfyTopic(): string {
-    try { return parseNtfyTopic(localStorage.getItem(NTFY_KEY) ?? "") ?? ""; } catch { return ""; }
+  /** This device's global Discord webhook URL (shared across all games), or empty when off. */
+  private discordWebhook(): string {
+    try { return normalizeDiscordWebhook(localStorage.getItem(DISCORD_KEY) ?? "") ?? ""; } catch { return ""; }
   }
 
-  /** Topic to pre-fill in the Notifications sheet: saved topic, draft across app switch, or fresh random. */
-  private ntfyDraftTopic(): string {
-    const saved = this.ntfyTopic();
-    if (saved) return saved;
-    try {
-      const draft = parseNtfyTopic(localStorage.getItem(NTFY_DRAFT_KEY) ?? "");
-      if (draft) return draft;
-      const fresh = randomNtfyTopic();
-      localStorage.setItem(NTFY_DRAFT_KEY, fresh);
-      return fresh;
-    } catch {
-      return randomNtfyTopic();
-    }
+  /** This device's legacy global ntfy topic (shared across all games), or empty when off. */
+  private ntfyTopic(): string {
+    try { return parseNtfyTopic(localStorage.getItem(NTFY_KEY) ?? "") ?? ""; } catch { return ""; }
   }
 
   private browserNotifyState(): "on" | "ask" | "install" | "blocked" | "none" {
@@ -595,7 +579,7 @@ class PlayApp {
   private notifyState(): "on" | "ask" | "blocked" | "none" {
     if (!this.online || !this.me || this.online.abandoned || !PLAY_ENDPOINT) return "none";
     const b = this.browserNotifyState();
-    if (this.ntfyTopic() || b === "on") return "on";
+    if (this.discordWebhook() || this.ntfyTopic() || b === "on") return "on";
     if (b === "blocked") return "blocked";
     return "ask";
   }
@@ -603,9 +587,10 @@ class PlayApp {
   /** Short summary of this device's global notification channels, for the start screen. */
   private notifySummaryText(): string {
     const parts: string[] = [];
+    if (this.discordWebhook()) parts.push(t("app:play.notifySummaryDiscord"));
+    if (this.browserNotifyState() === "on") parts.push(t("app:play.notifySummaryBrowser"));
     const topic = this.ntfyTopic();
     if (topic) parts.push(t("app:play.notifySummaryNtfy", { topic }));
-    if (this.browserNotifyState() === "on") parts.push(t("app:play.notifySummaryBrowser"));
     return parts.length ? parts.join(" · ") : t("app:play.notifySummaryOff");
   }
 
@@ -650,6 +635,21 @@ class PlayApp {
     return ok;
   }
 
+  /** Set or clear `webhook` on every saved seat on this device; returns seats that succeeded. */
+  private async syncDiscordAll(webhook: string): Promise<Array<{ room: string; seat: string; url: string }>> {
+    const seats = this.allSavedSeats();
+    const ok: Array<{ room: string; seat: string; url: string }> = [];
+    if (this.room && this.seat) {
+      await setDiscordSeat(PLAY_ENDPOINT, this.room, this.seat, { webhook, url: webhook ? location.href : "" });
+      ok.push({ room: this.room, seat: this.seat, url: location.href });
+    }
+    const others = seats.filter(s => s.room !== this.room);
+    const settled = await Promise.allSettled(others.map(s =>
+      setDiscordSeat(PLAY_ENDPOINT, s.room, s.seat, { webhook, url: webhook ? s.url : "" }).then(() => s)));
+    for (const r of settled) if (r.status === "fulfilled") ok.push(r.value);
+    return ok;
+  }
+
   /** Set or clear `topic` on every saved seat on this device; returns seats that succeeded. */
   private async syncNtfyAll(topic: string): Promise<Array<{ room: string; seat: string; url: string }>> {
     const seats = this.allSavedSeats();
@@ -668,6 +668,10 @@ class PlayApp {
   /** On opening any online game: register this device's active global notification channel(s). */
   private refreshNotifications() {
     if (!PLAY_ENDPOINT || !this.room || !this.seat) return;
+    const discord = this.discordWebhook();
+    if (discord) {
+      setDiscordSeat(PLAY_ENDPOINT, this.room, this.seat, { webhook: discord, url: location.href }).catch(e => console.warn("discord:", e));
+    }
     if (this.browserNotifyState() === "on") {
       this.ensureBrowserSubscription()
         .then(sub => subscribeSeat(PLAY_ENDPOINT, this.room, this.seat, { subscription: sub, url: location.href }))
@@ -679,11 +683,12 @@ class PlayApp {
     }
   }
 
-  /** Open the global Notifications sheet (from the start screen or any game): ntfy + Browser Web Push. */
-  private openNotificationsSheet(note?: { ntfy?: string; browser?: string }) {
+  /** Open the global Notifications sheet (from the start screen or any game): Discord webhook + Browser Web Push. */
+  private openNotificationsSheet(note?: { discord?: string; discordDraft?: string; browser?: string; ntfy?: string }) {
     if (!PLAY_ENDPOINT) return;
+    const activeDiscord = this.discordWebhook();
+    const discordVal = note?.discordDraft ?? activeDiscord;
     const activeNtfy = this.ntfyTopic();
-    const topic = activeNtfy || this.ntfyDraftTopic();
     const b = this.browserNotifyState();
     const ua = navigator.userAgent;
     const how = /iPhone|iPad|iPod/.test(ua) ? t("app:play.unblock.ios")
@@ -703,94 +708,90 @@ class PlayApp {
       : b === "blocked"
       ? `<p>${t("app:play.notifyBlocked")}</p><p>${how}</p>`
       : `<p class="play-dim">${t("app:play.notifyBrowserNone")}</p>`;
+    const legacyNtfyHtml = activeNtfy || note?.ntfy
+      ? `<hr class="sheet-sep">
+         <h3>${t("app:play.ntfyLegacyTitle")}</h3>
+         ${activeNtfy ? `<p class="play-dim">${escapeHtml(t("app:play.notifySummaryNtfy", { topic: activeNtfy }))}</p>
+         <div class="notify-actions">
+           <button class="btn btn-secondary" data-ntfy-off>${t("app:play.ntfyOff")}</button>
+         </div>` : ""}
+         <p id="ntfy-result" class="notify-result">${note?.ntfy ? escapeHtml(note.ntfy) : ""}</p>`
+      : "";
     this.sheet(`<h2>${t("app:play.notifyTitle")}</h2>
-      <h3>${t("app:play.ntfyTitle")}</h3>
-      <p class="play-dim">${t("app:play.ntfyIntro")}</p>
-      <input id="ntfy-topic" class="invite-link ntfy-input" autocomplete="off" spellcheck="false"
-        value="${escapeHtml(topic)}" placeholder="${escapeHtml(t("app:play.ntfyPlaceholder"))}">
-      <div class="ntfy-actions">
-        <a class="btn btn-secondary" data-ntfy-open href="ntfy://ntfy.sh/${encodeURIComponent(topic)}">${t("app:play.ntfyOpen")}</a>
-        <button class="btn btn-secondary" data-ntfy-copy>${t("app:play.ntfyCopy")}</button>
-        <button class="btn btn-primary" data-ntfy-save>${t("app:play.ntfySave")}</button>
-        ${activeNtfy ? `<button class="btn btn-secondary" data-ntfy-off>${t("app:play.ntfyOff")}</button>` : ""}
+      <h3>${t("app:play.discordTitle")}</h3>
+      <p class="play-dim">${t("app:play.discordIntro")}</p>
+      <input id="discord-webhook" class="invite-link notify-input" type="url" autocomplete="off" spellcheck="false"
+        value="${escapeHtml(discordVal)}" placeholder="${escapeHtml(t("app:play.discordPlaceholder"))}">
+      <div class="notify-actions">
+        <button class="btn btn-primary" data-discord-save>${t("app:play.discordSave")}</button>
+        ${activeDiscord ? `<button class="btn btn-secondary" data-discord-off>${t("app:play.discordOff")}</button>` : ""}
       </div>
-      <p id="ntfy-result" class="notify-result">${note?.ntfy ? escapeHtml(note.ntfy) : ""}</p>
+      <p id="discord-result" class="notify-result">${note?.discord ? escapeHtml(note.discord) : ""}</p>
       <hr class="sheet-sep">
       <h3>${t("app:play.notifyBrowserTitle")}</h3>
-      ${browserHtml}`);
-    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
-    const open = document.querySelector<HTMLAnchorElement>("[data-ntfy-open]");
-    input?.addEventListener("input", () => {
-      const parsed = parseNtfyTopic(input.value);
-      if (parsed) {
-        try { localStorage.setItem(NTFY_DRAFT_KEY, parsed); } catch { /* no storage */ }
-        if (open) open.href = `ntfy://ntfy.sh/${encodeURIComponent(parsed)}`;
-      }
-    });
+      ${browserHtml}
+      ${legacyNtfyHtml}`);
   }
 
-  private async saveNtfy() {
+  private async saveDiscord() {
     const say = (text: string) => {
-      const out = document.getElementById("ntfy-result");
+      const out = document.getElementById("discord-result");
       if (out) out.textContent = text;
     };
-    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
-    const topic = parseNtfyTopic(input?.value ?? "");
-    if (!topic) return say(t("app:play.ntfyBadTopic"));
-    if (input) input.value = topic;
-    say(t("app:play.ntfySaving"));
+    const input = document.getElementById("discord-webhook") as HTMLInputElement | null;
+    const webhook = normalizeDiscordWebhook(input?.value ?? "");
+    if (!webhook) return say(t("app:play.discordBadUrl"));
+    if (input) input.value = webhook;
+    const prev = this.discordWebhook();
+    say(t("app:play.discordSaving"));
     try {
-      const okSeats = await this.syncNtfyAll(topic);
-      try {
-        localStorage.setItem(NTFY_KEY, topic);
-        localStorage.removeItem(NTFY_DRAFT_KEY);
-      } catch { /* no storage */ }
-      this.updateNotifyUi();
+      const okSeats = await this.syncDiscordAll(webhook);
       const target = okSeats[0];
-      if (target) {
-        const sent = await testPushSeat(PLAY_ENDPOINT, target.room, target.seat, "ntfy");
-        if (sent.some(x => x.status >= 200 && x.status < 300)) {
-          this.openNotificationsSheet({ ntfy: t("app:play.ntfySent") });
-        } else {
-          const detail = sent.length
-            ? sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}` : (x.error ?? "?")}`).join(", ")
-            : "no response";
-          this.openNotificationsSheet({ ntfy: t("app:play.ntfyRefused", { detail }) });
-        }
+      const sent = target
+        ? await testPushSeat(PLAY_ENDPOINT, target.room, target.seat, "discord")
+        : await testDiscordWebhook(PLAY_ENDPOINT, webhook);
+      if (sent.some(x => x.status >= 200 && x.status < 300)) {
+        try { localStorage.setItem(DISCORD_KEY, webhook); } catch { /* no storage */ }
+        this.updateNotifyUi();
+        this.openNotificationsSheet({ discord: t("app:play.discordSent") });
         return;
       }
-      // No saved games yet on this device: send a direct test to ntfy.sh so setup can be verified
-      // from the start screen before starting a game.
-      try {
-        const res = await fetch("https://ntfy.sh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            topic,
-            title: "Twilight Struggle",
-            message: "Test: notifications reach this phone",
-            priority: 4,
-            click: location.href,
-          }),
-        });
-        this.openNotificationsSheet({
-          ntfy: res.ok ? t("app:play.ntfySent") : t("app:play.ntfyRefused", { detail: `ntfy.sh: HTTP ${res.status}` }),
-        });
-      } catch {
-        this.openNotificationsSheet({ ntfy: t("app:play.ntfySavedNoTest") });
+      const detail = sent.length
+        ? sent.map(x => `${x.host}: ${x.status ? `HTTP ${x.status}${x.error ? ` (${x.error})` : ""}` : (x.error ?? "?")}`).join(", ")
+        : "no response";
+      if (sent.some(x => x.status === 401 || x.status === 404)) {
+        // Invalid or deleted webhook: restore previous room setting and keep the pasted text in the box to fix.
+        await this.syncDiscordAll(prev).catch(() => { /* ignore */ });
+        this.updateNotifyUi();
+        this.openNotificationsSheet({ discord: t("app:play.discordRefused", { detail }), discordDraft: webhook });
+        return;
       }
+      try { localStorage.setItem(DISCORD_KEY, webhook); } catch { /* no storage */ }
+      this.updateNotifyUi();
+      this.openNotificationsSheet({ discord: t("app:play.discordRefused", { detail }) });
     } catch (e) {
-      say(t("app:play.ntfyFailed", { error: e instanceof Error ? e.message : String(e) }));
+      say(t("app:play.discordFailed", { error: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+
+  private async disableDiscord() {
+    try {
+      await this.syncDiscordAll("");
+      try { localStorage.removeItem(DISCORD_KEY); } catch { /* no storage */ }
+      this.updateNotifyUi();
+      this.openNotificationsSheet({ discord: t("app:play.discordOffDone") });
+    } catch (e) {
+      const out = document.getElementById("discord-result");
+      if (out) out.textContent = t("app:play.discordFailed", { error: e instanceof Error ? e.message : String(e) });
     }
   }
 
   private async disableNtfy() {
-    const prev = this.ntfyTopic();
     try {
       await this.syncNtfyAll("");
       try {
         localStorage.removeItem(NTFY_KEY);
-        if (prev) localStorage.setItem(NTFY_DRAFT_KEY, prev);
+        localStorage.removeItem(NTFY_DRAFT_KEY);
       } catch { /* no storage */ }
       this.updateNotifyUi();
       this.openNotificationsSheet({ ntfy: t("app:play.ntfyOffDone") });
@@ -798,19 +799,6 @@ class PlayApp {
       const out = document.getElementById("ntfy-result");
       if (out) out.textContent = t("app:play.ntfyFailed", { error: e instanceof Error ? e.message : String(e) });
     }
-  }
-
-  private async copyNtfy(btn: HTMLElement) {
-    const input = document.getElementById("ntfy-topic") as HTMLInputElement | null;
-    const text = parseNtfyTopic(input?.value ?? "") ?? (input?.value.trim() ?? "");
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      input?.select();
-      document.execCommand("copy");
-    }
-    btn.textContent = t("app:online.copied");
   }
 
   private async enableBrowserNotifications() {
@@ -1925,10 +1913,9 @@ class PlayApp {
       if (el.closest("[data-notify-browser]")) return void this.enableBrowserNotifications();
       if (el.closest("[data-notify-off]")) return void this.disableBrowserNotifications();
       if (el.closest("[data-notify-test]")) return void this.testNotifications();
-      if (el.closest("[data-ntfy-save]")) return void this.saveNtfy();
+      if (el.closest("[data-discord-save]")) return void this.saveDiscord();
+      if (el.closest("[data-discord-off]")) return void this.disableDiscord();
       if (el.closest("[data-ntfy-off]")) return void this.disableNtfy();
-      const copyNtfyBtn = el.closest<HTMLElement>("[data-ntfy-copy]");
-      if (copyNtfyBtn) return void this.copyNtfy(copyNtfyBtn);
       if (el.closest("[data-close-sheet]")) return this.closeSheet();
       if (el.closest("[data-space]")) return this.showSpace();
       const effect = el.closest<HTMLElement>("[data-effect]");

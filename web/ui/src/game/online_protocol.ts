@@ -149,9 +149,22 @@ export interface NtfyRequest {
   url: string;
 }
 
+/** POST /rooms/<room>/discord?seat=<secret>: set a Discord webhook URL for this seat, or clear it
+ *  when `webhook` is empty. */
+export interface DiscordRequest {
+  webhook: string;
+  url: string;
+}
+
+/** POST /discord-test: send a fixed test message to a Discord webhook before any game exists on
+ *  this device (Discord rejects direct browser fetch via CORS). */
+export interface DiscordTestRequest {
+  webhook: string;
+}
+
 /** POST /rooms/<room>/push-test?seat=<secret>: optional channel filter (absent: test all). */
 export interface PushTestRequest {
-  channel?: "web" | "ntfy";
+  channel?: "web" | "ntfy" | "discord";
 }
 
 /** POST /rooms/<room>/push-test?seat=<secret>: what each of the seat's notification targets said
@@ -193,4 +206,41 @@ export function otherSeat(s: Seat): Seat {
 
 export function sameSteps(a: readonly WireStep[], b: readonly WireStep[]): boolean {
   return a.length === b.length && a.every((s, i) => s.every((x, j) => x === b[i][j]));
+}
+
+const DISCORD_WEBHOOK_HOSTS = new Set(["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"]);
+const DISCORD_WEBHOOK_PATH_RE = /^\/api(?:\/v\d{1,2})?\/webhooks\/(\d{17,22})\/([A-Za-z0-9._-]{32,128})\/?$/;
+const DISCORD_SNOWFLAKE_RE = /^\d{17,22}$/;
+
+/**
+ * Validate and canonicalize a Discord webhook URL (optionally with `?thread_id=<snowflake>`).
+ * Returns null for any non-Discord host, non-HTTPS scheme, extra query parameters, credentials,
+ * fragment, or malformed ID/token, so the relay cannot be used as an SSRF proxy.
+ */
+export function normalizeDiscordWebhook(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || s.length > 512) return null;
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port || u.hash) return null;
+  if (!DISCORD_WEBHOOK_HOSTS.has(u.hostname)) return null;
+  const m = DISCORD_WEBHOOK_PATH_RE.exec(u.pathname);
+  if (!m) return null;
+  const [, id, token] = m;
+  if (token.includes("..")) return null;
+  let threadId: string | null = null;
+  for (const [k, v] of u.searchParams.entries()) {
+    if (k !== "thread_id" || threadId !== null || !DISCORD_SNOWFLAKE_RE.test(v)) return null;
+    threadId = v;
+  }
+  return `https://${u.hostname}/api/webhooks/${id}/${token}${threadId ? `?thread_id=${threadId}` : ""}`;
+}
+
+export function isDiscordWebhook(v: unknown): v is string {
+  return normalizeDiscordWebhook(v) !== null;
 }

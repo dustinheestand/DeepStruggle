@@ -9,7 +9,8 @@
  *   signed with the relay's key, whose public half the page subscribed with.
  */
 
-import type { PushSubscriptionJSON } from "../../ui/src/game/online_protocol";
+import { isDiscordWebhook, normalizeDiscordWebhook, type PushSubscriptionJSON } from "../../ui/src/game/online_protocol";
+export { isDiscordWebhook, normalizeDiscordWebhook };
 export type { PushSubscriptionJSON };
 
 const enc = new TextEncoder();
@@ -146,16 +147,69 @@ export function ntfyPayload(topic: string, title: string, message: string, click
   return { topic, title, message, priority: 4, click };
 }
 
-/** Send one ntfy notification to `origin` (defaults to https://ntfy.sh). Returns HTTP status (200 on success). */
+/** Read a brief error message from a non-2xx JSON or text response (Discord / ntfy). */
+async function readErrorBody(res: Response): Promise<string | undefined> {
+  try {
+    const text = (await res.text()).trim();
+    if (!text) return undefined;
+    try {
+      const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
+      const msg = typeof parsed.message === "string" && parsed.message ? parsed.message
+        : typeof parsed.error === "string" && parsed.error ? parsed.error : "";
+      return (msg || text).slice(0, 160);
+    } catch {
+      return text.slice(0, 160);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** Send one ntfy notification to `origin` (defaults to https://ntfy.sh). Returns HTTP status (200 on success) and any error message. */
 export async function sendNtfy(topic: string, title: string, message: string, click: string,
-                               origin = DEFAULT_NTFY_ORIGIN): Promise<number> {
+                               origin = DEFAULT_NTFY_ORIGIN): Promise<{ status: number; error?: string }> {
   const base = origin.replace(/\/+$/, "");
   const res = await fetch(base, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(ntfyPayload(topic, title, message, click)),
   });
-  return res.status;
+  if (res.ok) return { status: res.status };
+  const error = await readErrorBody(res);
+  return error ? { status: res.status, error } : { status: res.status };
+}
+
+/** Build the JSON body for a Discord webhook notification.
+ *  Uses `flags: 4` (SUPPRESS_EMBEDS) and `<url>` so Discord neither clutters the channel with
+ *  link-preview cards nor crawls the private seat URL, and clears `allowed_mentions` defensively. */
+export function discordPayload(message: string, url?: string): {
+  username: string; content: string; flags: number; allowed_mentions: { parse: [] };
+} {
+  return {
+    username: "Twilight Struggle",
+    content: url ? `${message}\n[Open game](<${url}>)` : message,
+    flags: 4,
+    allowed_mentions: { parse: [] },
+  };
+}
+
+/** Send one Discord webhook notification. Returns HTTP status (204/200 on success; 401/404 when
+ *  revoked or deleted) and any error message. */
+export async function sendDiscord(webhook: string, message: string, url?: string): Promise<{ status: number; error?: string }> {
+  const clean = normalizeDiscordWebhook(webhook);
+  if (!clean) throw new Error("not a Discord webhook URL");
+  const res = await fetch(clean, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      // Explicit User-Agent avoids Cloudflare error 1010 on Worker -> Discord webhook fetches.
+      "User-Agent": "DiscordBot (https://dustinheestand.github.io/DeepStruggle/, 1.0)",
+    },
+    body: JSON.stringify(discordPayload(message, url)),
+  });
+  if (res.ok) return { status: res.status };
+  const error = await readErrorBody(res);
+  return error ? { status: res.status, error } : { status: res.status };
 }
 
 /** Send one push. The status: 201 sent; 404 or 410, the subscription is gone. */

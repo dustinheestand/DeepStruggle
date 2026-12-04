@@ -8,8 +8,10 @@
  *   POST /rooms/<room>/push?seat=<secret> {subscription, url} -> tell this phone when it is the seat's move
  *   POST /rooms/<room>/push-remove?seat=<secret> {endpoint}   -> stop telling this browser endpoint
  *   POST /rooms/<room>/ntfy?seat=<secret> {topic, url}        -> tell this ntfy topic when it is the seat's move (empty topic clears)
+ *   POST /rooms/<room>/discord?seat=<secret> {webhook, url}   -> tell this Discord webhook when it is the seat's move (empty webhook clears)
  *   POST /rooms/<room>/push-test?seat=<secret> {channel?}     -> push to the seat's targets now; what each
  *                                                                service said (PushTestResponse)
+ *   POST /discord-test {webhook}                              -> send a fixed test message to a Discord webhook (setup before any game)
  *   POST /rooms/<room>/abandon?seat=<secret> {forfeit?} -> give the game up: abandon it (both lists
  *                                                         drop it) or resign it (the other side wins)
  *   POST /rooms/<room>/rewind?seat=<secret> {to, from} -> take the game back to its first `to` steps
@@ -18,14 +20,18 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import {
-  AbandonRequest, CreateRoomRequest, CreateRoomResponse, NextToMove, NtfyRequest, PushKeyResponse, PushPayload, PushTestRequest,
-  PushTestResponse, RewindRequest, SEAT_NAMES, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest,
+  AbandonRequest, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest, NextToMove, NtfyRequest,
+  PushKeyResponse, PushPayload, PushTestRequest, PushTestResponse, RewindRequest, SEAT_NAMES, Seat, ServerMessage,
+  SubscribeRequest, UnsubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
-  NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf, parseClientMessage, presenceOf,
-  removePushTarget, rewindRoom, seatOf, setNtfyTarget, snapshot, syncMessage,
+  DiscordTarget, NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf,
+  parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, setDiscordTarget, setNtfyTarget, snapshot,
+  syncMessage,
 } from "./room";
-import { DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, sendNtfy, sendPush } from "./push";
+import {
+  DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, normalizeDiscordWebhook, sendDiscord, sendNtfy, sendPush,
+} from "./push";
 
 export interface Env {
   ROOMS: DurableObjectNamespace<Room>;
@@ -114,6 +120,24 @@ export default {
       return json(reply, 200, origin);
     }
 
+    if (url.pathname === "/discord-test" && req.method === "POST") {
+      if (!origin) return json({ error: "origin not allowed" }, 403, null);
+      const body = await req.json().catch(() => null) as Partial<DiscordTestRequest> | null;
+      const clean = normalizeDiscordWebhook(body?.webhook);
+      if (!clean) return json({ error: "not a Discord webhook URL" }, 400, origin);
+      const host = new URL(clean).host;
+      try {
+        const { status, error } = await sendDiscord(clean, "Test: notifications reach this channel");
+        console.log(`discord test to ${host}: HTTP ${status}${error ? ` (${error})` : ""}`);
+        const reply: PushTestResponse = { sent: [error ? { host, status, error } : { host, status }] };
+        return json(reply, 200, origin);
+      } catch (e) {
+        console.warn("discord test failed:", e);
+        const reply: PushTestResponse = { sent: [{ host, status: 0, error: String(e) }] };
+        return json(reply, 200, origin);
+      }
+    }
+
     if (url.pathname === "/rooms" && req.method === "POST") {
       if (!origin) return json({ error: "origin not allowed" }, 403, null);
       const body = await req.json().catch(() => null) as Partial<Record<keyof CreateRoomRequest, unknown>> | null;
@@ -133,7 +157,7 @@ export default {
       return json(reply, 200, origin);
     }
 
-    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-remove|\/push-test|\/ntfy|\/abandon|\/rewind)?$/);
+    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-remove|\/push-test|\/ntfy|\/discord|\/abandon|\/rewind)?$/);
     if (m && ROOM_RE.test(m[1])) {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       const seat = url.searchParams.get("seat");
@@ -178,13 +202,28 @@ export default {
         const ok = await stub.setNtfy(seat, target);
         return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
       }
+      if (m[2] === "/discord" && req.method === "POST") {
+        if (!origin) return json({ error: "origin not allowed" }, 403, null);
+        const body = await req.json().catch(() => null) as Partial<DiscordRequest> | null;
+        if (!body || typeof body.webhook !== "string") return json({ error: "no JSON body" }, 400, origin);
+        const raw = body.webhook.trim();
+        let target: DiscordTarget | null = null;
+        if (raw) {
+          const clean = normalizeDiscordWebhook(raw);
+          if (!clean) return json({ error: "not a Discord webhook URL" }, 400, origin);
+          const why = seatPageProblem(body.url, m[1], env);
+          if (why || typeof body.url !== "string") return json({ error: `not a valid page address for this room: ${why}` }, 400, origin);
+          target = { webhook: clean, url: body.url };
+        }
+        const ok = await stub.setDiscord(seat, target);
+        return ok ? json({ ok: true }, 200, origin) : json({ error: "no such room or seat" }, 404, origin);
+      }
       if (m[2] === "/push-test" && req.method === "POST") {
         if (!origin) return json({ error: "origin not allowed" }, 403, null);
         const body = await req.json().catch(() => null) as PushTestRequest | null;
-        const channel = body?.channel === "web" || body?.channel === "ntfy" ? body.channel : undefined;
+        const channel = body?.channel === "web" || body?.channel === "ntfy" || body?.channel === "discord" ? body.channel : undefined;
         if (channel === "web" && (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK)) return json({ error: "no push here" }, 404, origin);
         if (channel === "ntfy" && !ntfyOrigin(env)) return json({ error: "ntfy is disabled on this relay" }, 404, origin);
-        if (!channel && (!env.VAPID_PUBLIC || !env.VAPID_PRIVATE_JWK) && !ntfyOrigin(env)) return json({ error: "no push here" }, 404, origin);
         const sent = await stub.testPush(seat, channel);
         if (!sent) return json({ error: "no such room or seat" }, 404, origin);
         const reply: PushTestResponse = { sent };
@@ -308,13 +347,23 @@ export class Room extends DurableObject<Env> {
     return true;
   }
 
+  async setDiscord(secret: string | null, target: DiscordTarget | null): Promise<boolean> {
+    const d = await this.load();
+    const side = d ? seatOf(d, secret) : null;
+    if (!d || !side) return false;
+    setDiscordTarget(d, side, target);
+    await this.save();
+    return true;
+  }
+
   /** A test push to the seat's targets, whether or not the game is in front of it (the page's
    *  notification check): what each service said, or null for no such seat. */
-  async testPush(secret: string | null, channel?: "web" | "ntfy"): Promise<PushTestResponse["sent"] | null> {
+  async testPush(secret: string | null, channel?: "web" | "ntfy" | "discord"): Promise<PushTestResponse["sent"] | null> {
     const d = await this.load();
     const side = d ? seatOf(d, secret) : null;
     if (!d || !side) return null;
-    return this.tell(d, side, "Test: notifications reach this phone", true, channel);
+    const text = channel === "discord" ? "Test: notifications reach this channel" : "Test: notifications reach this phone";
+    return this.tell(d, side, text, true, channel);
   }
 
   /** Abandon the game, or resign it (`forfeit`): either way no more moves. A resignation is told to
@@ -469,20 +518,21 @@ export class Room extends DurableObject<Env> {
     await this.tell(d, next.side, next.note ? `${next.note} -- your move` : "Your move");
   }
 
-  /** Push `body` to `side`'s targets (Web Push and/or ntfy), unless it has the game in front of it
-   *  (`always`: even so). What each service said. */
-  private async tell(d: RoomData, side: Seat, body: string, always = false, channel?: "web" | "ntfy"): Promise<PushTestResponse["sent"]> {
+  /** Push `body` to `side`'s targets (Web Push, Discord webhook, and/or ntfy), unless it has the
+   *  game in front of it (`always`: even so). What each service said. */
+  private async tell(d: RoomData, side: Seat, body: string, always = false, channel?: "web" | "ntfy" | "discord"): Promise<PushTestResponse["sent"]> {
     const env = this.env;
     const hasVapid = !!(env.VAPID_PUBLIC && env.VAPID_PRIVATE_JWK);
-    const targets = channel !== "ntfy" && hasVapid ? (d.push?.[side] ?? []) : [];
-    const ntfyBase = channel !== "web" ? ntfyOrigin(env) : null;
+    const targets = (channel === undefined || channel === "web") && hasVapid ? (d.push?.[side] ?? []) : [];
+    const discord = channel === undefined || channel === "discord" ? d.discord?.[side] : undefined;
+    const ntfyBase = channel === undefined || channel === "ntfy" ? ntfyOrigin(env) : null;
     const ntfy = ntfyBase ? d.ntfy?.[side] : undefined;
     if (!always && inFrontOf(this.sockets().map(s => ({ side: s.a.side, visible: s.a.visible !== false, at: s.a.at })), side, Date.now())) {
       console.log(`not telling ${side}: a page of it is in front of its player`);
       return [];
     }
-    console.log(`telling ${side}: ${targets.length} phone(s)${ntfy ? " + ntfy" : ""}`);
-    if (!targets.length && !ntfy) return [];
+    console.log(`telling ${side}: ${targets.length} phone(s)${discord ? " + discord" : ""}${ntfy ? " + ntfy" : ""}`);
+    if (!targets.length && !discord && !ntfy) return [];
     const jobs: Array<Promise<{ host: string; status: number; error?: string }>> = [];
     let changed = false;
     if (targets.length) {
@@ -516,13 +566,30 @@ export class Room extends DurableObject<Env> {
         })());
       }
     }
+    if (discord) {
+      jobs.push((async () => {
+        const host = new URL(discord.webhook).host;
+        try {
+          const { status, error } = await sendDiscord(discord.webhook, body, discord.url);
+          console.log(`discord to ${host}: HTTP ${status}${error ? ` (${error})` : ""}`);
+          if (status === 401 || status === 404) {
+            setDiscordTarget(d, side, null);
+            changed = true;
+          }
+          return error ? { host, status, error } : { host, status };
+        } catch (e) {
+          console.warn("discord failed:", e);
+          return { host, status: 0, error: String(e) };
+        }
+      })());
+    }
     if (ntfy && ntfyBase) {
       jobs.push((async () => {
         const host = new URL(ntfyBase).host;
         try {
-          const status = await sendNtfy(ntfy.topic, "Twilight Struggle", body, ntfy.url, ntfyBase);
-          console.log(`ntfy to ${host}: HTTP ${status}`);
-          return { host, status };
+          const { status, error } = await sendNtfy(ntfy.topic, "Twilight Struggle", body, ntfy.url, ntfyBase);
+          console.log(`ntfy to ${host}: HTTP ${status}${error ? ` (${error})` : ""}`);
+          return error ? { host, status, error } : { host, status };
         } catch (e) {
           console.warn("ntfy failed:", e);
           return { host, status: 0, error: String(e) };

@@ -11,9 +11,9 @@
  * The transport is a `Connect` so a test can link two pages without a network.
  */
 import {
-  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, HeadlineStatus, MAX_BATCH, NextToMove, NtfyRequest,
-  Presence, PushKeyResponse, PushTestRequest, PushTestResponse, RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest,
-  WireStep, sameSteps,
+  AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest,
+  HeadlineStatus, MAX_BATCH, NextToMove, NtfyRequest, Presence, PushKeyResponse, PushTestRequest, PushTestResponse,
+  RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest, WireStep, sameSteps,
 } from "./online_protocol";
 
 export interface Link {
@@ -469,6 +469,28 @@ export async function setNtfySeat(endpoint: string, room: string, seat: string, 
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+}
+
+/** Set (or clear, with empty `webhook`) a Discord webhook URL for `seat` in `room`. */
+export async function setDiscordSeat(endpoint: string, room: string, seat: string, body: DiscordRequest): Promise<void> {
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/discord?seat=${encodeURIComponent(seat)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+}
+
+/** Send a fixed test notification to a Discord webhook through the relay (setup before any game). */
+export async function testDiscordWebhook(endpoint: string, webhook: string): Promise<PushTestResponse["sent"]> {
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/discord-test`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ webhook } satisfies DiscordTestRequest),
+  });
+  const body = (await res.json().catch(() => ({}))) as Partial<PushTestResponse> & { error?: string };
+  if (!res.ok || !body.sent) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return body.sent;
 }
 
 /** Push a test notification to `seat`'s devices now: what each service said. */

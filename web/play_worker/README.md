@@ -43,19 +43,28 @@ list and pushes each new step to both pages over a WebSocket.
 * `POST /rooms/<room>/push?seat=<secret>` `{subscription, url}`: notify this phone when it is the
   seat's move (at most 4 phones a seat), `POST /rooms/<room>/push-remove?seat=<secret>` `{endpoint}`:
   drop one browser subscription, and `GET /push-key`: the VAPID public key to subscribe with.
+* `POST /rooms/<room>/discord?seat=<secret>` `{webhook, url}`: set a Discord webhook URL for this
+  seat (or clear it with an empty `webhook`), as a reliable native-app notification channel whose
+  rate limits are per webhook rather than per Cloudflare egress IP. Only HTTPS Discord webhook URLs
+  (`discord.com` / `discordapp.com` / `ptb.` / `canary.`, optional `thread_id`) are accepted;
+  messages are posted with `flags: 4` (`SUPPRESS_EMBEDS`) and `allowed_mentions: {parse: []}`, and
+  `401`/`404` drops a deleted or revoked webhook. `POST /discord-test` `{webhook}` sends a fixed
+  test message (no user-supplied text) so setup can be verified before any game exists on the device.
 * `POST /rooms/<room>/ntfy?seat=<secret>` `{topic, url}`: set an `ntfy` topic for this seat (or
-  clear it with an empty `topic`), as a reliable native-app alternative to Web Push on Android.
-  Topics are validated (`[A-Za-z0-9_-]{1,64}`) and published as JSON (`priority: 4`, `click: url`)
-  only to the Worker's configured `NTFY_ORIGIN` (default `https://ntfy.sh`; set `"off"` to disable).
+  clear it with an empty `topic`). Topics are validated (`[A-Za-z0-9_-]{1,64}`) and published as JSON
+  (`priority: 4`, `click: url`) only to the Worker's configured `NTFY_ORIGIN` (default
+  `https://ntfy.sh`; set `"off"` to disable).
   A `move` (or `headline` / `notify`) may carry `next: {side, note}`. When `side` is the other seat
   and no page of it is in front of its player -- visible *and* heard from (connected, `visible`,
   `activity`, a move) in the last two minutes (`inFrontOf` in `src/room.ts`; visible alone once let
   a computer's forgotten tab or a phone's dead socket silence every push) -- the relay sends each of
   its Web Push targets (`src/push.ts`: RFC 8291 encryption, RFC 8292 VAPID, on WebCrypto; only to
-  known push services; 404/410 drops the subscription) and its `ntfy` topic, if set.
+  known push services; 404/410 drops the subscription), its Discord webhook, and its `ntfy` topic,
+  if set.
 * `POST /rooms/<room>/push-test?seat=<secret>` `{channel?}`: push a test to the seat's targets now
-  (`channel: "web"` or `"ntfy"`, or all when omitted), in front or not (`always: true` on Web Push),
-  and answer what each service said (`{sent: [{host, status}]}`): the page's notification check.
+  (`channel: "web"`, `"discord"`, or `"ntfy"`, or all when omitted), in front or not (`always: true`
+  on Web Push), and answer what each service said (`{sent: [{host, status, error?}]}`): the page's
+  notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.
 * `GET /health`: `{"ok": true}`.

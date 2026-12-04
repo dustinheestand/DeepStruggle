@@ -24,6 +24,8 @@ export interface RoomData {
   push?: Partial<Record<Seat, PushTarget[]>>;
   /** Optional ntfy topic per seat (an alternative to Web Push on Android). */
   ntfy?: Partial<Record<Seat, NtfyTarget>>;
+  /** Optional Discord webhook per seat (per-webhook rate limits, reliable mobile push). */
+  discord?: Partial<Record<Seat, DiscordTarget>>;
   /** Set once a player abandons the game: no more moves, no more pushes. */
   abandoned?: Abandoned;
   /** How many times the game was taken back (rewindRoom). */
@@ -44,6 +46,11 @@ export interface PushTarget {
 
 export interface NtfyTarget {
   topic: string;
+  url: string;
+}
+
+export interface DiscordTarget {
+  webhook: string;
   url: string;
 }
 
@@ -68,6 +75,15 @@ export function setNtfyTarget(d: RoomData, side: Seat, t: NtfyTarget | null): vo
     return;
   }
   (d.ntfy ??= {})[side] = t;
+}
+
+/** Set (or clear, when null) a seat's Discord webhook. */
+export function setDiscordTarget(d: RoomData, side: Seat, t: DiscordTarget | null): void {
+  if (!t) {
+    if (d.discord) delete d.discord[side];
+    return;
+  }
+  (d.discord ??= {})[side] = t;
 }
 
 export type MoveResult =

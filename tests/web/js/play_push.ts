@@ -1,12 +1,14 @@
-// Bundled by tests/web/test_play_push.py: the relay's Web Push and ntfy helpers (web/play_worker/src/push.ts, room.ts), under node.
+// Bundled by tests/web/test_play_push.py: the relay's Web Push, Discord webhook, and ntfy helpers (web/play_worker/src/push.ts, room.ts), under node.
 //   node play_push.mjs <public dir>
 // Encryption reproduces RFC 8291 Appendix A byte for byte; a VAPID token verifies with its public key
-// and names the push service's origin; only push services are accepted as endpoints; ntfy topics
-// reject path/URL injection and room ntfy targets set/replace/clear cleanly.
+// and names the push service's origin; only push services are accepted as endpoints; Discord webhooks
+// allow only official Discord webhook URLs and suppress embeds/mentions; ntfy topics reject path/URL
+// injection; room targets set/replace/clear cleanly.
 import {
-  b64url, encryptPayload, isNtfyTopic, isPushEndpoint, ntfyPayload, senderKeyFrom, unb64url, vapidAuthorization,
+  b64url, discordPayload, encryptPayload, isDiscordWebhook, isNtfyTopic, isPushEndpoint, normalizeDiscordWebhook,
+  ntfyPayload, senderKeyFrom, unb64url, vapidAuthorization,
 } from "../../../web/play_worker/src/push";
-import { RoomData, setNtfyTarget } from "../../../web/play_worker/src/room";
+import { RoomData, setDiscordTarget, setNtfyTarget } from "../../../web/play_worker/src/room";
 
 const A = {
   plaintext: "V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24",
@@ -62,6 +64,46 @@ const afterReplace = dummyRoom.ntfy?.US?.topic === "ts-second";
 setNtfyTarget(dummyRoom, "US", null);
 const afterClear = dummyRoom.ntfy?.US === undefined;
 
+// Discord webhook: strict URL validation/canonicalization, payload shape (SUPPRESS_EMBEDS + no mentions), room target storage.
+const tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef";
+const validHook = `https://discord.com/api/webhooks/123456789012345678/${tok}`;
+const discordUrlsOk =
+  normalizeDiscordWebhook(`  ${validHook}/  `) === validHook &&
+  normalizeDiscordWebhook(`https://discordapp.com/api/webhooks/123456789012345678/${tok}`) === `https://discordapp.com/api/webhooks/123456789012345678/${tok}` &&
+  normalizeDiscordWebhook(`https://ptb.discord.com/api/v10/webhooks/123456789012345678/${tok}`) === `https://ptb.discord.com/api/webhooks/123456789012345678/${tok}` &&
+  normalizeDiscordWebhook(`https://canary.discord.com/api/webhooks/123456789012345678/${tok}?thread_id=987654321098765432`) ===
+    `https://canary.discord.com/api/webhooks/123456789012345678/${tok}?thread_id=987654321098765432` &&
+  isDiscordWebhook(validHook) &&
+  !isDiscordWebhook("") &&
+  !isDiscordWebhook(`http://discord.com/api/webhooks/123456789012345678/${tok}`) &&
+  !isDiscordWebhook(`https://evil.discord.com/api/webhooks/123456789012345678/${tok}`) &&
+  !isDiscordWebhook(`https://discord.com.evil.example/api/webhooks/123456789012345678/${tok}`) &&
+  !isDiscordWebhook(`https://u:p@discord.com/api/webhooks/123456789012345678/${tok}`) &&
+  !isDiscordWebhook(`https://discord.com:8443/api/webhooks/123456789012345678/${tok}`) &&
+  !isDiscordWebhook(`https://discord.com/api/webhooks/12345/${tok}`) &&
+  !isDiscordWebhook("https://discord.com/api/webhooks/123456789012345678/short") &&
+  !isDiscordWebhook(`https://discord.com/api/webhooks/123456789012345678/AbCdEf..${tok}`) &&
+  !isDiscordWebhook(`${validHook}?wait=true`) &&
+  !isDiscordWebhook(`${validHook}?thread_id=abc`) &&
+  !isDiscordWebhook(`${validHook}#frag`) &&
+  !isDiscordWebhook("https://discord.com/api/channels/123456789012345678/messages");
+const dpWithUrl = discordPayload("US played Marshall Plan -- your move", "https://example.org/play.html?room=r&seat=s");
+const dpNoUrl = discordPayload("Test: notifications reach this channel");
+const discordPayloadOk =
+  dpWithUrl.username === "Twilight Struggle" &&
+  dpWithUrl.content === "US played Marshall Plan -- your move\n[Open game](<https://example.org/play.html?room=r&seat=s>)" &&
+  dpWithUrl.flags === 4 &&
+  Array.isArray(dpWithUrl.allowed_mentions.parse) && dpWithUrl.allowed_mentions.parse.length === 0 &&
+  dpNoUrl.content === "Test: notifications reach this channel" &&
+  dpNoUrl.flags === 4;
+const validHook2 = `https://discord.com/api/webhooks/987654321098765432/${tok}`;
+setDiscordTarget(dummyRoom, "US", { webhook: validHook, url: "https://example.org/play.html?room=r&seat=s1" });
+const discordAfterSet = dummyRoom.discord?.US?.webhook === validHook;
+setDiscordTarget(dummyRoom, "US", { webhook: validHook2, url: "https://example.org/play.html?room=r&seat=s1" });
+const discordAfterReplace = dummyRoom.discord?.US?.webhook === validHook2;
+setDiscordTarget(dummyRoom, "US", null);
+const discordAfterClear = dummyRoom.discord?.US === undefined;
+
 const checks = {
   rfc8291_body: b64url(body) === b64url(want),
   vapid_signature: verified,
@@ -74,5 +116,8 @@ const checks = {
   ntfy_topics: ntfyTopicsOk,
   ntfy_payload: ntfyPayloadOk,
   ntfy_room_target: afterSet && afterReplace && afterClear,
+  discord_urls: discordUrlsOk,
+  discord_payload: discordPayloadOk,
+  discord_room_target: discordAfterSet && discordAfterReplace && discordAfterClear,
 };
 console.log(JSON.stringify({ checks, body: b64url(body) }));
