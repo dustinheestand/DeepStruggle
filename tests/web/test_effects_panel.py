@@ -25,7 +25,11 @@ NOT_EFFECTS = {
 
 def exported() -> Set[str]:
     source = (REPO / "bindings" / "state_json.cpp").read_text()
-    return set(re.findall(r"CHECK_FLAG\((\w+)\);", source))
+    flags = set(re.findall(r"CHECK_FLAG\((\w+)\);", source))
+    # Derived flags pushed alongside CHECK_FLAG in display_state (e.g. MISSILE_ENVY_US / _USSR).
+    block = source.split("// 5. Persistent flags", 1)[1].split('d.set("flags"', 1)[0]
+    flags |= set(re.findall(r'"([A-Z0-9_]+)"', block))
+    return flags
 
 
 def panel() -> Set[str]:
@@ -46,3 +50,22 @@ def test_every_exported_effect_is_on_the_panel() -> None:
 
 def test_every_panel_entry_has_its_words() -> None:
     assert panel() == catalog()
+
+
+def test_effect_regions_are_valid_map_regions() -> None:
+    board = json.loads((REPO / "rules" / "map.json").read_text())
+    valid_regions = {c["region"] for c in board["countries"]}
+    source = (REPO / "web" / "ui" / "src" / "cards_view.ts").read_text()
+    block = source.split("export const EFFECT_INFO_MAP", 1)[1].split("\n};", 1)[0]
+    assigned = {r for m in re.findall(r"regions:\s*\[([^\]]+)\]", block) for r in re.findall(r'"([^"]+)"', m)}
+    assert assigned and assigned <= valid_regions
+
+
+def test_only_nato_active_starts_with_nato() -> None:
+    """De Gaulle / Willy Brandt / prerequisites must not read as if NATO itself is active."""
+    entries = json.loads((REPO / "web" / "ui" / "src" / "i18n" / "locales" / "en" / "effects.json").read_text())
+    for flag, data in entries.items():
+        if flag == "NATO_ACTIVE":
+            assert data["name"] == "NATO"
+        else:
+            assert not data["name"].startswith("NATO"), f"{flag}: {data['name']!r}"

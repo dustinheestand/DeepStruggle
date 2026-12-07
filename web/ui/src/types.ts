@@ -138,6 +138,8 @@ export interface GameState {
   last_opp_die_roll?: number;
   flags: string[];
   persistent_effects: number;
+  /** Engine Region index (0..5) designated by Chernobyl while CHERNOBYL_ACTIVE is set. */
+  chernobyl_region?: number;
   countries: Record<string, CountryNode>;
   hands: {
     US: number[];

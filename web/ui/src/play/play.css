@@ -25,17 +25,21 @@ body.play {
   font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   display: flex;
   flex-direction: column;
-  /* The window itself, not 100dvh: an installed Android app (standalone) can report a dynamic
-     viewport taller than its window, which pushed the decision bar's foot -- and the collapsed
-     bar's only button -- below the screen. */
+  /* The visible window itself (synced to min(innerHeight, visualViewport.height)), not 100dvh or
+     bottom: 0 alone: an installed Android app (standalone) can report a dynamic or layout viewport
+     taller than its visible window, hiding the foot of the decision bar. */
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--app-h, 100%);
   overflow: hidden;
   -webkit-tap-highlight-color: transparent;
 }
 .hidden { display: none !important; }
 .us { color: var(--us); }
 .ussr { color: var(--ussr); }
+.both { color: var(--accent); }
 .play-dim { color: var(--text-dim); }
 .play-label {
   font-size: 11px;
@@ -90,6 +94,7 @@ body.play {
 button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border: 1px solid transparent; cursor: pointer; }
 .chip-effect.chip-us { border-color: rgba(91, 155, 255, 0.5); }
 .chip-effect.chip-ussr { border-color: rgba(255, 92, 92, 0.5); }
+.chip-effect.chip-both { border-color: rgba(245, 158, 11, 0.55); }
 
 /* ---- top: tracks, status, tabs ---- */
 .play-top {
@@ -135,7 +140,8 @@ body.play-starting .play-decision { display: none; }
 
 /* ---- the scrolling middle ---- */
 .play-main {
-  flex: 1;
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 10px 12px 16px;
@@ -154,6 +160,7 @@ body.play-starting .play-decision { display: none; }
   border-radius: 10px;
   padding: 8px 10px;
   min-width: 0;
+  cursor: pointer;
 }
 .tile-legal { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
 .tile-head { display: flex; align-items: center; gap: 6px; }
@@ -165,6 +172,10 @@ body.play-starting .play-decision { display: none; }
 .tile-line .us, .tile-line .ussr { font-weight: 600; }
 .tile-net { float: right; font-weight: 600; }
 .tile-sea .us, .tile-sea .ussr { font-size: 12px; }
+.tile-effects { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.tile-effects .chip-effect { font-size: 11px; line-height: 1.25; padding: 2px 6px; margin: 0; text-align: left; }
+.region-effects { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 2px; }
+.region-effects .chip-effect { margin: 0; text-align: left; }
 .where-hand { color: var(--accent); font-weight: 700; }
 .effects { margin-top: 6px; }
 
@@ -297,36 +308,48 @@ body.play-starting .play-decision { display: none; }
 
 /* ---- the decision ---- */
 .play-decision {
-  flex: none;
-  max-height: 46%;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(62%, calc(100% - 130px));
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   background: var(--panel);
   border-top: 1px solid var(--border-color);
-  padding: 6px 12px calc(8px + env(safe-area-inset-bottom));
+  padding: 6px 12px calc(14px + env(safe-area-inset-bottom));
 }
 .play-decision.mine { border-top: 2px solid var(--accent); }
 .play-decision.must-send { border-top: 2px solid #22c55e; }
-.play-decision-head { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.play-decision-head { display: flex; align-items: center; gap: 8px; min-height: 30px; }
 .play-commit { margin-left: auto; display: flex; gap: 8px; }
-.play-commit .btn { min-height: 36px; padding: 6px 12px; }
+.play-commit .btn { min-height: 34px; padding: 5px 12px; }
 /* The other side's move, nothing to send: no bar at all. */
 .play-decision.idle { display: none; }
-.btn-collapse { min-height: 32px; padding: 4px 10px; font-size: 13px; }
+.btn-collapse { min-height: 30px; padding: 3px 10px; font-size: 13px; }
 .play-decision.collapsed .play-decision-body,
 .play-decision.collapsed .play-decision-cards { display: none; }
-/* The hand to choose from: two columns, so a full hand (8-9 cards) fits the bar without scrolling. */
-.play-decision-cards .cards { margin: 6px 0; display: grid; grid-template-columns: 1fr 1fr; }
-.play-decision-cards .card { font-size: 14px; gap: 6px; padding: 6px 8px; line-height: 1.2; }
-.play-decision-cards .card-ops { width: 22px; height: 22px; }
-/* The bar scrolls and more is below: a fade at its foot says so (cleared at the end). */
+/* The hand to choose from: two compact columns, so a full Late War hand (9-10 cards) fits without scrolling. */
+.play-decision-cards .cards { margin: 4px 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px; }
+.play-decision-cards .card { font-size: 13px; gap: 5px; padding: 5px 7px; line-height: 1.15; min-height: 36px; min-width: 0; }
+.play-decision-cards .card-name { min-width: 0; overflow-wrap: anywhere; }
+.play-decision-cards .card-ops { width: 22px; height: 22px; font-size: 13px; }
+.play-decision-body .decision-prompt { margin-bottom: 6px !important; }
+.play-decision-body .btn-choice-card { margin-bottom: 6px !important; padding: 6px 10px !important; }
+/* The bar scrolls and more is below: a fade and cue at its foot say so (cleared at the end). */
 .play-decision.more-below::after {
-  content: "";
+  content: attr(data-more);
   position: sticky;
   bottom: 0;
-  display: block;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
   height: 28px;
   margin: -28px -12px 0;
-  background: linear-gradient(transparent, var(--panel) 85%);
+  padding-bottom: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  background: linear-gradient(transparent, var(--panel) 72%);
   pointer-events: none;
 }
 .play-decision-body { font-size: 14px; }

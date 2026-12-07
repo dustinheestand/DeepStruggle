@@ -8,15 +8,53 @@ import { enumLabel } from "./i18n/enums";
 
 /**
  * An ongoing effect by the engine's flag: the card it comes from (`cardName` is that card's English,
- * named by id when shown), whom it favours and how long it lasts. Its words -- its name, what it
- * does, and for some of this turn's effects a shorter name for the map -- are `effects:<FLAG>.name`,
- * `.description` and `.short` in the catalog.
+ * named by id when shown), whom it favours, how long it lasts, and the continent(s) it applies to
+ * when regional (omitted for global effects; Chernobyl resolves its continent from `state.chernobyl_region`).
+ * Its words -- its name, what it does, and for some of this turn's effects a shorter name for the
+ * map -- are `effects:<FLAG>.name`, `.description` and `.short` in the catalog.
  */
 export interface EffectInfo {
   cardId?: number;
   cardName: string;
   side: "US" | "USSR" | "BOTH" | "NEUTRAL";
   duration: "PERMANENT" | "TURN" | "CONDITIONAL" | "SPACE_PERK";
+  regions?: readonly string[];
+}
+
+/** Region names in engine `Region` enum order (0..5), for decoding `state.chernobyl_region`. */
+const ENGINE_REGIONS: readonly string[] = [
+  "Europe", "Asia", "Middle East", "Africa", "Central America", "South America",
+];
+
+/** The continent(s) an effect applies to, or empty for a global effect. */
+export function effectRegions(flag: string, state?: Pick<GameState, "chernobyl_region"> | null): readonly string[] {
+  if (flag === "CHERNOBYL_ACTIVE") {
+    const idx = state?.chernobyl_region;
+    return typeof idx === "number" && idx >= 0 && idx < ENGINE_REGIONS.length ? [ENGINE_REGIONS[idx]] : [];
+  }
+  return EFFECT_INFO_MAP[flag]?.regions ?? [];
+}
+
+/**
+ * The flags currently worth showing to a player: known effects in `EFFECT_INFO_MAP`, deduplicating
+ * `NATO_CANCELED_WEST_GERMANY` when `WILLY_BRANDT_PLAYED` is also set (both are set and cleared
+ * together by Willy Brandt / Tear Down This Wall), and hiding one-time prerequisites or cancelers
+ * once their target card has already resolved and left the game.
+ */
+export function activeEffectFlags(state: Pick<GameState, "flags" | "removed_pile">): string[] {
+  const flags = state.flags || [];
+  const present = new Set(flags);
+  const removed = new Set(state.removed_pile || []);
+  const natoDone = present.has("NATO_ACTIVE") || removed.has(21);
+  return flags.filter(f => {
+    if (!EFFECT_INFO_MAP[f]) return false;
+    if (f === "NATO_CANCELED_WEST_GERMANY" && present.has("WILLY_BRANDT_PLAYED")) return false;
+    if ((f === "MARSHALL_PLAN_PLAYED" || f === "WARSAW_PACT_PLAYED") && natoDone) return false;
+    if (f === "JOHN_PAUL_II_PLAYED" && removed.has(101)) return false;
+    if (f === "EVIL_EMPIRE_PLAYED" && removed.has(59)) return false;
+    if (f === "TEAR_DOWN_THIS_WALL_PLAYED" && removed.has(55)) return false;
+    return true;
+  });
 }
 
 /** An effect's name as a Message, for the action log; null for a flag the catalog lacks. */
@@ -24,12 +62,35 @@ export function effectNameMessage(flag: string): Message | null {
   return EFFECT_INFO_MAP[flag] ? messageIfKnown(`effects:${flag}.name`) : null;
 }
 
-/** An effect's words in the current language, or null for a flag the page has no entry for. */
-export function effectText(flag: string): { name: string; short: string; description: string } | null {
-  const name = effectNameMessage(flag);
-  if (!name) return null;
-  const short = messageIfKnown(`effects:${flag}.short`) ?? name;
-  return { name: render(name), short: render(short), description: render({ key: `effects:${flag}.description` as Message["key"] }) };
+/**
+ * An effect's words in the current language, or null for a flag the page has no entry for.
+ * When `state` is given, Chernobyl names its designated region (`inRegion` keeps the chip name
+ * compact when it is already displayed inside that continent).
+ */
+export function effectText(
+  flag: string,
+  state?: Pick<GameState, "chernobyl_region"> | null,
+  opts?: { inRegion?: boolean },
+): { name: string; short: string; description: string } | null {
+  const baseName = effectNameMessage(flag);
+  if (!baseName) return null;
+  if (flag === "CHERNOBYL_ACTIVE") {
+    const regions = effectRegions(flag, state);
+    if (regions.length === 1) {
+      const params = { region: { region: regions[0] } };
+      const nameMsg = opts?.inRegion
+        ? baseName
+        : (messageIfKnown("effects:CHERNOBYL_ACTIVE.nameInRegion", params) ?? baseName);
+      const shortMsg = messageIfKnown("effects:CHERNOBYL_ACTIVE.shortInRegion", params)
+        ?? messageIfKnown("effects:CHERNOBYL_ACTIVE.short")
+        ?? nameMsg;
+      const descMsg = messageIfKnown("effects:CHERNOBYL_ACTIVE.descriptionInRegion", params)
+        ?? { key: "effects:CHERNOBYL_ACTIVE.description" as Message["key"] };
+      return { name: render(nameMsg), short: render(shortMsg), description: render(descMsg) };
+    }
+  }
+  const short = messageIfKnown(`effects:${flag}.short`) ?? baseName;
+  return { name: render(baseName), short: render(short), description: render({ key: `effects:${flag}.description` as Message["key"] }) };
 }
 
 export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
@@ -37,37 +98,43 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 21,
     cardName: "NATO",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   NATO_CANCELED_FRANCE: {
     cardId: 17,
     cardName: "De Gaulle Leads France",
-    side: "NEUTRAL",
-    duration: "PERMANENT"
+    side: "USSR",
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   NATO_CANCELED_WEST_GERMANY: {
     cardId: 55,
     cardName: "Willy Brandt",
-    side: "NEUTRAL",
-    duration: "CONDITIONAL"
+    side: "USSR",
+    duration: "CONDITIONAL",
+    regions: ["Europe"]
   },
   MARSHALL_PLAN_PLAYED: {
     cardId: 23,
     cardName: "Marshall Plan",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   WARSAW_PACT_PLAYED: {
     cardId: 16,
     cardName: "Warsaw Pact Formed",
-    side: "USSR",
-    duration: "PERMANENT"
+    side: "US",
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   US_JAPAN_PACT_ACTIVE: {
     cardId: 27,
     cardName: "US/Japan Mutual Defense Pact",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Asia"]
   },
   CONTAINMENT_ACTIVE: {
     cardId: 25,
@@ -78,26 +145,28 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
   PURGE_US_ACTIVE: {
     cardId: 31,
     cardName: "Red Scare/Purge",
-    side: "US",
+    side: "USSR",
     duration: "TURN"
   },
   PURGE_USSR_ACTIVE: {
     cardId: 31,
     cardName: "Red Scare/Purge",
-    side: "USSR",
+    side: "US",
     duration: "TURN"
   },
   VIETNAM_REVOLTS_ACTIVE: {
     cardId: 9,
     cardName: "Vietnam Revolts",
     side: "USSR",
-    duration: "TURN"
+    duration: "TURN",
+    regions: ["Asia"]
   },
   FORMOSAN_RESOLUTION_ACTIVE: {
     cardId: 35,
     cardName: "Formosan Resolution",
     side: "US",
-    duration: "CONDITIONAL"
+    duration: "CONDITIONAL",
+    regions: ["Asia"]
   },
   CMC_ACTIVE_US: {
     cardId: 40,
@@ -120,13 +189,13 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
   QUAGMIRE_ACTIVE: {
     cardId: 42,
     cardName: "Quagmire",
-    side: "US",
+    side: "USSR",
     duration: "CONDITIONAL"
   },
   BEAR_TRAP_ACTIVE: {
     cardId: 44,
     cardName: "Bear Trap",
-    side: "USSR",
+    side: "US",
     duration: "CONDITIONAL"
   },
   SALT_ACTIVE: {
@@ -139,7 +208,7 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 50,
     cardName: "We Will Bury You",
     side: "USSR",
-    duration: "TURN"
+    duration: "CONDITIONAL"
   },
   BREZHNEV_DOCTRINE_ACTIVE: {
     cardId: 51,
@@ -163,31 +232,36 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 73,
     cardName: "Shuttle Diplomacy",
     side: "US",
-    duration: "CONDITIONAL"
+    duration: "CONDITIONAL",
+    regions: ["Asia", "Middle East"]
   },
   DEATH_SQUADS_US: {
     cardId: 69,
     cardName: "Latin American Death Squads",
     side: "US",
-    duration: "TURN"
+    duration: "TURN",
+    regions: ["Central America", "South America"]
   },
   DEATH_SQUADS_USSR: {
     cardId: 69,
     cardName: "Latin American Death Squads",
     side: "USSR",
-    duration: "TURN"
+    duration: "TURN",
+    regions: ["Central America", "South America"]
   },
   CAMP_DAVID_PLAYED: {
     cardId: 65,
     cardName: "Camp David Accords",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Middle East"]
   },
   IRON_LADY_PLAYED: {
     cardId: 83,
     cardName: "The Iron Lady",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   NORTH_SEA_OIL_PLAYED: {
     cardId: 86,
@@ -204,8 +278,9 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
   THE_REFORMER_PLAYED: {
     cardId: 87,
     cardName: "The Reformer",
-    side: "US",
-    duration: "PERMANENT"
+    side: "BOTH",
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   IRAN_CONTRA_ACTIVE: {
     cardId: 93,
@@ -229,7 +304,8 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 68,
     cardName: "John Paul II Elected Pope",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   NORAD_ACTIVE: {
     cardId: 106,
@@ -247,7 +323,8 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 110,
     cardName: "AWACS Sale to Saudis",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Middle East"]
   },
   // The engine's own name for the bit (bindings/state_json.cpp), shortened there: keyed as
   // `..._PLAYED` this entry never matched and the panel showed the raw flag instead.
@@ -261,19 +338,33 @@ export const EFFECT_INFO_MAP: Record<string, EffectInfo> = {
     cardId: 55,
     cardName: "Willy Brandt",
     side: "USSR",
-    duration: "CONDITIONAL"
+    duration: "CONDITIONAL",
+    regions: ["Europe"]
   },
   TEAR_DOWN_THIS_WALL_PLAYED: {
     cardId: 96,
     cardName: "Tear Down this Wall",
     side: "US",
-    duration: "PERMANENT"
+    duration: "PERMANENT",
+    regions: ["Europe"]
   },
   CHERNOBYL_ACTIVE: {
     cardId: 94,
     cardName: "Chernobyl",
     side: "US",
     duration: "TURN"
+  },
+  MISSILE_ENVY_US: {
+    cardId: 49,
+    cardName: "Missile Envy",
+    side: "USSR",
+    duration: "CONDITIONAL"
+  },
+  MISSILE_ENVY_USSR: {
+    cardId: 49,
+    cardName: "Missile Envy",
+    side: "US",
+    duration: "CONDITIONAL"
   }
 };
 
@@ -704,17 +795,22 @@ export class CardsView {
     const flags = state.flags || [];
     const effectCards: Array<{ title: string; side: string; badge: string; desc: string }> = [];
 
-    // 1. Check persistent flags
+    // 1. Check persistent flags (known flags deduplicated / spent prerequisites hidden; unknown
+    // flags still fall through so the developer panel never silently drops an uncatalogued bit).
+    const activeKnown = new Set(activeEffectFlags(state));
     flags.forEach(f => {
       const info = EFFECT_INFO_MAP[f];
-      const text = effectText(f);
-      if (info && text) {
-        effectCards.push({
-          title: text.name,
-          side: info.side,
-          badge: info.duration === "TURN" ? t("cards:effect.turnOnly") : (info.duration === "PERMANENT" ? t("cards:effect.permanent") : t("cards:effect.conditional")),
-          desc: text.description
-        });
+      if (info) {
+        if (!activeKnown.has(f)) return;
+        const text = effectText(f, state);
+        if (text) {
+          effectCards.push({
+            title: text.name,
+            side: info.side,
+            badge: info.duration === "TURN" ? t("cards:effect.turnOnly") : (info.duration === "PERMANENT" ? t("cards:effect.permanent") : t("cards:effect.conditional")),
+            desc: text.description
+          });
+        }
       } else {
         effectCards.push({
           title: escapeHtml(f.replace(/_ACTIVE|_PLAYED/, "")),
@@ -775,8 +871,8 @@ export class CardsView {
     const strip = document.getElementById("map-turn-effects");
     if (!strip) return;
     const esc = (s: string) => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
-    const chips = (state.flags || [])
-      .map(f => ({ flag: f, info: EFFECT_INFO_MAP[f], text: effectText(f) }))
+    const chips = activeEffectFlags(state)
+      .map(f => ({ flag: f, info: EFFECT_INFO_MAP[f], text: effectText(f, state) }))
       .filter(e => e.info && e.text && e.info.duration === "TURN")
       .map(({ flag, info, text }) => {
         const card = info.cardId ? cardName(info.cardId, info.cardName) : info.cardName;

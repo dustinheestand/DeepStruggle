@@ -40,7 +40,7 @@ import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { escapeHtml } from "../html";
 import { LogLine, cardSpan, isCardArg, isCountryArg, lineHtml, messageHtml, param, strParam } from "../game/log";
 import { groupLog } from "../game/log_view";
-import { EFFECT_INFO_MAP, effectText } from "../cards_view";
+import { EFFECT_INFO_MAP, activeEffectFlags, effectRegions, effectText } from "../cards_view";
 import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
 import { ABBR, CARD_H, CARD_W, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
@@ -1262,18 +1262,41 @@ class PlayApp {
     return `<span class="where where-${w}">${t(`app:play.where.${w}`)}</span>`;
   }
 
+  private effectChipHtml(flag: string, inRegion = false): string {
+    const info = EFFECT_INFO_MAP[flag], text = effectText(flag, this.shown, { inRegion });
+    if (!info || !text) return "";
+    const cls = info.side === "US" || info.side === "USSR" ? `chip-${sideCls(info.side)}` : info.side === "BOTH" ? "chip-both" : "";
+    return `<button type="button" class="chip chip-effect ${cls}" data-effect="${escapeHtml(flag)}">${escapeHtml(text.name)}</button>`;
+  }
+
   private boardHtml(): string {
     if (!this.scores || !this.shown) return "";
     const counts = regionCounts(this.scores);
     const targets = this.targets();
     const changed = new Set((this.shown.last_turn?.countries || []).map(c => c.id));
+    const byRegion = new Map<string, string[]>();
+    const globalFlags: string[] = [];
+    for (const f of activeEffectFlags(this.shown)) {
+      if (!effectText(f, this.shown)) continue;
+      const regs = effectRegions(f, this.shown);
+      if (regs.length) {
+        for (const reg of regs) {
+          const list = byRegion.get(reg) ?? [];
+          list.push(f);
+          byRegion.set(reg, list);
+        }
+      } else {
+        globalFlags.push(f);
+      }
+    }
     const tiles = REGIONS.map(r => {
       const c = counts.get(r.slot)!;
       const ids = MAP_METADATA.countries.filter(x => x.region === r.name).map(x => x.id);
       const legal = ids.filter(id => targets.has(id)).length;
       const moved = ids.some(id => changed.has(id));
       const sea = r.slot === 1 ? counts.get(SE_ASIA.slot) : undefined;
-      return `<button class="tile ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}">
+      const tileEffects = (byRegion.get(r.name) || []).map(f => this.effectChipHtml(f, true)).join("");
+      return `<div class="tile ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}" role="button" tabindex="0">
         <div class="tile-head"><span class="tile-name">${escapeHtml(regionName(r.name))}</span>
           ${moved ? `<span class="tile-moved" title="${t("app:play.movedTitle")}">●</span>` : ""}
           ${legal ? `<span class="tile-legal-n">${t("app:play.targets", { n: legal })}</span>` : ""}</div>
@@ -1281,12 +1304,10 @@ class PlayApp {
         <div class="tile-line">${this.standingHtml(r.slot)} <span class="tile-net">${this.netHtml(r.slot)}</span></div>
         ${sea ? `<div class="tile-line tile-sea">${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)}</div>` : ""}
         <div class="tile-line">${t("app:play.scoringCard")} ${this.whereHtml(r.slot)}</div>
-      </button>`;
+        ${tileEffects ? `<div class="tile-effects">${tileEffects}</div>` : ""}
+      </div>`;
     }).join("");
-    const effects = (this.shown.flags || []).filter(f => EFFECT_INFO_MAP[f] && effectText(f)).map(f => {
-      const side = EFFECT_INFO_MAP[f].side;
-      return `<button class="chip chip-effect ${side === "US" || side === "USSR" ? `chip-${sideCls(side)}` : ""}" data-effect="${escapeHtml(f)}">${escapeHtml(effectText(f)!.name)}</button>`;
-    }).join("");
+    const effects = globalFlags.map(f => this.effectChipHtml(f)).join("");
     return `${this.whatHappenedHtml()}
       ${this.spaceHtml()}
       <div class="tiles">${tiles}</div>
@@ -1359,16 +1380,15 @@ class PlayApp {
   }
 
   /** An effect in force, in the sheet: what it does, how long it lasts and the card it comes from (a
-   *  tap opens it), in the colour of the side the effect table gives it -- the side it concerns, which
-   *  is not always the side it helps (Red Scare on the US), so the page does not say "favours". */
+   *  tap opens it), in the colour of the side the effect table gives it. */
   private showEffect(flag: string) {
-    const info = EFFECT_INFO_MAP[flag], text = effectText(flag);
+    const info = EFFECT_INFO_MAP[flag], text = effectText(flag, this.shown);
     if (!info || !text) return;
     const lasts = { PERMANENT: t("cards:effect.permanent"), TURN: t("cards:effect.turnOnly"),
       CONDITIONAL: t("cards:effect.conditional"), SPACE_PERK: t("cards:effect.spacePerk") }[info.duration];
-    const side = info.side === "US" || info.side === "USSR" ? info.side : null;
+    const headingCls = info.side === "US" || info.side === "USSR" ? sideCls(info.side) : info.side === "BOTH" ? "both" : "";
     this.sheet(`<div class="effect-sheet">
-      <h2 class="${side ? sideCls(side) : ""}">${escapeHtml(text.name)}</h2>
+      <h2 class="${headingCls}">${escapeHtml(text.name)}</h2>
       <p class="play-dim">${lasts}</p>
       <p class="card-text">${escapeHtml(text.description)}</p>
       ${info.cardId !== undefined ? `<div class="play-label">${t("app:play.effectFrom")}</div><div class="cards">${this.cardHtml(info.cardId)}</div>` : ""}
@@ -1438,6 +1458,10 @@ class PlayApp {
         <button class="${this.regionView === "grid" ? "on" : ""}" data-region-view="grid">${t("app:play.viewGrid")}</button>
         <button class="${this.regionView === "map" ? "on" : ""}" data-region-view="map">${t("app:play.viewMap")}</button>
       </div>`;
+    const regEffects = activeEffectFlags(s)
+      .filter(f => effectRegions(f, s).includes(region))
+      .map(f => this.effectChipHtml(f, true))
+      .join("");
     const head = `<div class="region-head">
         <button class="btn btn-secondary" data-back>←</button>
         <span class="region-name">${escapeHtml(regionName(region))}</span>
@@ -1445,7 +1469,8 @@ class PlayApp {
         <span class="tile-net">${this.netHtml(slot)}</span>
       </div>
       <div class="tile-line">${this.valuesHtml(slot)}</div>
-      <div class="tile-line">${this.standingHtml(slot)} · ${t("app:play.scoringCard")} ${this.whereHtml(slot)} ${toggle}</div>`;
+      <div class="tile-line">${this.standingHtml(slot)} · ${t("app:play.scoringCard")} ${this.whereHtml(slot)} ${toggle}</div>
+      ${regEffects ? `<div class="region-effects">${regEffects}</div>` : ""}`;
     if (this.regionView === "map") {
       const sea = region === "Asia" ? counts?.get(SE_ASIA.slot) : undefined;
       const seaLine = sea ? `<div class="tile-line"><span class="sea-key"></span>${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)} · ${this.valuesHtml(SE_ASIA.slot)}</div>` : "";
@@ -1711,6 +1736,9 @@ class PlayApp {
 
   // ---- the decision ---------------------------------------------------------------------------
 
+  /** The last decision drawn, so a new decision resets the drawer's scroll position. */
+  private lastDecisionKey = "";
+
   private renderDecision() {
     const s = this.shown!;
     const L = this.engine.layout;
@@ -1759,6 +1787,22 @@ class PlayApp {
     bar.classList.toggle("must-send", pending > 0 && (!mine || s.is_terminal));
     // The other side's move with nothing of yours to send: there is nothing to show down here.
     bar.classList.toggle("idle", !open && pending === 0 && !over);
+    bar.dataset.more = t("app:play.moreBelow");
+    const decKey = `${s.turn}:${s.action_round}:${s.current_phase}:${ctx.decision_type}:${ctx.resolving_card}:${(s.legal_actions.valid_ids || []).join(",")}:${ph ? 1 : 0}`;
+    if (decKey !== this.lastDecisionKey) {
+      this.lastDecisionKey = decKey;
+      bar.scrollTop = 0;
+    }
+    this.markMoreBelow();
+    requestAnimationFrame(() => this.markMoreBelow());
+  }
+
+  /** Keep `body.play` strictly within the visible window on installed mobile apps where layout
+   *  viewports or `100dvh` can run behind the system navigation bar. */
+  private syncViewportHeight() {
+    const vv = window.visualViewport?.height;
+    const h = vv && vv > 0 ? Math.min(window.innerHeight, vv) : window.innerHeight;
+    if (h > 0) document.documentElement.style.setProperty("--app-h", `${Math.round(h)}px`);
     this.markMoreBelow();
   }
 
@@ -1811,8 +1855,19 @@ class PlayApp {
 
   private bindChrome() {
     this.bindPullToRefresh();
+    this.syncViewportHeight();
     document.getElementById("play-decision")!.addEventListener("scroll", () => this.markMoreBelow(), { passive: true });
-    window.addEventListener("resize", () => this.markMoreBelow());
+    window.addEventListener("resize", () => this.syncViewportHeight());
+    window.visualViewport?.addEventListener("resize", () => this.syncViewportHeight());
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") this.syncViewportHeight(); });
+    document.addEventListener("keydown", e => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const el = e.target as HTMLElement | null;
+      if (el?.matches("[data-region][role='button']")) {
+        e.preventDefault();
+        el.click();
+      }
+    });
     let timer: ReturnType<typeof setTimeout> | null = null;
     let at = { x: 0, y: 0 };
     const cancel = () => {
@@ -1871,6 +1926,8 @@ class PlayApp {
         this.act({ decision_type: this.engine.layout.decision_types.POINT_NODE, primary_id: Number(target.dataset.target), secondary_id: 0, flags: 0 });
         return;
       }
+      const effect = el.closest<HTMLElement>("[data-effect]");
+      if (effect) return this.showEffect(effect.dataset.effect!);
       const region = el.closest<HTMLElement>("[data-region]");
       if (region) {
         this.region = region.dataset.region!;
@@ -1918,8 +1975,6 @@ class PlayApp {
       if (el.closest("[data-ntfy-off]")) return void this.disableNtfy();
       if (el.closest("[data-close-sheet]")) return this.closeSheet();
       if (el.closest("[data-space]")) return this.showSpace();
-      const effect = el.closest<HTMLElement>("[data-effect]");
-      if (effect) return this.showEffect(effect.dataset.effect!);
       const happened = el.closest<HTMLElement>("[data-dismiss-happened]");
       if (happened) {
         this.happenedMemo = happened.dataset.dismissHappened!;

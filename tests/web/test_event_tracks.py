@@ -117,7 +117,7 @@ def test_the_headline_entry_reads_in_the_order_the_headlines_resolved(logged: Di
     """Red Scare's effect, then De-Stalinization's moves under its name, then where the cards went."""
     entry = next(e for e in logged["purge_first"]["entries"] if e["title"].startswith("Headlines: "))
     lines: List[str] = entry["lines"]
-    purge = lines.index("  • In effect: Red Scare (US)")
+    purge = lines.index("  • In effect: Red Scare (US -1 Op)")
     label = lines.index("  ▸ De-Stalinization (#33) — USSR")
     moves = [i for i, line in enumerate(lines) if " Influence: USSR: " in line]
     removed = lines.index("  • De-Stalinization (#33) removed from the game")

@@ -208,7 +208,7 @@ web/ui/
      `data-card-id`, so the model's probabilities are painted on the hands only. It replaced the
      Discard / Removed buttons, whose modal had a column a side.
 3. **Active Continuous Effects Panel (`cards_view.ts`)**:
-   - `EFFECT_INFO_MAP` describes every persistent continuous-effect and state bit (e.g. *Containment*, *Brezhnev Doctrine*, *Red Scare/Purge*, *Quagmire*, *Bear Trap*, *Flower Power*, *Willy Brandt*, *NORAD*, *NATO*, Space Race bonuses) with side tags (`US`, `USSR`, `Both`, `Neutral`), duration badges (`Turn Only`, `Permanent`, `Conditional`, `Space Perk`), and rule summaries. Add an entry here whenever the engine gains an effect bit, and its name and summary to `locales/en/effects.json` (`effects:<FLAG>.name`, `.description`, `.short` for the map's strip where it differs).
+   - `EFFECT_INFO_MAP` describes every ongoing effect and state flag the display state exports (`bindings/state_json.cpp`: `CHECK_FLAG` entries plus `MISSILE_ENVY_US` / `MISSILE_ENVY_USSR`) with side tags (`US`, `USSR`, `Both`, `Neutral` — consistently the side the effect favours), duration badges (`Turn Only`, `Permanent`, `Conditional`, `Space Perk`), optional `regions` (continent names for regional effects; Chernobyl resolves its continent dynamically from `state.chernobyl_region`), and rule summaries. `activeEffectFlags(state)` deduplicates `NATO_CANCELED_WEST_GERMANY` when `WILLY_BRANDT_PLAYED` is set and hides one-time prerequisites / cancelers once their target card has resolved and left the game. Add an entry here whenever the engine gains an effect flag, and its name and summary to `locales/en/effects.json` (`effects:<FLAG>.name`, `.description`, `.short` for the map's strip where it differs).
 4. **Descriptive Branch Choice HUD (`action_hud.ts`)**:
    - `game/branches.ts` says what each branch of an event's CHOOSE_BRANCH means -- the engine asks
      for one in six events: Warsaw Pact Formed, Olympic Games, Wargames, Chernobyl (a region),
@@ -641,10 +641,14 @@ web/ui/
      them, *Since your last move*: the other side's plays since yours (its ✕ hides it on this device
      until the other side plays again: `ts.play.happened.<room>` keeps the latest step dismissed).
      A tap on the Space Race block opens the whole track (`showSpace`): each box's Ops and roll, its
-     VP first / second, its privilege in its holder's colour while in force, and both markers. Each
-     *In effect* chip opens the effect (`showEffect`): what it does, how long it lasts, the card it
-     comes from, in the colour `EFFECT_INFO_MAP` gives it -- the side it concerns, not always the side
-     it helps (Red Scare on the US), so the sheet never says "favours". A tap opens the region's
+     VP first / second, its privilege in its holder's colour while in force, and both markers.
+     Regional effects (`effectRegions`, including multi-region Shuttle Diplomacy and Death Squads
+     and dynamic Chernobyl via `state.chernobyl_region`) appear as chips inside each continent tile
+     they affect (and in that region's header when opened), while global effects appear under *In
+     effect* below the tiles; spent one-time prerequisites and duplicate Willy Brandt flags are
+     omitted (`activeEffectFlags`). Tapping any chip opens its effect sheet (`showEffect`: what it
+     does, how long it lasts, and the card it comes from, in the colour of the side it favours)
+     without opening the tile's region. A tap elsewhere on a tile opens the region's
      countries; its head gives what the scoring awards (`SCORING_VALUES`, read from the scoring
      card's text: Presence, Domination, Control or "Control wins", +1 a battleground, +1 next to the
      enemy where the card has it; Southeast Asia's 1 VP a country, Thailand 2), each standing held
@@ -666,12 +670,15 @@ web/ui/
      side's colour on the left, an Event's card choice too. On your move, *▾ Hide* folds it to one
      line for the board's room (it opens again at your next move, or from *▴ Show* in the status
      line at the top, which never depends on the screen's foot being visible); on the other side's move, with
-     nothing of yours to send, the bar is gone. The bar's hand is two columns, so a full hand fits
-     without scrolling; when the bar still scrolls, a fade at its foot (`more-below`,
-     `markMoreBelow`) says more is below, so the last choice is never just cut off at the edge.
-     The page is sized to the window itself (`body { position: fixed; inset: 0 }`, percentages
-     below it), not `100dvh`: the installed Android app ran past the screen's foot with it. In an
-     installed app the start screen prints the heights the device reports (`viewportHtml`).
+     nothing of yours to send, the bar is gone. The bar (`max-height: min(62%, calc(100% - 130px))`,
+     `flex: 0 1 auto`) displays the hand in two compact equal columns so a full Late War hand
+     (9–10 cards) and multi-option prompts fit without scrolling; when the bar still scrolls, a
+     sticky fade and *▾ Scroll for more* cue at its foot (`more-below`, `markMoreBelow`) say so, and
+     a new decision resets scroll to the top. The page is sized to `min(innerHeight,
+     visualViewport.height)` (`syncViewportHeight` -> `--app-h`, `body { position: fixed; top: 0;
+     left: 0; right: 0; height: var(--app-h, 100%) }`), not `100dvh`: the installed Android app ran
+     past the screen's foot with it. In an installed app the start screen prints the heights the
+     device reports (`viewportHtml`).
    - **What happened**: after a step of yours that rolled, revealed a card or discarded at random,
      a sheet shows its `notableLines` until dismissed (`showOutcome`). A random discard counts as a
      reveal for the take-back rule below.
@@ -861,7 +868,8 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_web_workbench.py` | the bundled rules metadata, the page's DOM, replay snapshots |
 | `test_game_stats.py` | `game/record.ts` and the stats Worker under node: two games played in the page's `GameSession` (a clean one, one with every mark), each side seated as `seatSides` seats it, re-drive in the Python engine to the submitted final position, the page's summary is Python's, the log is under 7 bytes a step, a stored record plays back as a reload does -- each step seated as played, also for a game that unseated would land elsewhere -- and the Worker keeps a game once, refuses another origin, a game without a login and the fourth an hour |
 | `test_i18n.py` | the language catalogs: every translation is of an English id with its parameters and the language's own plural forms, card/country/region names keyed by the rules' ids, every `data-i18n*` key in the two pages English and the markup reading as it |
-| `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`), each in `EFFECT_INFO_MAP` with its words in `effects.json`; the flags that are no effect (how a game ended, Space Race attempts) are listed |
+| `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`, `CHECK_FLAG` and `MISSILE_ENVY_*`), each in `EFFECT_INFO_MAP` with its words in `effects.json`, valid continent tags, and no non-NATO effect name starting with `"NATO"` |
+| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, and the scroll cue on short viewports |
 | `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
 
 The TypeScript under test in node (`tests/web/js/*.ts`) is bundled with the esbuild that ships

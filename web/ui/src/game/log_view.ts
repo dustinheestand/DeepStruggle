@@ -262,6 +262,8 @@ class Board {
     for (const [side, s] of this.space) if (s[0] !== s[1]) out.push([spaceLine(side, s[0], s[1]), this.stepOf(`space:${side}`)]);
     for (const [flag, net] of this.effects) {
       if (net === 0 || SPACE_ATTEMPT.test(flag)) continue;
+      // Willy Brandt sets/clears both WILLY_BRANDT_PLAYED and NATO_CANCELED_WEST_GERMANY together.
+      if (flag === "NATO_CANCELED_WEST_GERMANY" && Math.sign(this.effects.get("WILLY_BRANDT_PLAYED") ?? 0) === Math.sign(net)) continue;
       const effect = effectNameMessage(flag) ?? flag;
       out.push([logLine("•", net > 0 ? "log:change.inEffect" : "log:change.noLongerInEffect", { effect }), this.stepOf(`effect:${flag}`)]);
     }
