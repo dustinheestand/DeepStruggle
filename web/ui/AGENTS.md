@@ -684,8 +684,7 @@ web/ui/
      standalone WebAPKs where Chrome draws behind the system navigation bar while reporting `< 1px`
      for both bottom safe-area insets, `syncViewportHeight` sets `--android-nav-fallback: 48px` so
      the middle scroll area, decision bar, scroll cue, and bottom sheets clear the navigation bar
-     (browser tabs, iOS, desktop, and WebAPKs that report a real inset keep `0px`). In an installed
-     app the start screen prints the viewport, inset, and `padB` heights (`viewportHtml`). Southeast
+     (browser tabs, iOS, desktop, and WebAPKs that report a real inset keep `0px`). Southeast
      Asia's scoring line on the Asia tile and Asia region views is omitted once Southeast Asia
      Scoring (#38) is removed from the game (`isSeaScoringRemoved`), leaving the Southeast Asia
      country grouping and map tint for cards like Decolonization and Colonial Rear Guards.

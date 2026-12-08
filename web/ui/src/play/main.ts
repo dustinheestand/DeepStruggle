@@ -236,40 +236,13 @@ class PlayApp {
 
   // ---- starting --------------------------------------------------------------------------------
 
-  private measureCssPx(prop: "height" | "padding-top" | "padding-bottom", css: string): number {
+  private measureCssPx(prop: "padding-bottom", css: string): number {
     const probe = document.createElement("div");
     probe.style.cssText = `position:fixed;visibility:hidden;pointer-events:none;top:0;width:0;height:0;${prop}:${css}`;
     document.body.append(probe);
     const val = parseFloat(getComputedStyle(probe).getPropertyValue(prop)) || 0;
     probe.remove();
     return val;
-  }
-
-  /** In an installed app only: the heights this device reports, to tell a page that runs past the
-   *  screen's foot from one that fits (inner = the window; dvh/svh/lvh and the safe-area insets as CSS
-   *  resolves them). */
-  private viewportHtml(): string {
-    if (!matchMedia("(display-mode: standalone)").matches) return "";
-    const px = (prop: "height" | "padding-top" | "padding-bottom", css: string) => Math.round(this.measureCssPx(prop, css));
-    const vals = {
-      inner: window.innerHeight,
-      vv: Math.round(window.visualViewport?.height ?? 0),
-      vvTop: Math.round(window.visualViewport?.offsetTop ?? 0),
-      body: document.body.clientHeight,
-      client: document.documentElement.clientHeight,
-      outer: window.outerHeight,
-      dvh: px("height", "100dvh"),
-      svh: px("height", "100svh"),
-      lvh: px("height", "100lvh"),
-      screen: screen.height,
-      avail: screen.availHeight,
-      top: px("padding-top", "env(safe-area-inset-top)"),
-      bottom: px("padding-bottom", "env(safe-area-inset-bottom)"),
-      maxB: px("padding-bottom", "env(safe-area-max-inset-bottom)"),
-      padB: Math.round(parseFloat(getComputedStyle(document.body).paddingBottom) || 0),
-      dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
-    };
-    return `<p class="play-dim play-viewport">${Object.entries(vals).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>`;
   }
 
   private renderStart() {
@@ -298,7 +271,6 @@ class PlayApp {
       <p class="play-dim">${t("app:play.practiceText")}</p>
       <button class="btn btn-secondary btn-big" data-start="practice">${t("app:play.practice")}</button>
       <p class="play-legend"><a class="play-dim" href="./?workbench">${t("app:play.workbench")}</a></p>
-      ${this.viewportHtml()}
     </div>`;
     void this.fillGames();
     this.main().querySelectorAll<HTMLButtonElement>("[data-drop]").forEach(b => b.addEventListener("click", () =>

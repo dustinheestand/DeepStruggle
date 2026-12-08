@@ -123,8 +123,6 @@ button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border:
 .play-status:empty { display: none; }
 .play-status.mine { color: var(--accent); }
 .play-status[data-status="desync"] { color: var(--ussr); }
-/* The viewport as this device reports it (the start screen, in an installed app only). */
-.play-viewport { font-size: 11px; font-family: ui-monospace, monospace; word-break: break-all; }
 .play-tabs { display: flex; margin-top: 6px; }
 .play-tab {
   flex: 1;

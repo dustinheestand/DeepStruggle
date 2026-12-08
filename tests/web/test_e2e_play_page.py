@@ -241,10 +241,11 @@ def test_android_standalone_zero_inset_reserves_nav_bar_clearance(browser: Any, 
     page = standalone_ctx.new_page()
     try:
         page.goto(f"{site}/play.html")
-        page.wait_for_selector(".play-viewport")
-        assert "padB 48" in page.locator(".play-viewport").inner_text()
-        vp_box = page.locator(".play-viewport").bounding_box()
-        assert vp_box is not None and vp_box["y"] + vp_box["height"] <= 809 - 48 + 1
+        page.wait_for_selector("[data-start='practice']")
+        assert page.evaluate("getComputedStyle(document.body).paddingBottom") == "48px"
+        assert page.locator(".play-viewport").count() == 0
+        main_box = page.locator("#play-main").bounding_box()
+        assert main_box is not None and main_box["y"] + main_box["height"] <= 809 - 48 + 1
 
         page.click("[data-start='practice']")
         page.wait_for_selector(".tiles .tile")
