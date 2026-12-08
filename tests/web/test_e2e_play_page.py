@@ -17,6 +17,7 @@ from tests.web.test_e2e_card_choices import _us_action_round, browser, site  # n
 CHERNOBYL_REGION_SHIFT = 40
 AFRICA = 3
 MISSILE_ENVY = 49
+SE_ASIA_SCORING = 38
 # Nine Late War / long-named headline-legal cards to stress the 2-column hand layout on Turn 10.
 NINE_LONG_CARDS: List[int] = [77, 89, 95, 68, 46, 52, 27, 82, 91]
 
@@ -180,3 +181,97 @@ def test_overflowing_decision_shows_scroll_cue_and_reaches_last_option(browser: 
         assert last_box is not None and last_box["y"] + last_box["height"] <= 431
     finally:
         ctx.close()
+
+
+def test_sea_scoring_hidden_once_removed_from_game(play_phone: Any) -> None:
+    # Active in the deck or discarded (can still be reshuffled): SEA scoring stays visible.
+    for loc in (ts.CardLocation.DRAW_DECK, ts.CardLocation.DISCARD_PILE):
+        s = _us_action_round(7)
+        s.set_card_location(SE_ASIA_SCORING, loc)
+        _load(play_phone, s)
+        assert play_phone.locator(".tile[data-region='Asia'] .tile-sea").count() == 1
+
+    # Check Asia Map and Grid views before removal.
+    play_phone.tap(".tile[data-region='Asia'] .tile-name")
+    assert "1 VP a country, Thailand 2" in play_phone.locator("#play-main").inner_text()
+    play_phone.tap("[data-region-view='grid']")
+    assert "1 VP a country, Thailand 2" in play_phone.locator("#play-main").inner_text()
+    play_phone.tap("[data-back]")
+
+    # Once Southeast Asia Scoring (#38) is removed from the game, all SEA scoring lines vanish,
+    # while the Southeast Asia country cards / grouping stay for other events.
+    s = _us_action_round(7)
+    s.set_card_location(SE_ASIA_SCORING, ts.CardLocation.REMOVED_FROM_GAME)
+    _load(play_phone, s)
+    assert play_phone.locator(".tile[data-region='Asia'] .tile-sea").count() == 0
+
+    play_phone.tap(".tile[data-region='Asia'] .tile-name")
+    assert "1 VP a country, Thailand 2" not in play_phone.locator("#play-main").inner_text()
+    assert play_phone.locator(".play-label", has_text="Southeast Asia").count() == 1
+    assert play_phone.locator(".ccard .ccard-name", has_text="Thailand").count() == 1
+
+    play_phone.tap("[data-region-view='map']")
+    assert "1 VP a country, Thailand 2" not in play_phone.locator("#play-main").inner_text()
+    assert play_phone.locator(".sea-key").count() == 0
+    assert play_phone.locator(".rmap .mcard").count() >= 15
+
+
+ANDROID_CHROME_UA = (
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36"
+)
+
+
+def test_android_standalone_zero_inset_reserves_nav_bar_clearance(browser: Any, site: str) -> None:
+    # Emulate an installed Android WebAPK (412x809) where Chrome draws behind the system nav bar
+    # while reporting 0px for safe-area-inset-bottom and safe-area-max-inset-bottom.
+    standalone_ctx = browser.new_context(
+        viewport={"width": 412, "height": 809},
+        is_mobile=True,
+        has_touch=True,
+        user_agent=ANDROID_CHROME_UA,
+    )
+    standalone_ctx.add_init_script("""
+        const orig = window.matchMedia.bind(window);
+        window.matchMedia = (q) => q === '(display-mode: standalone)'
+          ? { matches: true, media: q, onchange: null, addListener() {}, removeListener() {},
+              addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }
+          : orig(q);
+    """)
+    page = standalone_ctx.new_page()
+    try:
+        page.goto(f"{site}/play.html")
+        page.wait_for_selector(".play-viewport")
+        assert "padB 48" in page.locator(".play-viewport").inner_text()
+        vp_box = page.locator(".play-viewport").bounding_box()
+        assert vp_box is not None and vp_box["y"] + vp_box["height"] <= 809 - 48 + 1
+
+        page.click("[data-start='practice']")
+        page.wait_for_selector(".tiles .tile")
+        _load(page, _turn10_headline_with_nine_cards())
+
+        bar_box = page.locator("#play-decision").bounding_box()
+        assert bar_box is not None and bar_box["y"] + bar_box["height"] <= 809 - 48 + 1
+        cards = page.locator("#play-decision-cards .card")
+        assert cards.count() == 9
+        for i in range(9):
+            box = cards.nth(i).bounding_box()
+            assert box is not None and box["y"] + box["height"] <= 809 - 48 + 1
+        assert "more-below" not in (page.get_attribute("#play-decision", "class") or "").split()
+    finally:
+        standalone_ctx.close()
+
+    # In a normal Android browser tab (not standalone), no fallback bottom padding is added.
+    tab_ctx = browser.new_context(
+        viewport={"width": 412, "height": 809},
+        is_mobile=True,
+        has_touch=True,
+        user_agent=ANDROID_CHROME_UA,
+    )
+    tab_page = tab_ctx.new_page()
+    try:
+        tab_page.goto(f"{site}/play.html")
+        tab_page.wait_for_selector("[data-start='practice']")
+        assert tab_page.evaluate("getComputedStyle(document.body).paddingBottom") == "0px"
+    finally:
+        tab_ctx.close()

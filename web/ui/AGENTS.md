@@ -129,7 +129,9 @@ web/ui/
      would award now, each side's standing (Pres / Dom / Ctrl and its VP; Southeast Asia has VP
      only) and a **scoring-card row** (`scoringCardWhereabouts`, from
      `state.card_locations`): `LIVE` while the card is in the draw deck or a hand (or headlined,
-     or peeked), `OUT` once discarded or removed, `NOT YET` for a Mid War card before Mid War.
+     or peeked), `OUT` once discarded, `NOT YET` for a Mid War card before Mid War; Southeast Asia's
+     scoring badge is omitted altogether once Southeast Asia Scoring (#38, one-time) is removed from
+     the game.
      Every number is the engine's: `main.ts` attaches `state.region_scores`
      (`WasmEngine.regionScores`, the wasm `ts_region_scores_json`: `Scoring::evaluate_region` and
      `score_southeast_asia` on the state shown -- live, a replay snapshot or a player's view) and
@@ -674,11 +676,19 @@ web/ui/
      `flex: 0 1 auto`) displays the hand in two compact equal columns so a full Late War hand
      (9–10 cards) and multi-option prompts fit without scrolling; when the bar still scrolls, a
      sticky fade and *▾ Scroll for more* cue at its foot (`more-below`, `markMoreBelow`) say so, and
-     a new decision resets scroll to the top. The page is sized to `min(innerHeight,
-     visualViewport.height)` (`syncViewportHeight` -> `--app-h`, `body { position: fixed; top: 0;
-     left: 0; right: 0; height: var(--app-h, 100%) }`), not `100dvh`: the installed Android app ran
-     past the screen's foot with it. In an installed app the start screen prints the heights the
-     device reports (`viewportHtml`).
+     a new decision resets scroll to the top. The page is anchored to `inset: 0` with `max-height:
+     var(--app-h, 100%)` synced to `min(innerHeight, visualViewport.height, clientHeight)` across
+     resize/load/pageshow/visibility/`ResizeObserver` events, not `100dvh`, and reserves
+     `--safe-bottom` (`max(env(safe-area-inset-bottom), env(safe-area-max-inset-bottom),
+     var(--android-nav-fallback))`) directly on `body.play` and `.play-sheet-panel`. On Android
+     standalone WebAPKs where Chrome draws behind the system navigation bar while reporting `< 1px`
+     for both bottom safe-area insets, `syncViewportHeight` sets `--android-nav-fallback: 48px` so
+     the middle scroll area, decision bar, scroll cue, and bottom sheets clear the navigation bar
+     (browser tabs, iOS, desktop, and WebAPKs that report a real inset keep `0px`). In an installed
+     app the start screen prints the viewport, inset, and `padB` heights (`viewportHtml`). Southeast
+     Asia's scoring line on the Asia tile and Asia region views is omitted once Southeast Asia
+     Scoring (#38) is removed from the game (`isSeaScoringRemoved`), leaving the Southeast Asia
+     country grouping and map tint for cards like Decolonization and Colonial Rear Guards.
    - **What happened**: after a step of yours that rolled, revealed a card or discarded at random,
      a sheet shows its `notableLines` until dismissed (`showOutcome`). A random discard counts as a
      reveal for the take-back rule below.

@@ -46,8 +46,8 @@ import { SHORT_NAMES } from "../map_view";
 import { ABBR, CARD_H, CARD_W, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
 import { cardDescription, cardName, countryName, initLanguage, regionName, renderEnglish, sideName, t } from "../i18n";
 import {
-  Count, HistoryEntry, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot, cardWhere, countText, history, notableLines,
-  regionCountries, regionCounts, revealed, roundsIn, SCORING_VALUES, spaceAbilities,
+  Count, HistoryEntry, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot, cardWhere, countText, history,
+  isSeaScoringRemoved, notableLines, regionCountries, regionCounts, revealed, roundsIn, SCORING_VALUES, spaceAbilities,
 } from "./summary";
 
 type Tab = "board" | "hand" | "history";
@@ -236,29 +236,39 @@ class PlayApp {
 
   // ---- starting --------------------------------------------------------------------------------
 
+  private measureCssPx(prop: "height" | "padding-top" | "padding-bottom", css: string): number {
+    const probe = document.createElement("div");
+    probe.style.cssText = `position:fixed;visibility:hidden;pointer-events:none;top:0;width:0;height:0;${prop}:${css}`;
+    document.body.append(probe);
+    const val = parseFloat(getComputedStyle(probe).getPropertyValue(prop)) || 0;
+    probe.remove();
+    return val;
+  }
+
   /** In an installed app only: the heights this device reports, to tell a page that runs past the
    *  screen's foot from one that fits (inner = the window; dvh/svh/lvh and the safe-area insets as CSS
    *  resolves them). */
   private viewportHtml(): string {
     if (!matchMedia("(display-mode: standalone)").matches) return "";
-    const probe = document.createElement("div");
-    document.body.append(probe);
-    const px = (prop: "height" | "padding-top" | "padding-bottom", css: string) => {
-      probe.style.cssText = `position:fixed;visibility:hidden;pointer-events:none;top:0;width:0;height:0;${prop}:${css}`;
-      return Math.round(parseFloat(getComputedStyle(probe).getPropertyValue(prop)) || 0);
-    };
+    const px = (prop: "height" | "padding-top" | "padding-bottom", css: string) => Math.round(this.measureCssPx(prop, css));
     const vals = {
       inner: window.innerHeight,
       vv: Math.round(window.visualViewport?.height ?? 0),
+      vvTop: Math.round(window.visualViewport?.offsetTop ?? 0),
       body: document.body.clientHeight,
+      client: document.documentElement.clientHeight,
+      outer: window.outerHeight,
       dvh: px("height", "100dvh"),
       svh: px("height", "100svh"),
       lvh: px("height", "100lvh"),
       screen: screen.height,
+      avail: screen.availHeight,
       top: px("padding-top", "env(safe-area-inset-top)"),
       bottom: px("padding-bottom", "env(safe-area-inset-bottom)"),
+      maxB: px("padding-bottom", "env(safe-area-max-inset-bottom)"),
+      padB: Math.round(parseFloat(getComputedStyle(document.body).paddingBottom) || 0),
+      dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
     };
-    probe.remove();
     return `<p class="play-dim play-viewport">${Object.entries(vals).map(([k, v]) => `${k} ${v}`).join(" · ")}</p>`;
   }
 
@@ -1289,12 +1299,13 @@ class PlayApp {
         globalFlags.push(f);
       }
     }
+    const seaRemoved = isSeaScoringRemoved(this.shown);
     const tiles = REGIONS.map(r => {
       const c = counts.get(r.slot)!;
       const ids = MAP_METADATA.countries.filter(x => x.region === r.name).map(x => x.id);
       const legal = ids.filter(id => targets.has(id)).length;
       const moved = ids.some(id => changed.has(id));
-      const sea = r.slot === 1 ? counts.get(SE_ASIA.slot) : undefined;
+      const sea = r.slot === 1 && !seaRemoved ? counts.get(SE_ASIA.slot) : undefined;
       const tileEffects = (byRegion.get(r.name) || []).map(f => this.effectChipHtml(f, true)).join("");
       return `<div class="tile ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}" role="button" tabindex="0">
         <div class="tile-head"><span class="tile-name">${escapeHtml(regionName(r.name))}</span>
@@ -1471,15 +1482,16 @@ class PlayApp {
       <div class="tile-line">${this.valuesHtml(slot)}</div>
       <div class="tile-line">${this.standingHtml(slot)} · ${t("app:play.scoringCard")} ${this.whereHtml(slot)} ${toggle}</div>
       ${regEffects ? `<div class="region-effects">${regEffects}</div>` : ""}`;
+    const seaRemoved = isSeaScoringRemoved(s);
     if (this.regionView === "map") {
-      const sea = region === "Asia" ? counts?.get(SE_ASIA.slot) : undefined;
+      const sea = region === "Asia" && !seaRemoved ? counts?.get(SE_ASIA.slot) : undefined;
       const seaLine = sea ? `<div class="tile-line"><span class="sea-key"></span>${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)} · ${this.valuesHtml(SE_ASIA.slot)}</div>` : "";
       return head + seaLine + this.regionMapHtml(region, targets, verb, new Set(changed.keys()), byId);
     }
     const groups = regionCountries(region).map(g => {
       const cards = g.ids.map(id => this.countryCardHtml(id, { legal: targets.has(id), verb, changed: changed.has(id), byId })).join("");
-      const sea = g.group && counts?.get(SE_ASIA.slot);
-      return `${g.group ? `<div class="play-label">${escapeHtml(regionName(g.group))}${sea ? ` ${this.countsHtml(sea.us, sea.ussr)}` : ""} <span class="play-dim">${this.valuesHtml(SE_ASIA.slot)}</span></div>` : ""}<div class="ccards">${cards}</div>`;
+      const sea = g.group && !seaRemoved ? counts?.get(SE_ASIA.slot) : undefined;
+      return `${g.group ? `<div class="play-label">${escapeHtml(regionName(g.group))}${sea ? ` ${this.countsHtml(sea.us, sea.ussr)} <span class="play-dim">${this.valuesHtml(SE_ASIA.slot)}</span>` : ""}</div>` : ""}<div class="ccards">${cards}</div>`;
     }).join("");
     return head + groups;
   }
@@ -1793,16 +1805,38 @@ class PlayApp {
       this.lastDecisionKey = decKey;
       bar.scrollTop = 0;
     }
-    this.markMoreBelow();
+    this.syncViewportHeight();
     requestAnimationFrame(() => this.markMoreBelow());
   }
 
   /** Keep `body.play` strictly within the visible window on installed mobile apps where layout
-   *  viewports or `100dvh` can run behind the system navigation bar. */
+   *  viewports or `100dvh` can run behind the system navigation bar, and reserve Android's 48px
+   *  nav-bar clearance when a standalone Android WebAPK draws behind it while reporting 0px for
+   *  `safe-area-inset-bottom` and `safe-area-max-inset-bottom`. */
   private syncViewportHeight() {
-    const vv = window.visualViewport?.height;
-    const h = vv && vv > 0 ? Math.min(window.innerHeight, vv) : window.innerHeight;
-    if (h > 0) document.documentElement.style.setProperty("--app-h", `${Math.round(h)}px`);
+    const candidates = [
+      window.innerHeight,
+      window.visualViewport?.height ?? 0,
+      document.documentElement.clientHeight,
+    ].filter(v => v > 0);
+    const h = candidates.length ? Math.round(Math.min(...candidates)) : 0;
+    if (h > 0) {
+      const val = `${h}px`;
+      if (document.documentElement.style.getPropertyValue("--app-h") !== val) {
+        document.documentElement.style.setProperty("--app-h", val);
+      }
+    }
+    let fallback = "0px";
+    if (matchMedia("(display-mode: standalone)").matches && /Android/i.test(navigator.userAgent)) {
+      const inset = Math.max(
+        this.measureCssPx("padding-bottom", "env(safe-area-inset-bottom, 0px)"),
+        this.measureCssPx("padding-bottom", "env(safe-area-max-inset-bottom, 0px)"),
+      );
+      if (inset < 1) fallback = "48px";
+    }
+    if (document.documentElement.style.getPropertyValue("--android-nav-fallback") !== fallback) {
+      document.documentElement.style.setProperty("--android-nav-fallback", fallback);
+    }
     this.markMoreBelow();
   }
 
@@ -1856,10 +1890,19 @@ class PlayApp {
   private bindChrome() {
     this.bindPullToRefresh();
     this.syncViewportHeight();
+    requestAnimationFrame(() => this.syncViewportHeight());
+    setTimeout(() => this.syncViewportHeight(), 250);
     document.getElementById("play-decision")!.addEventListener("scroll", () => this.markMoreBelow(), { passive: true });
     window.addEventListener("resize", () => this.syncViewportHeight());
+    window.addEventListener("load", () => this.syncViewportHeight());
+    window.addEventListener("pageshow", () => this.syncViewportHeight());
+    window.addEventListener("orientationchange", () => this.syncViewportHeight());
     window.visualViewport?.addEventListener("resize", () => this.syncViewportHeight());
+    window.visualViewport?.addEventListener("scroll", () => this.syncViewportHeight());
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") this.syncViewportHeight(); });
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => this.syncViewportHeight()).observe(document.documentElement);
+    }
     document.addEventListener("keydown", e => {
       if (e.key !== "Enter" && e.key !== " ") return;
       const el = e.target as HTMLElement | null;

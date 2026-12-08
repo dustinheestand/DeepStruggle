@@ -202,6 +202,14 @@ export function cardWhere(shown: GameState, card: number, me: Side): CardWhere {
   return "unseen";
 }
 
+/** True once Southeast Asia Scoring (#38, one-time) has been removed from the game and cannot score again. */
+export function isSeaScoringRemoved(shown: GameState): boolean {
+  const id = SCORING_CARDS.get(SE_ASIA.slot);
+  if (id === undefined) return false;
+  return (shown.removed_pile || []).includes(id)
+    || shown.card_locations?.[String(id)] === "REMOVED_FROM_GAME";
+}
+
 /** The countries of a region, Southeast Asia's apart from the rest of Asia's. */
 export function regionCountries(region: string): Array<{ group: string; ids: number[] }> {
   const cs = MAP_METADATA.countries.filter(c => c.region === region);

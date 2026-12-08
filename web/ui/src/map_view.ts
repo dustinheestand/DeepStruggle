@@ -443,7 +443,14 @@ export class MapView {
     if (!scores || !layout || !this.mapData) return [];
     const names = new Map((this.mapData.countries || []).map(c => [c.id, c.name]));
     const regionNames = namesByValue(layout.regions);
-    return scores.regions.map(r => {
+    const seCardId = layout.card_ids.SE_ASIA_SCORING ?? 0;
+    const seRemoved = seCardId > 0 && (
+      state.card_locations?.[String(seCardId)] === "REMOVED_FROM_GAME"
+      || (state.removed_pile || []).includes(seCardId)
+    );
+    return scores.regions
+      .filter(r => !(seRemoved && r.slot === SOUTHEAST_ASIA_SLOT))
+      .map(r => {
       const se = r.slot === SOUTHEAST_ASIA_SLOT;
       const key = se ? "SE_ASIA" : regionNames[r.slot];
       const look = REGION_LOOK[key];

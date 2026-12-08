@@ -1093,11 +1093,23 @@ def test_each_region_says_whether_its_scoring_card_can_still_come(browser: Any, 
         s.card_locations['2'] = 'DISCARD_PILE';
         s.card_locations['1'] = 'HAND_USSR_UNKNOWN';
         s.card_locations['37'] = 'DRAW_DECK';
-        s.card_locations['38'] = 'REMOVED_FROM_GAME';
+        s.card_locations['38'] = 'DISCARD_PILE';
         wb.mapView.render(s);
     }""")
     tags = _scoring_tags(page)
     assert (tags["EUROPE"], tags["ASIA"], tags["CENTRAL AMERICA"], tags["SOUTHEAST ASIA"]) == ("out", "live", "live", "out")
+    # Southeast Asia Scoring is one-time: once removed from the game, its map badge is omitted.
+    page.evaluate("""() => {
+        const wb = window.__wb, s = structuredClone(wb.shown);
+        s.card_locations['2'] = 'DISCARD_PILE';
+        s.card_locations['1'] = 'HAND_USSR_UNKNOWN';
+        s.card_locations['37'] = 'DRAW_DECK';
+        s.card_locations['38'] = 'REMOVED_FROM_GAME';
+        wb.mapView.render(s);
+    }""")
+    tags = _scoring_tags(page)
+    assert (tags["EUROPE"], tags["ASIA"], tags["CENTRAL AMERICA"]) == ("out", "live", "live")
+    assert "SOUTHEAST ASIA" not in tags
     assert not page.errors
 
 

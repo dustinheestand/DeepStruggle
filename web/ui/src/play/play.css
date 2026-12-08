@@ -14,6 +14,8 @@
   --accent: #f59e0b;
   --border-highlight: #f59e0b;
   --bg-panel-solid: #131c2e;
+  --safe-top: max(env(safe-area-inset-top, 0px), env(safe-area-max-inset-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), env(safe-area-max-inset-bottom, 0px), var(--android-nav-fallback, 0px));
   color-scheme: dark;
 }
 
@@ -25,14 +27,14 @@ body.play {
   font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   display: flex;
   flex-direction: column;
-  /* The visible window itself (synced to min(innerHeight, visualViewport.height)), not 100dvh or
-     bottom: 0 alone: an installed Android app (standalone) can report a dynamic or layout viewport
-     taller than its visible window, hiding the foot of the decision bar. */
+  /* The visible window itself (inset: 0 clamped by min(innerHeight, visualViewport.height,
+     clientHeight)), padded at the foot by --safe-bottom so the middle scroll area, decision bar,
+     and scroll cue all sit above the Android system navigation bar even when standalone WebAPKs
+     report safe-area-inset-bottom: 0. */
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: var(--app-h, 100%);
+  inset: 0;
+  max-height: var(--app-h, 100%);
+  padding-bottom: var(--safe-bottom);
   overflow: hidden;
   -webkit-tap-highlight-color: transparent;
 }
@@ -101,7 +103,7 @@ button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border:
   flex: none;
   background: var(--panel);
   border-bottom: 1px solid var(--border-color);
-  padding: calc(6px + env(safe-area-inset-top)) 12px 0;
+  padding: calc(6px + var(--safe-top)) 12px 0;
 }
 .trk-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; }
 .trk-row + .trk-row { margin-top: 2px; }
@@ -316,7 +318,7 @@ body.play-starting .play-decision { display: none; }
   overscroll-behavior-y: contain;
   background: var(--panel);
   border-top: 1px solid var(--border-color);
-  padding: 6px 12px calc(14px + env(safe-area-inset-bottom));
+  padding: 6px 12px 12px;
 }
 .play-decision.mine { border-top: 2px solid var(--accent); }
 .play-decision.must-send { border-top: 2px solid #22c55e; }
@@ -373,7 +375,7 @@ body.play-starting .play-decision { display: none; }
   overflow-y: auto;
   background: var(--panel);
   border-radius: 14px 14px 0 0;
-  padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  padding: 16px 16px calc(16px + var(--safe-bottom));
 }
 .play-sheet-close {
   position: absolute;
