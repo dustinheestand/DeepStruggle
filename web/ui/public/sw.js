@@ -14,8 +14,7 @@ self.addEventListener("push", (e) => {
   e.waitUntil((async () => {
     let error = "";
     const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    // The relay errs toward sending (a visible page silent for two minutes is not taken to be
-    // watched): when this game is open and in front of its player, it is on the board already.
+    // If the player opened the game while this Web Push was in flight, it is on the board already.
     const room = (w) => { try { return new URL(w.url).searchParams.get("room"); } catch { return null; } };
     const watching = !d.always && !!d.tag && wins.some(w => w.focused && w.visibilityState === "visible" && room(w) === d.tag);
     try {

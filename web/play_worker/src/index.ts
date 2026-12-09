@@ -20,14 +20,14 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import {
-  AbandonRequest, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest, NextToMove, NtfyRequest,
+  AbandonRequest, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest, NtfyRequest,
   PushKeyResponse, PushPayload, PushTestRequest, PushTestResponse, RewindRequest, SEAT_NAMES, Seat, ServerMessage,
   SubscribeRequest, UnsubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
-  DiscordTarget, NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf,
-  parseClientMessage, presenceOf, removePushTarget, rewindRoom, seatOf, setDiscordTarget, setNtfyTarget, snapshot,
-  syncMessage,
+  DiscordTarget, NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, handleNotifyProbeReply, headlineFor,
+  notifyBody, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, schedulePendingNotify, seatOf,
+  setDiscordTarget, setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage,
 } from "./room";
 import {
   DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, normalizeDiscordWebhook, sendDiscord, sendNtfy, sendPush,
@@ -285,8 +285,8 @@ interface Attachment {
   side: Seat;
   /** The page is in front of its player (its last "visible"; a page that has said nothing is). */
   visible: boolean;
-  /** When it last said anything (ms): a visible page silent for long is not taken to be watched. */
-  at?: number;
+  /** Pending notification probe ID sent to this socket, cleared once answered. */
+  probed?: number;
 }
 
 /** One game. Its sockets hibernate between moves, so an idle game costs nothing. */
@@ -367,17 +367,23 @@ export class Room extends DurableObject<Env> {
   }
 
   /** Abandon the game, or resign it (`forfeit`): either way no more moves. A resignation is told to
-   *  the other side's phones as well. */
+   *  the other side's targets after the same 5-second wait if they are not in the app. */
   async abandon(secret: string | null, forfeit = false): Promise<boolean> {
     const d = await this.load();
     const side = d ? seatOf(d, secret) : null;
     if (!d || !side) return false;
     if (!d.abandoned) {
+      const hadPending = !!d.pendingNotify;
+      delete d.pendingNotify;
+      if (hadPending) this.clearProbeTags();
       d.abandoned = { by: side, at: new Date().toISOString(), ...(forfeit ? { forfeit: true } : {}) };
+      const winner = side === "US" ? "USSR" : "US";
+      const dueAt = forfeit
+        ? this.scheduleNotify(d, { side: winner, body: `${side} resigned -- ${winner} wins`, forfeit: true })
+        : null;
       await this.save();
       this.broadcast({ t: "abandoned", ...d.abandoned });
-      const winner = side === "US" ? "USSR" : "US";
-      if (forfeit) await this.tell(d, winner, `${side} resigned -- ${winner} wins`);
+      await this.syncAlarm(dueAt, hadPending);
     }
     return true;
   }
@@ -387,9 +393,12 @@ export class Room extends DurableObject<Env> {
     const d = await this.load();
     const side = d ? seatOf(d, secret) : null;
     if (!d || !side) return "no such room or seat";
+    const hadPending = !!d.pendingNotify;
     const why = rewindRoom(d, to, from);
     if (why) return why;
+    if (hadPending) this.clearProbeTags();
     await this.save();
+    await this.syncAlarm(null, hadPending);
     const seen = this.seen();
     for (const s of this.sockets()) this.send(s.ws, syncMessage(d, s.a.side, seen));
     return null;
@@ -409,11 +418,13 @@ export class Room extends DurableObject<Env> {
     return presenceOf(this.sockets(except).map(s => ({ side: s.a.side, visible: s.a.visible !== false })));
   }
 
-  private send(ws: WebSocket, m: ServerMessage): void {
+  private send(ws: WebSocket, m: ServerMessage): boolean {
     try {
       ws.send(JSON.stringify(m));
+      return true;
     } catch {
       // Closing: its close handler tells the others.
+      return false;
     }
   }
 
@@ -436,6 +447,89 @@ export class Room extends DurableObject<Env> {
     this.broadcast({ t: "presence", online: onlineOf(seen), seen }, gone ?? skip);
   }
 
+  private hasTargets(d: RoomData, side: Seat): boolean {
+    const env = this.env;
+    const hasWeb = !!(env.VAPID_PUBLIC && env.VAPID_PRIVATE_JWK) && (d.push?.[side]?.length ?? 0) > 0;
+    const hasDiscord = !!d.discord?.[side];
+    const hasNtfy = !!ntfyOrigin(env) && !!d.ntfy?.[side];
+    return hasWeb || hasDiscord || hasNtfy;
+  }
+
+  private scheduleNotify(d: RoomData, opts: { side: Seat; body: string; headline?: boolean; forfeit?: boolean }): number | null {
+    if (!this.hasTargets(d, opts.side)) return null;
+    return schedulePendingNotify(d, opts, Date.now())?.dueAt ?? null;
+  }
+
+  private async syncAlarm(dueAt: number | null, hadPending: boolean): Promise<void> {
+    if (dueAt !== null) await this.ctx.storage.setAlarm(dueAt);
+    else if (hadPending) await this.ctx.storage.deleteAlarm();
+  }
+
+  private clearProbeTags(id?: number): void {
+    for (const s of this.sockets()) {
+      if (s.a.probed !== undefined && (id === undefined || s.a.probed === id)) {
+        s.ws.serializeAttachment({ side: s.a.side, visible: s.a.visible } satisfies Attachment);
+      }
+    }
+  }
+
+  private async finishProbe(d: RoomData, ws: WebSocket, side: Seat, id: number, here: boolean): Promise<void> {
+    const otherProbed = this.sockets(ws).some(s => s.a.side === side && s.a.probed === id);
+    const act = handleNotifyProbeReply(d, side, id, here, otherProbed);
+    if (act.kind === "none") return;
+    this.clearProbeTags(act.id);
+    await this.save();
+    await this.ctx.storage.deleteAlarm();
+    if (act.kind === "cancel") {
+      console.log(`not telling ${act.side}: confirmed in app`);
+      return;
+    }
+    await this.tell(d, act.side, act.body);
+  }
+
+  async alarm(): Promise<void> {
+    const d = await this.load();
+    if (!d?.pendingNotify) return;
+    const p = d.pendingNotify;
+    const visibleSockets = p.stage === "wait"
+      ? this.sockets().filter(s => s.a.side === p.side && s.a.visible !== false)
+      : [];
+    const act = stepPendingNotifyAlarm(d, Date.now(), this.hasTargets(d, p.side), visibleSockets.length > 0);
+    if (act.kind === "none") {
+      this.clearProbeTags();
+      await this.save();
+      return;
+    }
+    if (act.kind === "reschedule") {
+      await this.ctx.storage.setAlarm(act.dueAt);
+      return;
+    }
+    if (act.kind === "probe") {
+      await this.save();
+      await this.ctx.storage.setAlarm(act.dueAt);
+      if (d.pendingNotify?.id !== act.id || d.pendingNotify.stage !== "probe") return;
+      const candidates = this.sockets().filter(s => s.a.side === act.side && s.a.visible !== false);
+      let sentAny = false;
+      for (const s of candidates) {
+        if (this.send(s.ws, { t: "check", id: act.id })) {
+          s.ws.serializeAttachment({ side: s.a.side, visible: s.a.visible, probed: act.id } satisfies Attachment);
+          sentAny = true;
+        }
+      }
+      if (!sentAny) {
+        const body = d.pendingNotify.body;
+        delete d.pendingNotify;
+        await this.save();
+        await this.ctx.storage.deleteAlarm();
+        await this.tell(d, act.side, body);
+      }
+      return;
+    }
+    this.clearProbeTags(act.id);
+    await this.save();
+    await this.tell(d, act.side, act.body);
+  }
+
   async fetch(req: Request): Promise<Response> {
     const d = await this.load();
     const side = d ? seatOf(d, new URL(req.url).searchParams.get("seat")) : null;
@@ -443,8 +537,11 @@ export class Room extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     this.ctx.acceptWebSocket(server, [side]);
-    server.serializeAttachment({ side, visible: true, at: Date.now() } satisfies Attachment);
+    const p = d.pendingNotify;
+    const probing = !!(p && p.stage === "probe" && p.side === side);
+    server.serializeAttachment({ side, visible: true, ...(probing ? { probed: p.id } : {}) } satisfies Attachment);
     server.send(JSON.stringify(syncMessage(d, side, this.seen())));
+    if (probing) this.send(server, { t: "check", id: p.id });
     this.presence(undefined, server);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -458,20 +555,38 @@ export class Room extends DurableObject<Env> {
       this.send(ws, { t: "error", why: "malformed message" });
       return;
     }
-    ws.serializeAttachment({ ...a, ...(msg.t === "visible" ? { visible: msg.visible } : {}), at: Date.now() } satisfies Attachment);
     if (msg.t === "visible") {
+      const p = d.pendingNotify;
+      const startProbe = !!(msg.visible && p && p.stage === "probe" && p.side === a.side && a.probed !== p.id);
+      const probed = msg.visible ? (startProbe ? p.id : a.probed) : undefined;
+      ws.serializeAttachment({ side: a.side, visible: msg.visible, ...(probed !== undefined ? { probed } : {}) } satisfies Attachment);
       this.presence();
+      if (startProbe) this.send(ws, { t: "check", id: p.id });
+      else if (!msg.visible && a.probed !== undefined) await this.finishProbe(d, ws, a.side, a.probed, false);
+      return;
+    }
+    if (msg.t === "here") {
+      if (a.probed === msg.id) ws.serializeAttachment({ side: a.side, visible: a.visible } satisfies Attachment);
+      await this.finishProbe(d, ws, a.side, msg.id, msg.here);
       return;
     }
     if (msg.t === "activity") {
       for (const s of this.sockets()) if (s.a.side !== a.side) this.send(s.ws, { t: "activity", by: a.side });
+      const p = d.pendingNotify;
+      if (p && p.stage === "probe" && p.side === a.side) {
+        await this.finishProbe(d, ws, a.side, p.id, true);
+      }
       return;
     }
     if (msg.t === "notify") {
       if (!d.abandoned && msg.at === d.steps.length && msg.next.side !== a.side && (d.notifiedAt ?? -1) < msg.at) {
+        const hadPending = !!d.pendingNotify;
+        delete d.pendingNotify;
+        if (hadPending) this.clearProbeTags();
         d.notifiedAt = msg.at;
+        const dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next) });
         await this.save();
-        await this.notify(d, msg.next);
+        await this.syncAlarm(dueAt, hadPending);
       }
       return;
     }
@@ -485,6 +600,16 @@ export class Room extends DurableObject<Env> {
         this.send(ws, { t: "error", why: r.why });
         return;
       }
+      const hadPending = !!d.pendingNotify;
+      let dueAt: number | null = null;
+      const updateAlarm = r.kind === "resolved" || r.changed;
+      if (updateAlarm) {
+        delete d.pendingNotify;
+        if (hadPending) this.clearProbeTags();
+        if (r.kind === "waiting" && msg.next && msg.next.side !== a.side) {
+          dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next), headline: true });
+        }
+      }
       await this.save();
       if (r.kind === "resolved") {
         this.broadcast(r.message);
@@ -493,8 +618,8 @@ export class Room extends DurableObject<Env> {
           const h = headlineFor(d, s.a.side);
           if (h) this.send(s.ws, { t: "headline", headline: h });
         }
-        if (r.changed && msg.next && msg.next.side !== a.side) await this.notify(d, msg.next);
       }
+      if (updateAlarm) await this.syncAlarm(dueAt, hadPending);
       return;
     }
     const r = applyMove(d, msg, a.side);
@@ -506,31 +631,28 @@ export class Room extends DurableObject<Env> {
       this.send(ws, { t: "error", why: r.why });
       return;
     }
-    if (msg.next && msg.next.side !== a.side) d.notifiedAt = d.steps.length;
+    const hadPending = !!d.pendingNotify;
+    delete d.pendingNotify;
+    if (hadPending) this.clearProbeTags();
+    let dueAt: number | null = null;
+    if (msg.next && msg.next.side !== a.side) {
+      d.notifiedAt = d.steps.length;
+      dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next) });
+    }
     await this.save();
     this.broadcast(r.message);
-    if (msg.next && msg.next.side !== a.side) await this.notify(d, msg.next);
+    await this.syncAlarm(dueAt, hadPending);
   }
 
-  /** It is `next.side`'s move: tell its phones, unless it has the game in front of it (`inFrontOf`). */
-  private async notify(d: RoomData, next: NextToMove): Promise<void> {
-    if (d.abandoned) return;
-    await this.tell(d, next.side, next.note ? `${next.note} -- your move` : "Your move");
-  }
-
-  /** Push `body` to `side`'s targets (Web Push, Discord webhook, and/or ntfy), unless it has the
-   *  game in front of it (`always`: even so). What each service said. */
-  private async tell(d: RoomData, side: Seat, body: string, always = false, channel?: "web" | "ntfy" | "discord"): Promise<PushTestResponse["sent"]> {
+  /** Push `body` to `side`'s targets (Web Push, Discord webhook, and/or ntfy). `isTest` sets
+   *  `always: true` on Web Push payloads so sw.js displays the test even when the game is focused. */
+  private async tell(d: RoomData, side: Seat, body: string, isTest = false, channel?: "web" | "ntfy" | "discord"): Promise<PushTestResponse["sent"]> {
     const env = this.env;
     const hasVapid = !!(env.VAPID_PUBLIC && env.VAPID_PRIVATE_JWK);
     const targets = (channel === undefined || channel === "web") && hasVapid ? (d.push?.[side] ?? []) : [];
     const discord = channel === undefined || channel === "discord" ? d.discord?.[side] : undefined;
     const ntfyBase = channel === undefined || channel === "ntfy" ? ntfyOrigin(env) : null;
     const ntfy = ntfyBase ? d.ntfy?.[side] : undefined;
-    if (!always && inFrontOf(this.sockets().map(s => ({ side: s.a.side, visible: s.a.visible !== false, at: s.a.at })), side, Date.now())) {
-      console.log(`not telling ${side}: a page of it is in front of its player`);
-      return [];
-    }
     console.log(`telling ${side}: ${targets.length} phone(s)${discord ? " + discord" : ""}${ntfy ? " + ntfy" : ""}`);
     if (!targets.length && !discord && !ntfy) return [];
     const jobs: Array<Promise<{ host: string; status: number; error?: string }>> = [];
@@ -549,7 +671,7 @@ export class Room extends DurableObject<Env> {
             body,
             url: t.url,
             tag: d.room,
-            ...(always ? { always: true } : {}),
+            ...(isTest ? { always: true } : {}),
           };
           try {
             const status = await sendPush(t.subscription, payload, vapid);
@@ -602,15 +724,25 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    const a = ws.deserializeAttachment() as Attachment | null;
     try {
       ws.close(code, reason);
     } catch {
       // Already closed.
     }
     this.presence(ws);
+    if (a?.probed !== undefined) {
+      const d = await this.load();
+      if (d) await this.finishProbe(d, ws, a.side, a.probed, false);
+    }
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
+    const a = ws.deserializeAttachment() as Attachment | null;
     this.presence(ws);
+    if (a?.probed !== undefined) {
+      const d = await this.load();
+      if (d) await this.finishProbe(d, ws, a.side, a.probed, false);
+    }
   }
 }

@@ -97,13 +97,17 @@ export type ServerMessage =
   /** One seat committed its simultaneous headline; the other side's card stays hidden on the relay. */
   | { t: "headline"; headline: HeadlineStatus }
   | { t: "presence"; online: Record<Seat, boolean>; seen?: Record<Seat, Presence> }
+  /** Live check sent after the 5-second notification wait: the page answers `{ t: "here", id, here }`
+   *  with whether it is open and focused right now. */
+  | { t: "check"; id: number }
   /** The other player tapped something: no more than that (play.html shows a pulse). */
   | { t: "activity"; by: Seat }
   | ({ t: "abandoned" } & Abandoned)
   | { t: "error"; why: string };
 
-/** Who moves after a move, as the mover's page sees it: the relay tells that player's phone (Web
- *  Push) unless that player has the game in front of them. `note`: the move in a few words. */
+/** Who moves after a move, as the mover's page sees it: the relay waits 5 seconds and notifies
+ *  that player unless a page of theirs confirms it is open and focused at that moment. `note`: the
+ *  move in a few words. */
 export interface NextToMove {
   side: Seat;
   note: string;
@@ -122,6 +126,8 @@ export type ClientMessage =
   | { t: "notify"; at: number; next: NextToMove }
   /** The page is in front of its player, or not (a background tab, a locked phone). */
   | { t: "visible"; visible: boolean }
+  /** Reply to `{ t: "check", id }`: whether this page is currently open and focused (`here`). */
+  | { t: "here"; id: number; here: boolean }
   /** The player tapped something (throttled by the page); passed on to the other seat, not kept. */
   | { t: "activity" };
 

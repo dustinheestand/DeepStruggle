@@ -18,8 +18,9 @@ import {
 } from "../../../web/ui/src/game/online_session";
 import { redactState } from "../../../web/ui/src/game/view";
 import {
-  IN_FRONT_MS, RoomData, applyHeadline, applyMove, headlineFor, inFrontOf, onlineOf, parseClientMessage,
-  presenceOf, rewindRoom, seatOf, snapshot, syncMessage,
+  NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, RoomData, applyHeadline, applyMove, handleNotifyProbeReply, headlineFor,
+  isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf, rewindRoom, schedulePendingNotify,
+  seatOf, snapshot, stepPendingNotifyAlarm, syncMessage,
 } from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
@@ -386,6 +387,110 @@ const box4GatingOk =
   isSimultaneousHeadline({ ...baseHl, space: { US: 4, USSR: 4 } }) &&
   !isSimultaneousHeadline({ ...baseHl, headline_us_card: 1 });
 
+// Delayed notification (5s wait + live presence probe) tests: pure relay rules + OnlineGame client reply.
+function makeNotifyRoom(): RoomData {
+  return {
+    room: "n".repeat(16), seed: 1, engine: "fp", created: "now",
+    seats: { US: "us-s", USSR: "ussr-s" }, steps: [[1, 2, 3, 4]],
+  };
+}
+const t0 = 10_000;
+
+// 1. Offline / hidden at 5s -> sends immediately; early wakeup reschedules.
+const rOffline = makeNotifyRoom();
+const pOff = schedulePendingNotify(rOffline, { side: "US", body: notifyBody({ side: "US", note: "USSR played Containment" }) }, t0);
+const notifyEarlyReschedules = !!pOff &&
+  stepPendingNotifyAlarm(rOffline, t0 + NOTIFY_DELAY_MS - 1_000, true, false).kind === "reschedule" &&
+  rOffline.pendingNotify?.stage === "wait";
+const offAct = stepPendingNotifyAlarm(rOffline, t0 + NOTIFY_DELAY_MS, true, false);
+const notifyOfflineSendsAt5s = offAct.kind === "send" && offAct.side === "US" &&
+  offAct.body === "USSR played Containment -- your move" && rOffline.pendingNotify === undefined;
+
+// 2. Visible socket at 5s -> probes; OnlineGame replies `here: true` when focused (cancels), `here: false` when unfocused (sends).
+const probeReplies: Array<{ id: number; here: boolean }> = [];
+let clientFocused = true;
+let probeSendToClient!: (m: ServerMessage) => void;
+const probeGame = new OnlineGame(
+  (h) => {
+    probeSendToClient = (m) => h.message(m);
+    return {
+      send: (m) => { if (m.t === "here") probeReplies.push({ id: m.id, here: m.here }); },
+      close: () => {},
+    };
+  },
+  { steps: () => [], start: () => {}, apply: () => null, changed: () => {}, inFront: () => clientFocused },
+);
+probeGame.start();
+
+const rFocused = makeNotifyRoom();
+schedulePendingNotify(rFocused, { side: "US", body: "Your move" }, t0);
+const probeAct = stepPendingNotifyAlarm(rFocused, t0 + NOTIFY_DELAY_MS, true, true);
+clientFocused = true;
+if (probeAct.kind === "probe") probeSendToClient({ t: "check", id: probeAct.id });
+const focusedReply = probeReplies.shift();
+const staleIgnored = !!focusedReply &&
+  handleNotifyProbeReply(rFocused, "US", focusedReply.id + 99, true, false).kind === "none" &&
+  handleNotifyProbeReply(rFocused, "USSR", focusedReply.id, true, false).kind === "none";
+const focusedParsed = focusedReply ? parseClientMessage(JSON.stringify({ t: "here", ...focusedReply })) : null;
+const focusedCancel = probeAct.kind === "probe" && focusedParsed?.t === "here" && focusedParsed.here === true &&
+  handleNotifyProbeReply(rFocused, "US", focusedParsed.id, focusedParsed.here, false).kind === "cancel" &&
+  rFocused.pendingNotify === undefined;
+
+// Unfocused desktop tab (`hasFocus() === false`): replies `here: false` -> sends immediately when no other socket is probed.
+const rUnfocused = makeNotifyRoom();
+schedulePendingNotify(rUnfocused, { side: "US", body: "Your move" }, t0);
+const probeAct2 = stepPendingNotifyAlarm(rUnfocused, t0 + NOTIFY_DELAY_MS, true, true);
+clientFocused = false;
+if (probeAct2.kind === "probe") probeSendToClient({ t: "check", id: probeAct2.id });
+const unfocusedReply = probeReplies.shift();
+const multiSocketWaitsThenCancels = probeAct2.kind === "probe" && !!unfocusedReply && unfocusedReply.here === false &&
+  handleNotifyProbeReply(rUnfocused, "US", unfocusedReply.id, false, true).kind === "none" &&
+  rUnfocused.pendingNotify?.stage === "probe" &&
+  handleNotifyProbeReply(rUnfocused, "US", unfocusedReply.id, true, false).kind === "cancel";
+
+const rUnfocusedOnly = makeNotifyRoom();
+schedulePendingNotify(rUnfocusedOnly, { side: "US", body: "Your move" }, t0);
+const probeAct3 = stepPendingNotifyAlarm(rUnfocusedOnly, t0 + NOTIFY_DELAY_MS, true, true);
+const unfocusedOnlySends = probeAct3.kind === "probe" &&
+  handleNotifyProbeReply(rUnfocusedOnly, "US", probeAct3.id, false, false).kind === "send" &&
+  rUnfocusedOnly.pendingNotify === undefined;
+
+// 3. Dead phone socket (never replies to `{ t: "check" }`): probe times out after NOTIFY_PROBE_MS and sends.
+const rDead = makeNotifyRoom();
+schedulePendingNotify(rDead, { side: "US", body: "Your move" }, t0);
+const deadProbe = stepPendingNotifyAlarm(rDead, t0 + NOTIFY_DELAY_MS, true, true);
+const deadSendsOnTimeout = deadProbe.kind === "probe" &&
+  stepPendingNotifyAlarm(rDead, t0 + NOTIFY_DELAY_MS + NOTIFY_PROBE_MS - 100, true, true).kind === "reschedule" &&
+  stepPendingNotifyAlarm(rDead, t0 + NOTIFY_DELAY_MS + NOTIFY_PROBE_MS, true, true).kind === "send" &&
+  rDead.pendingNotify === undefined;
+
+// 4. Superseded by a move, headline pick, rewind, or abandon; resignation (`forfeit: true`) still notifies.
+const rMoved = makeNotifyRoom();
+schedulePendingNotify(rMoved, { side: "US", body: "Your move" }, t0);
+rMoved.steps.push([1, 2, 3, 5]);
+const movedBefore5sSkips = stepPendingNotifyAlarm(rMoved, t0 + NOTIFY_DELAY_MS, true, false).kind === "none" &&
+  rMoved.pendingNotify === undefined;
+
+const rHeadline = makeNotifyRoom();
+rHeadline.headline = { at: 1, picks: { USSR: [2, 10, 0, 0] } };
+schedulePendingNotify(rHeadline, { side: "US", body: "USSR chose a headline -- your move", headline: true }, t0);
+const hlValidBeforePick = !!rHeadline.pendingNotify && isPendingNotifyValid(rHeadline, rHeadline.pendingNotify);
+rHeadline.headline.picks.US = [2, 11, 0, 0];
+const hlClearedAfterPick = stepPendingNotifyAlarm(rHeadline, t0 + NOTIFY_DELAY_MS, true, false).kind === "none";
+
+const rRewind = makeNotifyRoom();
+schedulePendingNotify(rRewind, { side: "US", body: "Your move" }, t0);
+const rewindClearsNotify = rewindRoom(rRewind, 0, 1) === null && rRewind.pendingNotify === undefined;
+
+const rForfeit = makeNotifyRoom();
+rForfeit.abandoned = { by: "USSR", at: "now", forfeit: true };
+schedulePendingNotify(rForfeit, { side: "US", body: "USSR resigned -- US wins", forfeit: true }, t0);
+const forfeitSends = stepPendingNotifyAlarm(rForfeit, t0 + NOTIFY_DELAY_MS, true, false).kind === "send";
+
+const badHereRejected =
+  parseClientMessage(JSON.stringify({ t: "here", id: -1, here: true })) === null &&
+  parseClientMessage(JSON.stringify({ t: "here", id: 1, here: "yes" })) === null;
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -405,11 +510,16 @@ Object.assign(checks, {
   sim_headline_rewind_cleared: headlineRewindCleared,
   sim_headline_box4_gating: box4GatingOk,
   sim_headline_notified_after_reveal: simHeadlineNeedNotify && simHeadlineNotified,
-  // A push is held back only for a page that is visible and has spoken lately: a tab left open on a
-  // computer, or a phone's dead socket from before its network changed, does not silence it.
-  push_held_for_a_watched_page: inFrontOf([{ side: "US", visible: true, at: 1_000 }], "US", 1_000 + IN_FRONT_MS - 1),
-  push_sent_past_a_silent_visible_page: !inFrontOf([{ side: "US", visible: true, at: 1_000 }], "US", 1_000 + IN_FRONT_MS),
-  push_sent_past_a_hidden_page: !inFrontOf([{ side: "US", visible: false, at: 1_000 }], "US", 1_000),
-  push_sent_past_the_other_sides_page: !inFrontOf([{ side: "USSR", visible: true, at: 1_000 }], "US", 1_000),
+  notify_early_reschedules: notifyEarlyReschedules,
+  notify_offline_sends_at_5s: notifyOfflineSendsAt5s,
+  notify_probe_focused_cancels: staleIgnored && focusedCancel,
+  notify_probe_multi_socket_waits: multiSocketWaitsThenCancels,
+  notify_probe_unfocused_sends: unfocusedOnlySends,
+  notify_probe_dead_socket_sends: deadSendsOnTimeout,
+  notify_moved_before_5s_skips: movedBefore5sSkips,
+  notify_headline_pick_skips: hlValidBeforePick && hlClearedAfterPick,
+  notify_rewind_clears: rewindClearsNotify,
+  notify_forfeit_sends: forfeitSends,
+  notify_bad_here_rejected: badHereRejected,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

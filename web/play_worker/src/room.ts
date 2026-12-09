@@ -37,6 +37,32 @@ export interface RoomData {
   };
   /** Step length last notified by `{ t: "notify" }`, so a simultaneous reveal pushes at most once. */
   notifiedAt?: number;
+  /** Next notification waiting out its 5-second delay or live in-app probe (cleared once sent or cancelled). */
+  pendingNotify?: PendingNotify;
+  /** Monotonic counter for `pendingNotify.id`, so stale `{ t: "here" }` replies never cancel a newer check. */
+  notifySeq?: number;
+}
+
+/** How long to wait after the other side moves before checking whether this seat is in the app. */
+export const NOTIFY_DELAY_MS = 5_000;
+/** How long to wait for visible sockets to answer `{ t: "check" }` before treating them as dead/unfocused. */
+export const NOTIFY_PROBE_MS = 2_000;
+
+export interface PendingNotify {
+  /** Monotonic ID for matching `{ t: "here", id }` replies and socket probe tags. */
+  id: number;
+  side: Seat;
+  body: string;
+  /** `d.steps.length` when scheduled; any later move or rewind supersedes it. */
+  at: number;
+  /** True when reminding `side` to pick a pending simultaneous headline. */
+  headline?: boolean;
+  /** True when telling the winner about a resignation (`abandoned.forfeit`). */
+  forfeit?: boolean;
+  /** `"wait"`: waiting `NOTIFY_DELAY_MS`; `"probe"`: sent `{ t: "check", id }`, waiting up to `NOTIFY_PROBE_MS`. */
+  stage: "wait" | "probe";
+  /** Epoch ms when the current stage's alarm should fire. */
+  dueAt: number;
 }
 
 export interface PushTarget {
@@ -129,18 +155,107 @@ export function presenceOf(sockets: Array<{ side: Seat; visible: boolean }>): Re
   return seen;
 }
 
-/** How long a visible page counts as in front of its player after the last thing it said. */
-export const IN_FRONT_MS = 2 * 60_000;
+/** Notification body for a `NextToMove`. */
+export function notifyBody(next: NextToMove): string {
+  return next.note ? `${next.note} -- your move` : "Your move";
+}
+
+/** Schedule a notification for `opts.side` after `NOTIFY_DELAY_MS`, replacing any prior pending one. */
+export function schedulePendingNotify(
+  d: RoomData,
+  opts: { side: Seat; body: string; headline?: boolean; forfeit?: boolean },
+  now: number,
+): PendingNotify | null {
+  if (!opts.forfeit && d.abandoned) return null;
+  const id = (d.notifySeq ?? 0) + 1;
+  d.notifySeq = id;
+  const p: PendingNotify = {
+    id,
+    side: opts.side,
+    body: opts.body,
+    at: d.steps.length,
+    ...(opts.headline ? { headline: true } : {}),
+    ...(opts.forfeit ? { forfeit: true } : {}),
+    stage: "wait",
+    dueAt: now + NOTIFY_DELAY_MS,
+  };
+  d.pendingNotify = p;
+  return p;
+}
+
+/** Whether `p` still describes a move, headline, or resignation waiting on `p.side`. */
+export function isPendingNotifyValid(d: RoomData, p: PendingNotify): boolean {
+  if (p.forfeit) return !!d.abandoned?.forfeit;
+  if (d.abandoned) return false;
+  if (d.steps.length !== p.at) return false;
+  if (p.headline && (!d.headline || d.headline.at !== p.at || !!d.headline.picks[p.side])) return false;
+  return true;
+}
+
+export type NotifyAlarmAction =
+  | { kind: "none" }
+  | { kind: "reschedule"; dueAt: number }
+  | { kind: "probe"; id: number; side: Seat; dueAt: number }
+  | { kind: "send"; id: number; side: Seat; body: string };
 
 /**
- * `side` has the game in front of it, so its move needs no push: one of its pages is visible and
- * has said something (connected, came to the front, a tap, a move) within IN_FRONT_MS. Visible
- * alone is not enough: a computer's tab left open behind other windows stays "visible", and a
- * phone whose network changed leaves its old socket open, visible, until the relay notices it is
- * dead -- either silenced every push while it lasted.
+ * Advance `d.pendingNotify` when the Durable Object alarm fires:
+ * - After `NOTIFY_DELAY_MS` (`stage: "wait"`): if `p.side` has no visible socket, send immediately;
+ *   otherwise probe its visible sockets (`{ t: "check", id }`) and wait up to `NOTIFY_PROBE_MS`.
+ * - After `NOTIFY_PROBE_MS` (`stage: "probe"`): no socket confirmed `here: true`, so send now.
  */
-export function inFrontOf(sockets: Array<{ side: Seat; visible: boolean; at?: number }>, side: Seat, now: number): boolean {
-  return sockets.some(s => s.side === side && s.visible && now - (s.at ?? 0) < IN_FRONT_MS);
+export function stepPendingNotifyAlarm(
+  d: RoomData,
+  now: number,
+  hasTargets: boolean,
+  hasVisibleSocket: boolean,
+): NotifyAlarmAction {
+  const p = d.pendingNotify;
+  if (!p) return { kind: "none" };
+  if (!isPendingNotifyValid(d, p) || !hasTargets) {
+    delete d.pendingNotify;
+    return { kind: "none" };
+  }
+  if (now < p.dueAt - 50) return { kind: "reschedule", dueAt: p.dueAt };
+  if (p.stage === "wait") {
+    if (!hasVisibleSocket) {
+      delete d.pendingNotify;
+      return { kind: "send", id: p.id, side: p.side, body: p.body };
+    }
+    p.stage = "probe";
+    p.dueAt = now + NOTIFY_PROBE_MS;
+    return { kind: "probe", id: p.id, side: p.side, dueAt: p.dueAt };
+  }
+  delete d.pendingNotify;
+  return { kind: "send", id: p.id, side: p.side, body: p.body };
+}
+
+export type NotifyProbeAction =
+  | { kind: "none" }
+  | { kind: "cancel"; id: number; side: Seat }
+  | { kind: "send"; id: number; side: Seat; body: string };
+
+/** Handle a `{ t: "here", id, here }` reply (or a probed socket hiding/closing with `here: false`). */
+export function handleNotifyProbeReply(
+  d: RoomData,
+  side: Seat,
+  id: number,
+  here: boolean,
+  otherProbedRemaining: boolean,
+): NotifyProbeAction {
+  const p = d.pendingNotify;
+  if (!p || p.stage !== "probe" || p.id !== id || p.side !== side) return { kind: "none" };
+  if (!isPendingNotifyValid(d, p)) {
+    delete d.pendingNotify;
+    return { kind: "cancel", id: p.id, side: p.side };
+  }
+  if (here) {
+    delete d.pendingNotify;
+    return { kind: "cancel", id: p.id, side: p.side };
+  }
+  if (otherProbedRemaining) return { kind: "none" };
+  delete d.pendingNotify;
+  return { kind: "send", id: p.id, side: p.side, body: p.body };
 }
 
 export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
@@ -168,6 +283,11 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   if (typeof v !== "object" || v === null) return null;
   const m = v as Record<string, unknown>;
   if (m.t === "visible") return typeof m.visible === "boolean" ? { t: "visible", visible: m.visible } : null;
+  if (m.t === "here") {
+    return Number.isInteger(m.id) && (m.id as number) >= 0 && typeof m.here === "boolean"
+      ? { t: "here", id: m.id as number, here: m.here }
+      : null;
+  }
   if (m.t === "activity") return { t: "activity" };
   if (m.t === "notify") {
     if (!Number.isInteger(m.at)) return null;
@@ -258,6 +378,7 @@ export function rewindRoom(d: RoomData, to: unknown, from: unknown): string | nu
   d.steps = d.steps.slice(0, to as number);
   delete d.headline;
   delete d.notifiedAt;
+  delete d.pendingNotify;
   d.rewinds = (d.rewinds ?? 0) + 1;
   return null;
 }

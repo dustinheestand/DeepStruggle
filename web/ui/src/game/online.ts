@@ -47,6 +47,8 @@ export interface OnlineHost {
   next?(): NextToMove | null;
   /** The other player tapped something (play.html pulses). */
   activity?(by: Seat): void;
+  /** Whether this page is currently open and focused in front of its player (live notification check). */
+  inFront?(): boolean;
 }
 
 export type OnlineStatus = "connecting" | "online" | "offline" | "desync";
@@ -84,7 +86,7 @@ export class OnlineGame {
   /** Simultaneous headline committed locally (including while offline), waiting for relay ack. */
   private queuedHeadline: { at: number; step: WireStep; next?: NextToMove } | null = null;
   /** This page is in front of its player (the relay's presence, and whether to notify). */
-  private visible = true;
+  private visible = typeof document === "undefined" ? true : document.visibilityState === "visible";
   private lastActivity = 0;
   /** Why the game stopped agreeing with the relay, when it did. */
   error = "";
@@ -228,7 +230,20 @@ export class OnlineGame {
     this.host.changed();
   }
 
+  /** Whether this page is open and focused right now (for `{ t: "check" }` probes). */
+  private isInFront(): boolean {
+    if (this.host.inFront) return this.host.inFront();
+    if (typeof document !== "undefined") {
+      return document.visibilityState === "visible" && (typeof document.hasFocus !== "function" || document.hasFocus());
+    }
+    return this.visible;
+  }
+
   private onMessage(m: ServerMessage): void {
+    if (m.t === "check") {
+      this.link?.send({ t: "here", id: m.id, here: this.isInFront() });
+      return;
+    }
     if (m.t === "presence") {
       this.setPresence(m.online, m.seen);
       this.host.changed();
@@ -299,7 +314,7 @@ export class OnlineGame {
     }
     // Moves: the other side's, or this page's own coming back.
     // Before this connection's sync, its list already holds them.
-    if (this.status === "desync" || !this.connected) return;
+    if (m.t !== "moves" || this.status === "desync" || !this.connected) return;
     const local = this.host.steps();
     if (m.at > local.length) return this.resync();
     const overlap = Math.min(local.length - m.at, m.steps.length);

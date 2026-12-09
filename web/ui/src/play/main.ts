@@ -481,6 +481,7 @@ class PlayApp {
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     window.addEventListener("pageshow", e => { if (e.persisted) wake(); });
+    window.addEventListener("pagehide", () => this.online?.setVisible(false));
     // Any tap is a sign of life for the other player (no more than that is sent).
     document.addEventListener("pointerdown", () => this.online?.activity(), { passive: true });
   }

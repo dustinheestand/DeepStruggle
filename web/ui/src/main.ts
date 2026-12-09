@@ -1561,6 +1561,7 @@ export class TSApp {
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     window.addEventListener("pageshow", (e) => { if (e.persisted) wake(); });
+    window.addEventListener("pagehide", () => this.online?.setVisible(false));
   }
 
   /** The page title before an online game marked it with whose move it is. */
