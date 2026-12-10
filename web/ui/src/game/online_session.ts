@@ -9,6 +9,9 @@ import { Seat, WireStep, otherSeat } from "./online_protocol";
 import { SEATS } from "./seats";
 import { WasmEngine } from "../engine/wasm_engine";
 import { GameState, MicroAction } from "../types";
+import { redactState } from "./view";
+import { groupLog } from "./log_view";
+import { renderEnglish } from "../i18n";
 
 export function sessionSteps(s: GameSession): WireStep[] {
   return s.steps.map(x => [x.action.decision_type, x.action.primary_id, x.action.secondary_id ?? 0, x.action.flags ?? 0]);
@@ -114,4 +117,54 @@ export function viewForSimultaneousHeadline(engine: WasmEngine, full: GameState,
     decision_context: dec.decision_context,
     legal_actions: dec.legal_actions,
   };
+}
+
+/**
+ * A short English summary of what `me` just did, as `next` may read it (redacted for `next`),
+ * for the relay's turn notification. Always describes the latest play/headline rather than
+ * scanning back to an earlier Action Round by `me` (which otherwise repeated an older card
+ * whenever `me` resolved an Event or choice inside `next`'s Action Round).
+ */
+export function nextTurnNote(engine: WasmEngine, full: GameState, me: Seat, next: Seat): string {
+  const logs = redactState(full, next).action_logs || [];
+  const entries = groupLog(logs);
+  const lastEntry = [...entries].reverse().find(
+    e => e.phase !== "TURN_END" && e.phase !== "GAME_OVER" && e.player !== "DEBUG",
+  );
+  if (!lastEntry) return "";
+  if (lastEntry.player === me) return renderEnglish(lastEntry.title);
+
+  const isHeadlineReveal = lastEntry.title.key === "log:entry.headlines";
+  const startIdx = isHeadlineReveal ? lastEntry.first + 1 : lastEntry.first;
+  let end = lastEntry.last;
+  while (end >= startIdx && logs[end]?.player !== me) end--;
+  if (end < startIdx) return renderEnglish(lastEntry.title);
+  let start = end;
+  while (start > startIdx && logs[start - 1]?.player === me) start--;
+  const run = logs.slice(start, end + 1);
+
+  if (run.length === 1 && run[0].text.key === "log:action.branch") {
+    return renderEnglish(run[0].text);
+  }
+  for (let i = run.length - 1; i >= 0; i--) {
+    const cid = run[i].resolving ?? 0;
+    if (cid > 0 && run[i].resolving_name) {
+      return `${me} resolved ${run[i].resolving_name} (#${cid})`;
+    }
+  }
+  let opMode = "";
+  for (let i = run.length - 1; i >= 0; i--) {
+    const m = run[i].mode;
+    if (run[i].kind === "mode" && m && (m.key === "log:mode.ops" || m.key === "log:mode.space")) {
+      opMode = renderEnglish(m);
+      break;
+    }
+  }
+  const playedCard = lastEntry.phase === "ACTION_ROUND" ? (logs[lastEntry.first]?.cards?.[0] ?? 0) : 0;
+  if (playedCard > 0) {
+    const card = `${engine.cardName(playedCard)} (#${playedCard})`;
+    return opMode ? `${me} resolved ${card} — ${opMode}` : `${me} resolved ${card}`;
+  }
+  if (opMode) return `${me} — ${opMode}`;
+  return renderEnglish(lastEntry.title);
 }

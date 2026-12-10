@@ -14,7 +14,8 @@ import { ActionLogItem, GameState, RegionScores } from "../types";
 import { WasmEngine } from "../engine/wasm_engine";
 import { ReplayStep } from "../replay_controls";
 import { LogEntry, groupLog } from "../game/log_view";
-import { LogLine, cardsIn } from "../game/log";
+import { LogLine, cardArg, cardsIn, param } from "../game/log";
+import { Message, message } from "../i18n";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { SpaceBoxMetadata } from "../tracks_view";
 
@@ -98,18 +99,235 @@ export function upshot(engine: WasmEngine, before: GameState, after: GameState, 
   return { regions, countries, vp, defcon };
 }
 
+export function isEmptyUpshot(u: Upshot): boolean {
+  return u.regions.length === 0 && u.countries.length === 0 && u.vp === 0 && u.defcon === null;
+}
+
+/** One player's contiguous actions within a play or Headline. */
+export interface HistoryPart {
+  /** Who took these actions: "US", "USSR", or "SYSTEM" (an automatic headline reveal / turn end). */
+  player: string;
+  /** What this player did inside the play (e.g. an Event card name or "Ops: Influence"). */
+  label?: Message;
+  upshot: Upshot;
+  /** Notable lines (dice, random discards, Missile Envy exchange, card choices/moves) from these steps. */
+  facts: LogLine[];
+  /** Fallback lines shown only when both `upshot` and `facts` are empty (e.g. Chernobyl's region,
+   *  an effect-only automatic opponent Event, or cancelling headline Event tracks). */
+  notes: LogLine[];
+  /** First and last 1-based step index covered by this part (0 for step-0 system lines). */
+  firstStep: number;
+  lastStep: number;
+}
+
 export interface HistoryEntry {
   entry: LogEntry;
   upshot: Upshot;
+  /**
+   * The play split by acting player (and by Event inside a Headline), in chronological order.
+   * Each part's upshot chains from the previous part's end state to its own, so opposite-side
+   * actions in one Action Round or Headline (e.g. US removes 2 from Poland, then USSR adds 1)
+   * stay separate instead of cancelling into a single net change.
+   */
+  parts: HistoryPart[];
+  /** Notable lines for the entry that spanned multiple steps and could not be matched to one part. */
+  extraFacts: LogLine[];
   /** The last step the entry covers (1-based, as ActionLogItem.step_index). */
   step: number;
+  /** True when `sinceLastMove` trimmed a multi-part play down to only the parts after the viewer's last click. */
+  sliced?: boolean;
+}
+
+/** Lines shown in `HistoryPart.notes` when a part has neither an upshot nor notable facts. */
+const PART_NOTE_KEYS = new Set(["log:action.branch", "log:change.inEffect", "log:change.noLongerInEffect"]);
+
+function isPartNote(l: LogLine): boolean {
+  return PART_NOTE_KEYS.has(l.msg.key) || l.msg.key.startsWith("log:eventTrack.");
+}
+
+function otherSide(p: string): string {
+  return p === "US" ? "USSR" : p === "USSR" ? "US" : p;
+}
+
+function partLabel(engine: WasmEngine, e: LogEntry, anchor: ActionLogItem | undefined,
+                   actor: string, items: ActionLogItem[], autoEventCard: number): Message | undefined {
+  if (actor !== "US" && actor !== "USSR") return undefined;
+  let resolving = 0;
+  let resolvingName = "";
+  for (const it of items) {
+    if ((it.resolving ?? 0) > 0 && it.resolving_name) {
+      resolving = it.resolving!;
+      resolvingName = it.resolving_name;
+      break;
+    }
+  }
+  if (!resolving && autoEventCard > 0) {
+    resolving = autoEventCard;
+    resolvingName = engine.cardName(autoEventCard);
+  }
+  let opMode: Message | undefined;
+  for (const it of items) {
+    if (it.kind !== "mode" || !it.mode) continue;
+    if (it.mode.key === "log:mode.ops" || it.mode.key === "log:mode.space") opMode = it.mode;
+    else if (it.mode.key === "log:mode.opsThenEvent") opMode = message("log:mode.ops", { ops: param(it.mode, "ops") ?? "" });
+  }
+  if (resolving) return message("log:verbatim", { text: cardArg(resolving, resolvingName) });
+  const playedCard = e.phase === "ACTION_ROUND" ? (anchor?.cards?.[0] ?? 0) : 0;
+  if (opMode) {
+    if (actor !== e.player && playedCard > 0) {
+      return message("log:entry.withModes", {
+        title: message("log:verbatim", { text: cardArg(playedCard, engine.cardName(playedCard)) }),
+        modes: opMode,
+      });
+    }
+    return opMode;
+  }
+  if (actor !== e.player && playedCard > 0) {
+    return message("log:verbatim", { text: cardArg(playedCard, engine.cardName(playedCard)) });
+  }
+  return undefined;
+}
+
+function notableLinesWithSteps(e: LogEntry): Array<{ line: LogLine; step: number | null }> {
+  const own = new Set(cardsIn(e.title).map(c => c.card));
+  const out: Array<{ line: LogLine; step: number | null }> = [];
+  e.lines.forEach((l, i) => {
+    const k = l.msg.key;
+    const keep = l.mark === "🎲" || l.mark === "✂" || l.mark === "⇄"
+      || (l.mark === "▸" && k.startsWith("log:choice."))
+      || (k.startsWith("log:card.") && !QUIET_CARD_LINES.has(k) && !cardsIn(l.msg).some(c => own.has(c.card)));
+    if (keep) out.push({ line: l, step: e.steps[i] ?? null });
+  });
+  return out;
+}
+
+interface RawRun {
+  actor: string;
+  resolving: number;
+  autoEventCard: number;
+  items: ActionLogItem[];
+  steps: Set<number>;
+  firstStep: number;
+  lastStep: number;
+  before: GameState;
+  after: GameState;
+}
+
+function buildParts(
+  engine: WasmEngine,
+  prev: GameState,
+  stateAfter: (n: number) => GameState,
+  logs: ActionLogItem[],
+  e: LogEntry,
+  crosses: boolean,
+  isEnd: boolean,
+): { parts: HistoryPart[]; extraFacts: LogLine[]; after: GameState; last: number } {
+  const notable = notableLinesWithSteps(e);
+  const anchor = logs[e.first];
+  const playedCard = e.phase === "ACTION_ROUND" ? (anchor?.cards?.[0] ?? 0) : 0;
+
+  const runs: RawRun[] = [];
+  let maxStep = 0;
+  let curState = prev;
+  for (let k = e.first; k <= e.last; k++) {
+    const item = logs[k];
+    if (!item) continue;
+    const step = item.step_index ?? 0;
+    const itemBefore = curState;
+    const nextMax = Math.max(maxStep, step);
+    const itemAfter = nextMax > 0 ? stateAfter(nextMax) : itemBefore;
+    const resolving = item.resolving ?? 0;
+
+    let actor = item.player;
+    let autoEventCard = 0;
+    const isHeadlineReveal = e.title.key === "log:entry.headlines";
+    if (isHeadlineReveal && k === e.first) {
+      // The second commit reveals both headlines and resolves any automatic headline(s); its
+      // player is merely whichever side committed second, not the owner of those automatic effects.
+      actor = "SYSTEM";
+    } else if (
+      e.phase === "ACTION_ROUND" &&
+      item.kind === "mode" &&
+      item.mode?.key === "log:mode.eventThenOps" &&
+      (item.player === "US" || item.player === "USSR")
+    ) {
+      // An opponent's automatic Event (e.g. Sadat Expels Soviets, Containment) or hand reveal
+      // (Lone Gunman) resolves immediately on the `eventThenOps` click: attribute it to the
+      // opponent so their Event does not cancel against the phasing player's subsequent Ops.
+      const hasEffect = (item.vp_delta ?? 0) !== 0
+        || !isEmptyUpshot(upshot(engine, itemBefore, itemAfter, item.vp_delta ?? 0, true))
+        || notable.some(n => n.step === step)
+        || (item.details ?? []).some(d => d.msg.key === "log:change.effectActivated" || d.msg.key === "log:change.effectCancelled");
+      if (hasEffect) {
+        actor = otherSide(item.player);
+        autoEventCard = playedCard;
+      }
+    }
+
+    const cur = runs[runs.length - 1];
+    const headlineEventSwitch = !!cur && e.phase === "HEADLINE" && cur.actor !== "SYSTEM"
+      && resolving !== 0 && cur.resolving !== resolving;
+    if (!cur || cur.actor !== actor || headlineEventSwitch) {
+      const steps = new Set<number>();
+      if (step > 0) steps.add(step);
+      runs.push({
+        actor, resolving, autoEventCard, items: [item], steps,
+        firstStep: step, lastStep: nextMax, before: itemBefore, after: itemAfter,
+      });
+    } else {
+      cur.items.push(item);
+      if (step > 0) cur.steps.add(step);
+      if (cur.firstStep === 0 && step > 0) cur.firstStep = step;
+      cur.lastStep = nextMax;
+      cur.after = itemAfter;
+      if (resolving !== 0) cur.resolving = resolving;
+      if (autoEventCard) cur.autoEventCard = autoEventCard;
+    }
+    maxStep = nextMax;
+    curState = itemAfter;
+  }
+
+  const assignedSteps = new Set<number>();
+  const parts: HistoryPart[] = [];
+  runs.forEach((run, idx) => {
+    const isLast = idx === runs.length - 1;
+    const vp = run.items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
+    const withDefcon = !(isLast && crosses) && !isEnd;
+    const partUpshot = upshot(engine, run.before, run.after, vp, withDefcon);
+    const facts = notable.filter(n => n.step !== null && run.steps.has(n.step)).map(n => n.line);
+    const notes = e.lines.filter((l, i) => {
+      const s = e.steps[i];
+      return s !== null && run.steps.has(s) && isPartNote(l);
+    });
+    const isPrelude = idx === 0 && runs.length > 1 && (
+      (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode"))
+      || (e.title.key === "log:entry.headlines" && run.actor === "SYSTEM")
+    );
+    // Drop a pure card-play/mode or reveal prelude once real action parts follow and it had no
+    // effect of its own: its before/after boards are equal, so the upshot chain stays exact.
+    if (isPrelude && isEmptyUpshot(partUpshot) && facts.length === 0 && notes.length === 0) return;
+    for (const s of run.steps) assignedSteps.add(s);
+    const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard);
+    parts.push({
+      player: run.actor,
+      ...(label ? { label } : {}),
+      upshot: partUpshot,
+      facts,
+      notes,
+      firstStep: run.firstStep,
+      lastStep: run.lastStep,
+    });
+  });
+
+  const extraFacts = notable.filter(n => n.step === null || !assignedSteps.has(n.step)).map(n => n.line);
+  return { parts, extraFacts, after: curState, last: maxStep };
 }
 
 /**
- * The game's plays, oldest first, each with its upshot. `logs` is the log as the viewer may read
- * it; `start` and `steps` the session's (their snapshots are read only for the public board).
- * A play's "before" is the previous play's "after", so a turn's end -- logged on the step that
- * carried into it -- is told by its own entry, not twice.
+ * The game's plays, oldest first, each with its upshot and per-player parts. `logs` is the log as
+ * the viewer may read it; `start` and `steps` the session's (their snapshots are read only for the
+ * public board). A play's "before" is the previous play's "after", so a turn's end -- logged on
+ * the step that carried into it -- is told by its own entry, not twice.
  */
 export function history(engine: WasmEngine, start: GameState, steps: ReplayStep[], logs: ActionLogItem[]): HistoryEntry[] {
   const entries = groupLog(logs);
@@ -117,18 +335,61 @@ export function history(engine: WasmEngine, start: GameState, steps: ReplayStep[
   const out: HistoryEntry[] = [];
   let prev = start;
   entries.forEach((e, i) => {
-    let last = 0;
-    for (let k = e.first; k <= e.last; k++) last = Math.max(last, logs[k]?.step_index ?? 0);
-    const after = stateAfter(last);
     // A play whose last step carried into the turn's end: the snapshot is after the end, whose
     // DEFCON step is the end's own entry's to tell (its lines do).
     const next = entries[i + 1];
     const crosses = !!next && next.phase === "TURN_END";
     const isEnd = e.phase === "TURN_END";
-    out.push({ entry: e, upshot: upshot(engine, prev, after, e.vp_delta, !crosses && !isEnd), step: last });
+    const { parts, extraFacts, after, last } = buildParts(engine, prev, stateAfter, logs, e, crosses, isEnd);
+    out.push({
+      entry: e,
+      upshot: upshot(engine, prev, after, e.vp_delta, !crosses && !isEnd),
+      parts,
+      extraFacts,
+      step: last,
+    });
     prev = after;
   });
   return out;
+}
+
+/**
+ * What happened since `me`'s last action, for the Board tab's "Since your last move" box.
+ * Trims multi-player plays down to only the parts after `me`'s last click, so after the opponent
+ * resolves an Event inside your Action Round you see their Event part, and after you spend your
+ * Ops they see only your Ops part.
+ */
+export function sinceLastMove(entries: HistoryEntry[], logs: ActionLogItem[], me: Side): HistoryEntry[] {
+  let lastMyStep = 0;
+  for (const item of logs) {
+    // The shared headline reveal carries the second committer's `player` (always USSR for
+    // simultaneous headlines, since the relay appends [US, USSR]), so do not count the reveal
+    // itself as a click clearing "Since your last move".
+    if (item.kind === "headline" && item.title) continue;
+    if (item.player === me && (item.step_index ?? 0) > lastMyStep) lastMyStep = item.step_index;
+  }
+  const revealedTurns = new Set<number>();
+  const out: HistoryEntry[] = [];
+  for (const h of entries) {
+    const e = h.entry;
+    if (h.step <= lastMyStep) continue;
+    if (e.phase === "TURN_END") {
+      out.push(h);
+      continue;
+    }
+    if (e.phase === "GAME_OVER" || e.player === "DEBUG") continue;
+    const isHeadlineReveal = e.title.key === "log:entry.headlines";
+    if (e.player === "SYSTEM" && !isHeadlineReveal) continue;
+    if (isHeadlineReveal) revealedTurns.add(e.turn);
+    const afterParts = h.parts.filter(p => p.lastStep > lastMyStep);
+    if (!afterParts.length) continue;
+    const sliced = afterParts.length < h.parts.length;
+    const lastPart = afterParts[afterParts.length - 1];
+    out.push(sliced
+      ? { ...h, parts: afterParts, upshot: lastPart.upshot, extraFacts: [], step: lastPart.lastStep, sliced: true }
+      : h);
+  }
+  return out.filter(h => !(h.entry.phase === "HEADLINE" && h.entry.title.key !== "log:entry.headlines" && revealedTurns.has(h.entry.turn)));
 }
 
 /** Card lines that say nothing a player needs told: a deal, the new era's cards, a reshuffle. */
@@ -142,15 +403,9 @@ const QUIET_CARD_LINES = new Set(["log:card.draws", "log:card.newEra", "log:card
  * upshot's. `step`, when given, keeps only the lines that step made.
  */
 export function notableLines(e: LogEntry, step?: number): LogLine[] {
-  const own = new Set(cardsIn(e.title).map(c => c.card));
-  return e.lines.filter((l, i) => {
-    if (step !== undefined && e.steps[i] !== step) return false;
-    if (l.mark === "🎲" || l.mark === "✂" || l.mark === "⇄") return true;
-    const k = l.msg.key;
-    if (l.mark === "▸" && k.startsWith("log:choice.")) return true;
-    if (k.startsWith("log:card.") && !QUIET_CARD_LINES.has(k)) return !cardsIn(l.msg).some(c => own.has(c.card));
-    return false;
-  });
+  return notableLinesWithSteps(e)
+    .filter(x => step === undefined || x.step === step)
+    .map(x => x.line);
 }
 
 /** The scoring card of each scoring slot, by the cards' names. */

@@ -349,10 +349,11 @@ export function groupLog(items: ActionLogItem[]): LogEntry[] {
   let anchor: ActionLogItem | null = null;
   let board = new Board();
   let implied: number[] = [];
-  // The Event the clicks so far answer. The board's changes are told where it changes, so a play
-  // reads in the order it happened: a headline's Red Scare before the other headline's
-  // De-Stalinization, an opponent's card's Ops before its Event.
+  // The Event and acting player the clicks so far answer. The board's changes are told where
+  // either changes (or when Ops start after an automatic opponent Event), so a play reads in the
+  // order it happened and two sides' changes to the same country never cancel into one line.
   let segment = 0;
+  let segmentPlayer = "";
   // Where the cards ended up is the play's conclusion, told once at its end: the engine moves an
   // Event's card when the Event fires, before the Event's own decisions.
   let cards = new Board();
@@ -388,6 +389,7 @@ export function groupLog(items: ActionLogItem[]): LogEntry[] {
       cards = new Board();
       implied = [...(item.cards ?? [])];
       segment = item.resolving ?? 0;
+      segmentPlayer = item.player;
       entry = {
         turn: item.turn, ar: item.ar, phase: item.phase, player: item.player,
         title: item.title ?? item.text, lines: [], steps: [], vp_delta: 0, first: i, last: i,
@@ -404,22 +406,31 @@ export function groupLog(items: ActionLogItem[]): LogEntry[] {
     } else if (entry) {
       entry.last = i;
       const resolving = item.resolving ?? 0;
-      if (resolving !== segment) {
+      const playerChanged = item.player !== segmentPlayer;
+      const afterAutoEvent = item.kind === "mode" && item.player === entry.player
+        && item.mode?.key === "log:mode.ops" && modes[modes.length - 1]?.key === "log:mode.eventThenOps";
+      if (resolving !== segment || playerChanged || afterAutoEvent) {
         flush();
+        const prevSegment = segment;
         segment = resolving;
+        segmentPlayer = item.player;
         // Which Event the lines below are, unless the play is that card's own Event.
         const ownEvent = kind === "play" && modes.length === 1 && modes[0].key === "log:mode.event";
-        if (resolving && item.resolving_name && !ownEvent) {
+        if (resolving && item.resolving_name && !ownEvent && (resolving !== prevSegment || playerChanged)) {
           add(logLine("▸", "log:entry.eventOf", { card: cardArg(resolving, item.resolving_name), id: resolving, side: sideArg(item.player) }), null);
         }
       }
       if (item.kind === "mode" && kind === "play" && item.mode) {
-        // An opponent's Event first, then the Ops: the mode chosen after names the Ops.
-        const last = modes[modes.length - 1];
-        if (last && last.key === "log:mode.eventThenOps" && item.mode.key === "log:mode.ops") {
-          modes[modes.length - 1] = message("log:mode.eventThenOpsAs", { side: param(last, "side") ?? "", ops: param(item.mode, "ops") ?? "" });
+        if (item.player === entry.player) {
+          // An opponent's Event first, then the Ops: the mode chosen after names the Ops.
+          const last = modes[modes.length - 1];
+          if (last && last.key === "log:mode.eventThenOps" && item.mode.key === "log:mode.ops") {
+            modes[modes.length - 1] = message("log:mode.eventThenOpsAs", { side: param(last, "side") ?? "", ops: param(item.mode, "ops") ?? "" });
+          } else {
+            modes.push(item.mode);
+          }
         } else {
-          modes.push(item.mode);
+          add({ mark: "▸", msg: item.text }, item.step_index);
         }
       } else if ((item.kind === "setup" || item.kind === "point") && toldByItsEffects(item)) {
         // Said by the Influence or the dice below.

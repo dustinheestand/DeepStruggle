@@ -640,8 +640,10 @@ web/ui/
      engine's scoring counts them (`regionScores`), US blue / USSR red; the standings, the net if
      scored now, where its scoring card is as you may know it (`cardWhere`), the open decision's
      targets there, ● where the other side's last turn changed something (`lastTurnOf`). Above
-     them, *Since your last move*: the other side's plays since yours (its ✕ hides it on this device
-     until the other side plays again: `ts.play.happened.<room>` keeps the latest step dismissed).
+     them, *Since your last move* (`summary.ts sinceLastMove`): what happened after your last click
+     (slicing multi-player Action Rounds and Headlines down to only the parts since your last click;
+     its ✕ hides it on this device until a later step lands: `ts.play.happened.<room>` keeps the
+     latest step dismissed).
      A tap on the Space Race block opens the whole track (`showSpace`): each box's Ops and roll, its
      VP first / second, its privilege in its holder's colour while in force, and both markers.
      Regional effects (`effectRegions`, including multi-region Shuttle Diplomacy and Death Squads
@@ -664,9 +666,14 @@ web/ui/
      gained or lost, VP, DEFCON -- and under it what the move did not fix (`notableLines`): every
      die, in short (`🎲 Coup Iran: USSR 4+3 = 7 vs 4 → success, +3`, `rollHtml`), a random discard
      (Five Year Plan, Terrorism), Missile Envy's exchange, a card chosen, taken, discarded, removed
-     or revealed -- not the play's own card. A tap shows the play's full lines. The upshots chained
-     take the start to the end exactly, and every die is among the lines shown
-     (`tests/web/test_play_summary.py`).
+     or revealed -- not the play's own card. When more than one player acts in a play or Headline
+     (including an opponent's automatic Event before Ops on `eventThenOps`), the entry splits into
+     per-player `parts` (`.entry-parts` / `.entry-part`), each with its own side badge, label,
+     upshot and facts so opposite-side changes to the same country stay separate instead of
+     cancelling into one net delta; single-player plays stay flat. A tap shows the play's full
+     lines (`groupLog` also flushes board deltas when the acting player changes or after an
+     automatic `eventThenOps` Event). Both whole-entry upshots and chained `parts` take the start
+     to the end exactly, and every die is among the lines shown (`tests/web/test_play_summary.py`).
    - **The decision** is the workbench's HUD (`ActionHud`, every decision type), plus the playable
      cards when a card is to be chosen (a tap shows its text and *Play*); every card keeps its
      side's colour on the left, an Event's card choice too. On your move, *▾ Hide* folds it to one
@@ -724,8 +731,11 @@ web/ui/
        across all saved games).
      - **Legacy `ntfy`** (`setNtfySeat`, relay's `/ntfy`): kept on the relay for compatibility; the
        sheet shows a *Turn off* section only on devices that still have a saved `ts.play.ntfy`.
-     The last batch of a send carries `next` (`OnlineHost.next`: who moves now, and the mover's last
-     play as the next player's view reads it -- a face-down headline stays face down); the relay
+     The last batch of a send carries `next` (`OnlineHost.next`, via `online_session.ts nextTurnNote`,
+     shared with `main.ts`: who moves now, and what the mover just did as the next player's view
+     reads it -- describing the latest play/headline or the mover's Event/choice inside the other
+     side's Action Round rather than scanning back to an earlier Action Round, while keeping a
+     face-down headline face down); the relay
      waits 5 seconds (`NOTIFY_DELAY_MS`, via a Durable Object alarm), then checks whether that seat
      is open and focused at that moment (no visible socket notifies at once; otherwise a live
      `{t: "check", id}` probe asks each visible socket for `{t: "here", id, here}` via
@@ -880,7 +890,7 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_game_stats.py` | `game/record.ts` and the stats Worker under node: two games played in the page's `GameSession` (a clean one, one with every mark), each side seated as `seatSides` seats it, re-drive in the Python engine to the submitted final position, the page's summary is Python's, the log is under 7 bytes a step, a stored record plays back as a reload does -- each step seated as played, also for a game that unseated would land elsewhere -- and the Worker keeps a game once, refuses another origin, a game without a login and the fourth an hour |
 | `test_i18n.py` | the language catalogs: every translation is of an English id with its parameters and the language's own plural forms, card/country/region names keyed by the rules' ids, every `data-i18n*` key in the two pages English and the markup reading as it |
 | `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`, `CHECK_FLAG` and `MISSILE_ENVY_*`), each in `EFFECT_INFO_MAP` with its words in `effects.json`, valid continent tags, and no non-NATO effect name starting with `"NATO"` |
-| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, and the scroll cue on short viewports |
+| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, and multi-player History entries split by player |
 | `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
 
 The TypeScript under test in node (`tests/web/js/*.ts`) is bundled with the esbuild that ships

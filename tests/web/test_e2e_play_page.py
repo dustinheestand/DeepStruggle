@@ -276,3 +276,72 @@ def test_android_standalone_zero_inset_reserves_nav_bar_clearance(browser: Any, 
         assert tab_page.evaluate("getComputedStyle(document.body).paddingBottom") == "0px"
     finally:
         tab_ctx.close()
+
+
+def test_history_splits_multi_player_turn_by_player(play_phone: Any) -> None:
+    """When one player triggers the other's Event and then spends Ops on the same country, History
+    shows each player's actions separately rather than cancelling them into one net delta."""
+    olympics, eeu = 20, 29
+    poland, east_germany, yugoslavia, hungary, italy = 15, 14, 18, 17, 10
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 8
+    save["action_round"] = 1
+    save["phasing_player"] = int(ts.Player.US)
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.US)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+    save["ctx_stack"][0]["resolving_card"] = 0
+    us_hand = int(ts.hand_of(ts.Player.US))
+    ussr_hand = int(ts.hand_of(ts.Player.USSR))
+    discard = int(ts.CardLocation.DISCARD_PILE)
+    for cid in range(1, 111):
+        if save["card_locations"][cid] in (us_hand, int(ts.CardLocation.HAND_US_KNOWN), ussr_hand, int(ts.CardLocation.HAND_USSR_KNOWN)):
+            save["card_locations"][cid] = discard
+    for cid in (olympics, 1, 2):
+        save["card_locations"][cid] = us_hand
+    for cid in (eeu, 3, 4):
+        save["card_locations"][cid] = ussr_hand
+    save["ussr_influence"][poland] = 4
+    save["us_influence"][poland] = 0
+    save["ussr_influence"][east_germany] = 3
+    save["us_influence"][east_germany] = 0
+    save["ussr_influence"][yugoslavia] = 3
+    save["us_influence"][yugoslavia] = 0
+    save["ussr_influence"][hungary] = 1
+    save["us_influence"][hungary] = 0
+    save["us_influence"][italy] = 2
+    save["ussr_influence"][italy] = 0
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    # Drive: US plays Olympic Games (Ops: Influence in Italy), then USSR plays East European Unrest
+    # (US Event first), US removes 2 USSR from Poland / East Germany / Yugoslavia, and USSR adds 1
+    # USSR back to Poland + 2 to Hungary.
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      const L = app.engine.layout;
+      const act = (dt, p) => app.act({{ decision_type: dt, primary_id: p, secondary_id: 0, flags: 0 }});
+      act(L.decision_types.SELECT_CARD, {olympics});
+      act(L.decision_types.SELECT_PLAY_MODE, L.resolutions.OPS_INFLUENCE);
+      act(L.decision_types.POINT_NODE, {italy});
+      act(L.decision_types.POINT_NODE, {italy});
+      act(L.decision_types.SELECT_CARD, {eeu});
+      act(L.decision_types.SELECT_PLAY_MODE, L.resolutions.EVENT);
+      act(L.decision_types.POINT_NODE, {poland});
+      act(L.decision_types.POINT_NODE, {east_germany});
+      act(L.decision_types.POINT_NODE, {yugoslavia});
+      act(L.decision_types.SELECT_OP_MODE, L.op_modes.INFLUENCE);
+      act(L.decision_types.POINT_NODE, {poland});
+      act(L.decision_types.POINT_NODE, {hungary});
+      act(L.decision_types.POINT_NODE, {hungary});
+    }}""")
+
+    play_phone.tap("button.play-tab[data-tab='history']")
+    play_phone.wait_for_selector(".entry .entry-parts")
+    top = play_phone.locator(".entry").first
+    parts = top.locator(".entry-part")
+    assert parts.count() == 2
+    us_text = parts.nth(0).inner_text()
+    ussr_text = parts.nth(1).inner_text()
+    assert "US" in us_text and "East European Unrest" in us_text and "Poland −2" in us_text, us_text
+    assert "USSR" in ussr_text and "Ops: Influence" in ussr_text and "Poland +1" in ussr_text, ussr_text
+    assert "Poland −1" not in top.inner_text(), top.inner_text()

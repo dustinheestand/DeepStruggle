@@ -285,6 +285,16 @@ body.play-starting .play-decision { display: none; }
 .entry-when { font-size: 12px; color: var(--text-dim); margin-right: 4px; }
 .entry-side { font-size: 12px; font-weight: 700; margin-right: 4px; }
 .entry-title { font-weight: 600; }
+.entry-parts { display: flex; flex-direction: column; gap: 5px; margin-top: 5px; }
+.entry-part { border-left: 2px solid var(--border-color); padding: 2px 0 2px 8px; }
+.entry-part-us { border-left-color: var(--us); }
+.entry-part-ussr { border-left-color: var(--ussr); }
+.entry-part-pending { opacity: 0.75; border-left-style: dashed; }
+.entry-part-head { font-size: 13px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
+.entry-part-head .entry-side { margin-right: 0; }
+.entry-part-label { font-weight: 600; }
+.entry-part .upshot { margin-top: 2px; }
+.entry-part-notes { color: var(--text-dim); }
 .upshot { font-size: 13px; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .up-region { white-space: nowrap; }
 .up-defcon { color: var(--accent); }

@@ -13,7 +13,7 @@ import { GameSession } from "../../../web/ui/src/game/session";
 import { Connect, LinkHandlers, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
 import { NextToMove, Seat, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
 import {
-  applyWireSteps, isSimultaneousHeadline, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
+  applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
   validateSimultaneousHeadline, viewForSimultaneousHeadline,
 } from "../../../web/ui/src/game/online_session";
 import { redactState } from "../../../web/ui/src/game/view";
@@ -156,7 +156,7 @@ async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Pag
         return otherPicked ? null : { side: otherSeat(side), note: `Turn ${full.turn} Headline` };
       }
       const d = decider(engine);
-      return d && d !== side ? { side: d, note: "" } : null;
+      return d && d !== side ? { side: d, note: nextTurnNote(engine, full, side, d) } : null;
     },
   });
   return p;

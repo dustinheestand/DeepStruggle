@@ -40,7 +40,7 @@ import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
 import { OnlineGame, createRoomAsking, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
 import { Seat, otherSeat } from "./game/online_protocol";
 import {
-  applyWireSteps, isSimultaneousHeadline, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
+  applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
 } from "./game/online_session";
 import { escapeHtml, num } from "./html";
@@ -1547,7 +1547,7 @@ export class TSApp {
         }
         const p = engine.decisionPlayer();
         const d: Seat | null = p > 0 ? "US" : p < 0 ? "USSR" : null;
-        return d && d !== me ? { side: d, note: "" } : null;
+        return d && d !== me ? { side: d, note: nextTurnNote(engine, full, me, d) } : null;
       },
     });
     this.renderOnlineBar();

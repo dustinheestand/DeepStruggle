@@ -32,7 +32,7 @@ import {
 } from "../game/online";
 import { RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
 import {
-  applyWireSteps, isSimultaneousHeadline, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
+  applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
 } from "../game/online_session";
 import { PLAY_ENDPOINT } from "../build_info";
@@ -44,10 +44,11 @@ import { EFFECT_INFO_MAP, activeEffectFlags, effectRegions, effectText } from ".
 import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
 import { ABBR, CARD_H, CARD_W, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
-import { cardDescription, cardName, countryName, initLanguage, regionName, renderEnglish, sideName, t } from "../i18n";
+import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
 import {
-  Count, HistoryEntry, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot, cardWhere, countText, history,
-  isSeaScoringRemoved, notableLines, regionCountries, regionCounts, revealed, roundsIn, SCORING_VALUES, spaceAbilities,
+  Count, HistoryEntry, HistoryPart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot, cardWhere, countText,
+  history, isEmptyUpshot, isSeaScoringRemoved, notableLines, regionCountries, regionCounts, revealed, roundsIn,
+  SCORING_VALUES, sinceLastMove, spaceAbilities,
 } from "./summary";
 
 type Tab = "board" | "hand" | "history";
@@ -504,9 +505,7 @@ class PlayApp {
     }
     const d = deciderOf(full);
     if (!d || d === me) return null;
-    const entries = groupLog(redactState(full, d).action_logs || []);
-    const mine = [...entries].reverse().find(e => e.player === me || (e.phase === "HEADLINE" && e.player === "SYSTEM"));
-    return { side: d, note: mine ? renderEnglish(mine.title) : "" };
+    return { side: d, note: nextTurnNote(this.engine, full, me, d) };
   }
 
   /** The relay had said the game was abandoned or resigned, when the page last drew it. */
@@ -1579,25 +1578,57 @@ class PlayApp {
     return parts.length ? `<div class="upshot">${parts.join(" · ")}</div>` : "";
   }
 
+  private partHtml(p: HistoryPart, open: boolean, pending: boolean): string {
+    const sCls = sideCls(p.player);
+    const head = sCls || p.label || pending
+      ? `<div class="entry-part-head">
+          ${sCls ? `<span class="entry-side ${sCls}">${sideName(p.player)}</span>` : ""}
+          ${p.label ? `<span class="entry-part-label">${messageHtml(p.label)}</span>` : ""}
+          ${pending ? `<span class="chip">${t("app:play.notSent")}</span>` : ""}</div>`
+      : "";
+    const extra = open ? ""
+      : p.facts.length ? this.factsListHtml(p.facts)
+      : isEmptyUpshot(p.upshot) && p.notes.length
+        ? `<div class="facts entry-part-notes">${p.notes.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>`
+      : "";
+    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"} ${pending ? "entry-part-pending" : ""}" data-part-player="${escapeHtml(p.player)}">
+      ${head}
+      ${this.upshotHtml(p.upshot)}
+      ${extra}
+    </div>`;
+  }
+
   private entryHtml(h: HistoryEntry, i: number, open: boolean): string {
     const e = h.entry;
     const when = e.phase === "SETUP" ? t("app:play.setup") : e.phase === "HEADLINE" ? `T${e.turn} ${t("app:play.headline")}`
       : e.phase === "TURN_END" ? `T${e.turn}` : `T${e.turn} AR${e.ar}`;
-    const pending = this.online && Math.min(h.step, this.session.steps.length) > this.committed;
-    return `<div class="entry ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"} ${pending ? "entry-pending" : ""}" data-entry="${i}">
+    const isStepPending = (step: number) => !!this.online && Math.min(step, this.session.steps.length) > this.committed;
+    const showParts = !!h.sliced || h.parts.length > 1 || (h.parts.length === 1 && h.parts[0].player !== e.player);
+    const entryPending = showParts
+      ? h.parts.length > 0 && h.parts.every(p => isStepPending(p.lastStep))
+      : isStepPending(h.step);
+    const body = showParts
+      ? `<div class="entry-parts">${h.parts.map(p => this.partHtml(p, open, !entryPending && isStepPending(p.lastStep))).join("")}</div>`
+        + (open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>`
+          : this.factsListHtml(h.extraFacts))
+      : `${this.upshotHtml(h.upshot)}
+         ${open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : this.factsHtml(e)}`;
+    return `<div class="entry ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"} ${entryPending ? "entry-pending" : ""}" data-entry="${i}">
       <div class="entry-head"><span class="entry-when">${when}</span>
         ${sideCls(e.player) ? `<span class="entry-side ${sideCls(e.player)}">${sideName(e.player)}</span>` : ""}
         <span class="entry-title">${messageHtml(e.title)}</span>
-        ${pending ? `<span class="chip">${t("app:play.notSent")}</span>` : ""}</div>
-      ${this.upshotHtml(h.upshot)}
-      ${open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : this.factsHtml(e)}
+        ${entryPending ? `<span class="chip">${t("app:play.notSent")}</span>` : ""}</div>
+      ${body}
     </div>`;
+  }
+
+  private factsListHtml(lines: LogLine[]): string {
+    return lines.length ? `<div class="facts">${lines.map(l => `<div>${this.factHtml(l)}</div>`).join("")}</div>` : "";
   }
 
   /** A play's dice, random discards and cards moved, under its upshot (`notableLines`). */
   private factsHtml(e: HistoryEntry["entry"]): string {
-    const lines = notableLines(e);
-    return lines.length ? `<div class="facts">${lines.map(l => `<div>${this.factHtml(l)}</div>`).join("")}</div>` : "";
+    return this.factsListHtml(notableLines(e));
   }
 
   /** A line of `notableLines`: a die in short, anything else as the log words it. */
@@ -1699,14 +1730,12 @@ class PlayApp {
 
   private happenedMemo = "";
 
-  /** The other side's plays since your last one, on the board, until you move again or dismiss them. */
+  /** The other side's plays (or parts of plays) since your last move, on the board, until you move again or dismiss them. */
   private whatHappenedHtml(): string {
     const me = this.me;
-    if (!me) return "";
+    if (!me || !this.shown) return "";
     const list = this.entries();
-    let k = list.length;
-    while (k > 0 && list[k - 1].entry.player !== me) k--;
-    const since = list.slice(k).filter(h => h.entry.player === otherSeat(me) || h.entry.phase === "TURN_END");
+    const since = sinceLastMove(list, this.shown.action_logs || [], me);
     if (!since.length) return "";
     // Dismissed: hidden until the other side plays again.
     const latest = String(since[since.length - 1].step);
@@ -1714,7 +1743,7 @@ class PlayApp {
     const shown = since.slice(-5);
     return `<div class="happened"><div class="happened-head"><span class="play-label">${t("app:play.whatHappened")}</span>
         <button class="happened-close" data-dismiss-happened="${latest}" aria-label="${escapeHtml(t("app:play.dismiss"))}">✕</button></div>
-      ${shown.map(h => this.entryHtml(h, list.indexOf(h), false)).join("")}
+      ${shown.map(h => this.entryHtml(h, list.findIndex(x => x.entry === h.entry), false)).join("")}
       ${since.length > shown.length ? `<button class="btn btn-secondary" data-tab-go="history">${t("app:play.more", { n: since.length - shown.length })}</button>` : ""}
     </div>`;
   }
