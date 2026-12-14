@@ -1329,6 +1329,40 @@
      "own_known"
     ]
    }
+  },
+  "A50": {
+   "description": "A48 reading P59's last_play block (176 floats): the memory probe grown at zero columns from R226's 36,000M state (owner, 2026-12-14).",
+   "first": "E9-A48-R219-S45@28800M+R226@36000M+A50_20261214_172145",
+   "flags": {
+    "arch": "ladder",
+    "ladder_input_mode": "grouped",
+    "ladder_aggregation": "flatten",
+    "ladder_entity_dim": 16,
+    "ladder_entity_proj_dim": 256,
+    "ladder_card_self_attention": false,
+    "ladder_cross_attention": false,
+    "ladder_head_entities": "country",
+    "ladder_head_center": true,
+    "ladder_hidden_dim": 480,
+    "ladder_res_blocks": 0,
+    "ladder_card_lookup": false,
+    "ladder_card_lookup_heads": 0,
+    "ladder_card_lookup_dim": 0,
+    "ladder_card_lookup_identity_dim": 0,
+    "ladder_branch_head": true,
+    "ladder_play_mode_head": true,
+    "ladder_side_nets": true,
+    "per_entity_heads": 64,
+    "drop_static": true,
+    "obs_features": [
+     "headline_reveal",
+     "uncapped_deficit",
+     "honest_context",
+     "relative_effects",
+     "last_play",
+     "own_known"
+    ]
+   }
   }
  },
  "recipes": {
@@ -5529,7 +5563,8 @@
   "E9-A48-R219-S45@20000M+A49-R186_20261210_180844": "E9-A48-R219-S45@20000M+A49-R186",
   "E9-A48-R219-S45@20000M+R225_20261210_194803": "E9-A48-R219-S45@20000M+R225",
   "E9-A48-R219-S45@20000M+R225@20800M+R219_20261210_214606": "E9-A48-R219-S45@20000M+R225@20800M+R219",
-  "E9-A48-R219-S45@28800M+R226_20261212_142609": "E9-A48-R219-S45@28800M+R226"
+  "E9-A48-R219-S45@28800M+R226_20261212_142609": "E9-A48-R219-S45@28800M+R226",
+  "E9-A48-R219-S45@28800M+R226@36000M+A50_20261214_172145": "E9-A48-R219-S45@28800M+R226@36000M+A50"
  },
  "models": {
   "_swa_line/E7line_swa_0-80M.pt": "E7-A4-R1-S44@0..80M",
