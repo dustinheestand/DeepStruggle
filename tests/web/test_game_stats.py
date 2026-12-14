@@ -112,8 +112,8 @@ def test_a_reload_plays_the_stored_game_back(played: Dict[str, Any]) -> None:
 
 
 def test_a_reload_seats_each_step_as_it_was_played(played: Dict[str, Any]) -> None:
-    """GameSession.replayRecord starts a new game, which clears the seats: played back unseated, a game
-    whose seats mattered is refused or lands elsewhere. It seats each step from its record (the step's
+    """GameSession.replayRecord starts a new game, which clears the seats: played back with the seats swapped, a
+    game whose seats mattered is refused or lands elsewhere. It seats each step from its record (the step's
     setting, the model's recorded obs_features, the person rules), and a record without a model's bits
     is refused rather than played back under other rules."""
     r = played["seated_resume"]

@@ -116,8 +116,10 @@ const resumed = {
 };
 
 // A reload of a game whose seats matter: the model's side plays opp_event_gated, the person's side
-// the person rules. Played back unseated -- what replayRecord did before it seated each step -- the
-// game is refused or lands elsewhere; seated from its record, it is the game that was played.
+// the person rules. Played back with the seats the wrong way round, the game is refused or lands elsewhere;
+// seated from its record, it is the game that was played. (Played back unseated -- what replayRecord did before
+// it seated each step -- it no longer need be: since 2026-12-14 every seat is asked what always_ask_discard asked,
+// and the person rules left only take options away, which an unseated replay still allows.)
 function seatedGame(seed: number, person = engine.currentRules): { save: string; record: ReturnType<GameSession["record"]> } {
   const s = new GameSession(engine);
   const pick = chooser(seed);
@@ -129,10 +131,11 @@ function seatedGame(seed: number, person = engine.currentRules): { save: string;
   }
   return { save: engine.saveJson(), record: s.record() };
 }
-function unseatedReplayDiffers(rec: ReturnType<GameSession["record"]>, save: string): boolean {
+function swappedReplayDiffers(rec: ReturnType<GameSession["record"]>, save: string): boolean {
   const s = new GameSession(engine);
   s.newGame(rec.seed);
   for (const st of rec.steps) {
+    for (const [side, player] of SEATS) engine.seat(player, sideRules(side, "USSR", MODEL_C.obs_features, engine.currentRules));
     if (s.apply(st.action, st.tag.forcedDie, { source: st.tag.source, analysis: st.tag.analysis })) return true;
   }
   return engine.saveJson() !== save;
@@ -146,7 +149,7 @@ const fetched = async (_info: unknown, _sha: string) => ({ sha256: SHA_C, featur
 const otherFile = async (_info: unknown, _sha: string) => ({ sha256: "f".repeat(64), features: MODEL_C.obs_features });
 for (let seed = 1; seed <= 40; seed++) {
   const { save, record } = seatedGame(seed);
-  if (!unseatedReplayDiffers(record, save)) continue;
+  if (!swappedReplayDiffers(record, save)) continue;
   const back = new GameSession(engine);
   back.replayRecord(record, null, false);
   const same = engine.saveJson() === save;
@@ -167,8 +170,10 @@ for (let seed = 1; seed <= 40; seed++) {
   break;
 }
 // A game stored on an earlier deploy, whose person side played opp_event_gated only: the record does not
-// say which deploy, so the reload tries the person rules the site has had, newest first.
-for (let seed = 1; seed <= 40; seed++) {
+// say which deploy, so the reload tries the person rules the site has had, newest first. (Only own_event_gated now
+// separates the two -- a person's own Event that would do nothing -- so a game showing it is rarer than when
+// always_ask_discard also did: more seeds.)
+for (let seed = 1; seed <= 400; seed++) {
   const { save, record } = seatedGame(seed, 1 << 3);
   const now = new GameSession(engine);
   let differs = true;
