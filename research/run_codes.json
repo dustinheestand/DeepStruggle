@@ -5057,7 +5057,7 @@
    }
   },
   "R226": {
-   "description": "",
+   "description": "R219 with the learning rate constant at 3e-5 (the learning-rate drop: the base sits at its cosine floor 1e-4 from 9,600M; branched at 28,800M, owner 2026-12-12).",
    "first": "E9-A48-R219-S45@28800M+R226_20261212_142609",
    "flags": {
     "reward_scheme": "terminal",
