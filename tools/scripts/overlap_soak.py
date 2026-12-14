@@ -15,8 +15,8 @@ side-independent update, zero-avoid 0.01) and keeps nothing: no checkpoint, no m
   and the network compared exactly, every iteration, for `--iters` iterations. lr 0 keeps the network fixed, so the
   rollouts must be equal while every update kernel still runs beside the threaded one's rollout.
 
-`--fast-host` lets the overlapped trainer take the fast host copies (allow-listed for this process only), which is
-what the acceptance of adding it to ai/training/fast_host_allowlist.py rests on. Example:
+`--fast-host` lets the overlapped trainer take the fast host copies (allow-listed for overlap on this branch); without
+it the overlapped trainer takes the plain path. Example:
 
     tools/scripts/check_engine_fresh.sh && PYTHONPATH=.:build/release .venv/bin/python tools/scripts/overlap_soak.py \\
         --iters 3000 --serial-iters 30 --fast-host
@@ -40,7 +40,6 @@ import torch
 
 from ai.models.ladder_net import create_ladder_net, ladder_config_from_state_dict
 from ai.rewards.reward_calculator import ZeroSumTerminalReward
-from ai.training import fast_host_allowlist
 from ai.training.nash_pg import NashPGTrainer
 from ai.training.overlap import Handoff, OverlapState
 from bindings.ts_env import TsVectorizedEnv
@@ -164,6 +163,7 @@ def soak(args: argparse.Namespace) -> int:
     rate_serial = serial_rate(args)
     reset_peak()
     t = make_trainer(args, args.envs, overlap_on=True, lr=args.lr, seed=args.seed)
+    t.fast_host_copies = bool(args.fast_host)
     before: Dict[str, torch.Tensor] = {}
     bad: List[str] = []
     take = type(t)._overlap_take
@@ -280,7 +280,7 @@ def main() -> int:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--compile", default="max-autotune", choices=["off", "default", "max-autotune"])
     p.add_argument("--fast-host", action="store_true",
-                   help="let the overlapped trainer take the fast host copies (this process only)")
+                   help="let the overlapped trainer take the fast host copies (else the plain path)")
     p.add_argument("--iters", type=int, default=2000)
     p.add_argument("--serial-iters", type=int, default=20, help="serial iterations timed first (0: none)")
     p.add_argument("--warmup", type=int, default=3, help="iterations left out of the timing")
@@ -296,8 +296,6 @@ def main() -> int:
         raise SystemExit("needs a GPU")
     if args.switch_interval > 0:
         sys.setswitchinterval(args.switch_interval)
-    if args.fast_host:
-        fast_host_allowlist.SAFE["overlap_rollout"] = True
     try:
         return twin(args) if args.twin_envs > 0 else soak(args)
     except Exception:

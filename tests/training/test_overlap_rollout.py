@@ -292,9 +292,9 @@ def test_flag_off_is_the_plain_trainer() -> None:
     assert t._overlap is None
 
 
-def test_overlap_takes_the_plain_host_copy_path() -> None:
+def test_overlap_may_take_the_fast_host_copy_path() -> None:
     t = _trainer()
-    assert "overlap_rollout=True" in fast_host_allowlist.blockers(t)
+    assert fast_host_allowlist.blockers(t) == []
     assert overlap.blockers(t) == []
 
 

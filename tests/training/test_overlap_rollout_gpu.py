@@ -28,7 +28,6 @@ from typing import Any, Dict, List
 import pytest
 import torch
 
-from ai.training import fast_host_allowlist
 from ai.training.graphed_forward import GraphedForward, forbid_captures
 from ai.models.ladder_net import create_ladder_net
 from tests.training.test_overlap_rollout import (CFG, ENVS, ITERS, STEPS, _interleaved, _Record, _serial, _same,
@@ -103,20 +102,16 @@ def _gpu(**kw: Any) -> Dict[str, Any]:
 @needs_gpu
 @pytest.mark.parametrize("fast", [False, True])
 @pytest.mark.parametrize("compile_update", ["off", "max-autotune"])
-def test_overlapped_rollouts_are_the_serial_schedules_bit_for_bit(fast: bool, compile_update: str,
-                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+def test_overlapped_rollouts_are_the_serial_schedules_bit_for_bit(fast: bool, compile_update: str) -> None:
     """lr 0: the network never moves, so every rollout -- the threaded run's, collected beside a running update, and
     the serial schedule's (each update after its rollout, on one thread, on the plain host path) -- must be equal bit
-    for bit. With `fast` the threaded run takes the fast host copies (allow-listed for this test only)."""
-    if fast:
-        monkeypatch.setitem(fast_host_allowlist.SAFE, "overlap_rollout", True)
+    for bit. With `fast` the threaded run takes the fast host copies."""
     t = _trainer(**_gpu(lr=0.0, compile_update=compile_update))
     t.fast_host_copies = fast
     forced = _interleaved(t)
     threaded = _Record(t).iterate(ITERS)
     assert forced["windows"] == ITERS - 1
     assert t._fast_host_path() is fast
-    monkeypatch.setitem(fast_host_allowlist.SAFE, "overlap_rollout", False)
     twin = _serial("rollout", **_gpu(lr=0.0, compile_update=compile_update))
     twin.fast_host_copies = False
     serial = _Record(twin).iterate(ITERS)

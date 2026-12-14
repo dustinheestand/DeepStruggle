@@ -34,9 +34,10 @@ SAFE: Dict[str, Any] = {
     "value_selfplay_only": False, "value_learner_only": False, "explore_cut": False, "aux_targets": False,
     "aux_card_coef": 0.0, "aux_opp_legality": 0.0, "search_value_beta": 0.0, "_record_rngs": False,
     "rollouts_per_update": 1, "merged_influence": False, "macro_influence": False, "action_view": 0,
-    # --overlap-rollout (2026-12-14): the rollout on its own stream beside the update thread -- not yet checked on the
-    # GPU against the plain path (tests/training/test_overlap_rollout_gpu.py), so it takes the plain path.
-    "overlap_rollout": False,
+    # --overlap-rollout (2026-12-14) is NOT a SAFE entry: either value may take the fast path. Every fast-path copy, event
+    # and read back is issued on the rollout's own stream (the current one while it collects), the runner and its pinned
+    # buffers are touched by the main thread alone, and the update thread never reads them; checked bit for bit against
+    # the serial plain path with the update running beside it (tests/training/test_overlap_rollout_gpu.py).
 }
 
 #: Every attribute of a base-recipe trainer (E9-A48-R219-S45's flags, after a rollout and an update, 2026-12-11), and

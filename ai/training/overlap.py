@@ -110,7 +110,7 @@ class PhaseScoped(Generic[T]):
 #: per-rollout controller), less the overlap's own flag, and the update's options that read the rollout's state or
 #: change with it. Read with getattr, so a name a trainer does not have counts as its safe value.
 SAFE: Dict[str, Any] = {
-    **{k: v for k, v in fast_host_allowlist.SAFE.items() if k != "overlap_rollout"},
+    **fast_host_allowlist.SAFE,
     # The update recomputes the old log-probabilities from the current network (one update past the behaviour policy).
     "update_bf16": False,
     # The KL stop measures against the stored behaviour log-probabilities, one update old.
