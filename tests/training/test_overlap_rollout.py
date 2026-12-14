@@ -366,3 +366,63 @@ def test_the_buffer_snapshot_is_a_separate_equal_copy() -> None:
     assert s._gae_graph is None and s._gae_static == {}
     b.obs.zero_()
     assert not torch.equal(s.obs, b.obs)
+
+
+class _MainThreadOnly:
+    """A proxy that records every attribute read from a thread other than the main one (and wraps what it returns
+    that is the runner, so the runner's methods are watched too)."""
+
+    def __init__(self, inner: Any, seen: List[str], name: str) -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_seen", seen)
+        object.__setattr__(self, "_name", name)
+
+    def __getattr__(self, attr: str) -> Any:
+        if threading.current_thread() is not threading.main_thread():
+            self._seen.append(f"{self._name}.{attr} from {threading.current_thread().name}")
+        v = getattr(self._inner, attr)
+        if attr == "runner":
+            return _MainThreadOnly(v, self._seen, "runner")
+        return v
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self._seen.append(f"{self._name}.{attr} set from {threading.current_thread().name}")
+        setattr(self._inner, attr, value)
+
+
+def test_the_update_thread_never_touches_the_env_or_its_runner() -> None:
+    """While the main thread steps the envs (step_flat_all, GIL released), the update thread reads nothing of the env,
+    the runner or the actor: every access from another thread is recorded."""
+    t = _trainer()
+    seen: List[str] = []
+    vars(t)["env"] = _MainThreadOnly(t.env, seen, "env")
+    forced = _interleaved(t)
+    for _ in range(4):
+        t.train_iteration()
+    assert forced["windows"] == 3
+    assert seen == []
+
+
+def test_the_hand_off_shares_no_memory_with_the_runner() -> None:
+    """Nothing the update reads aliases a buffer the stepping envs rewrite: the rows' arrays are their own, the
+    buffer copy is a copy."""
+    t = _trainer()
+    for _ in range(3):
+        t.train_iteration()
+    ov = t._overlap
+    assert ov is not None and ov.ready is not None
+    runner = t.env.runner
+    views: List[np.ndarray] = [np.asarray(runner.get_observations()), np.asarray(runner.get_action_masks())]
+    views += [np.asarray(v) for v in runner.get_predeal()]
+    arrays: List[np.ndarray] = []
+    for r in list(ov.ready.as_rows) + list(ov.ready.predeal_rows):
+        arrays += [v for v in vars(r).values() if isinstance(v, np.ndarray)]
+    arrays += [v for v in vars(ov.ready.buffer).values() if isinstance(v, np.ndarray)]
+    assert arrays
+    assert not any(np.shares_memory(a, v) for a in arrays for v in views)
+    for k, v in vars(ov.ready.buffer).items():
+        if isinstance(v, torch.Tensor):
+            assert v.data_ptr() != getattr(t.buffer, k).data_ptr(), k
+    actor = {p.data_ptr() for p in ov.actor.state_dict().values()}
+    assert not actor & {p.data_ptr() for p in t.active_net.state_dict().values()}
