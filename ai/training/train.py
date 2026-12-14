@@ -1408,6 +1408,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "arrays in one staged copy and the actions and values in one read back "
                              "(ai/training/host_copies.py). The stored rows are the same bit for bit; this is a "
                              "fallback for debugging.")
+    parser.add_argument("--overlap-rollout", action="store_true", default=False,
+                        help="B1 (owner, 2026-12-14): collect the next rollout while the update trains on the last "
+                             "one -- the rollout on the main thread (its own CUDA stream and sampling generator), "
+                             "every update on one worker thread -- so an iteration costs about the longer of the two "
+                             "instead of their sum. A recipe change: each update trains on data one update stale "
+                             "(collected by the weights from before the previous update; the PPO ratio against the "
+                             "stored behaviour log-probabilities, GAE from that rollout's critic). The first update "
+                             "runs alone (compile); step counters count steps trained on. Checked for the base "
+                             "recipe's options only and refused with any other (ai/training/overlap.py); takes the "
+                             "plain host-copy path. Off: today's iteration exactly.")
     parser.add_argument("--no-cuda-graphs", action="store_true", default=False,
                         help="Run the rollout forwards eagerly instead of as CUDA-graph replays. The "
                              "replays execute the same kernels (bitwise-identical outputs per network); "
@@ -2122,6 +2132,7 @@ def main():
             token_compile=args.ladder_token_compile,
             cuda_graphs=not args.no_cuda_graphs,
             fast_host_copies=not args.no_fast_host_copies,
+            overlap_rollout=args.overlap_rollout,
             gamma=args.gamma,
             priority_alpha=args.priority_alpha,
             tensorboard=args.tensorboard,
