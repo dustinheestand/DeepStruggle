@@ -30,6 +30,10 @@
 namespace ts::turn_record {
 
 constexpr uint8_t NO_COUNTRY = 127;
+// The largest influence an entry stores (7 bits). The engine's own CountryState holds up to 255; the largest seen in
+// 9,286 games is 42. A value at or past the cap is stored as the cap -- and engine/tests (ts_fuzz's invariant,
+// tests/engine_logic/test_turn_record.py) fail if any influence ever reaches it, so the cap is never met silently.
+constexpr uint8_t INFLUENCE_CAP = 127;
 
 // How many entries were dropped by a full record, process-wide (a diagnostic; the state's own `overflow` flag is
 // what the observation shows).
@@ -39,46 +43,85 @@ inline uint8_t who_code(Player p) noexcept {
     return p == Player::US ? 1 : (p == Player::USSR ? 2 : 0);
 }
 
-inline Player who_of(const TurnRecordEntry& e) noexcept {
-    const uint8_t w = (e.head >> 3) & 0x3;
-    return w == 1 ? Player::US : (w == 2 ? Player::USSR : Player::NONE);
+// An entry unpacked (TurnRecordEntry's layout, game_state.hpp).
+struct Fields {
+    DecisionType decision_type = DecisionType::NONE;
+    Player who = Player::NONE;
+    uint8_t flags = 0;          // 0x20 / 0x40 / 0x80, in place
+    uint8_t primary = 0;
+    uint8_t secondary = 0;      // 0..7
+    uint8_t card = 0;           // 0..110
+    uint8_t country = NO_COUNTRY;
+    uint8_t us_before = 0, ussr_before = 0, us_after = 0, ussr_after = 0;   // 0..INFLUENCE_CAP
+    uint8_t defcon = 0;
+    int8_t vp = 0;
+};
+
+inline uint8_t capped(uint8_t v) noexcept { return v < INFLUENCE_CAP ? v : INFLUENCE_CAP; }
+
+inline TurnRecordEntry encode(const Fields& f) noexcept {
+    TurnRecordEntry e{};
+    e.bytes[0] = static_cast<uint8_t>((static_cast<uint8_t>(f.decision_type) & 0x7) | (who_code(f.who) << 3) |
+                                      (f.flags & 0xE0));
+    const int vp = f.vp < -32 ? -32 : (f.vp > 31 ? 31 : f.vp);
+    const uint64_t payload =
+        static_cast<uint64_t>(f.primary) |
+        (static_cast<uint64_t>(f.secondary < 7 ? f.secondary : 7) << 8) |
+        (static_cast<uint64_t>(f.card & 0x7F) << 11) |
+        (static_cast<uint64_t>(capped(f.us_before)) << 18) |
+        (static_cast<uint64_t>(capped(f.ussr_before)) << 25) |
+        (static_cast<uint64_t>(capped(f.us_after)) << 32) |
+        (static_cast<uint64_t>(capped(f.ussr_after)) << 39) |
+        (static_cast<uint64_t>(f.country & 0x7F) << 46) |
+        (static_cast<uint64_t>(f.defcon & 0x7) << 53) |
+        (static_cast<uint64_t>(static_cast<unsigned>(vp) & 0x3F) << 56);
+    for (int k = 0; k < 8; ++k) e.bytes[1 + k] = static_cast<uint8_t>(payload >> (8 * k));
+    return e;
 }
-inline DecisionType decision_type_of(const TurnRecordEntry& e) noexcept { return static_cast<DecisionType>(e.head & 0x7); }
-inline uint8_t flags_of(const TurnRecordEntry& e) noexcept { return static_cast<uint8_t>(e.head & 0xE0); }
-inline uint16_t tail_of(const TurnRecordEntry& e) noexcept {
-    return static_cast<uint16_t>(e.tail_lo | (static_cast<uint16_t>(e.tail_hi) << 8));
-}
-inline uint8_t country_of(const TurnRecordEntry& e) noexcept { return static_cast<uint8_t>(tail_of(e) & 0x7F); }
-inline uint8_t defcon_of(const TurnRecordEntry& e) noexcept { return static_cast<uint8_t>((tail_of(e) >> 7) & 0x7); }
-inline int8_t vp_of(const TurnRecordEntry& e) noexcept {
-    const int v = (tail_of(e) >> 10) & 0x3F;
-    return static_cast<int8_t>(v >= 32 ? v - 64 : v);
+
+inline Fields decode(const TurnRecordEntry& e) noexcept {
+    uint64_t payload = 0;
+    for (int k = 0; k < 8; ++k) payload |= static_cast<uint64_t>(e.bytes[1 + k]) << (8 * k);
+    Fields f;
+    f.decision_type = static_cast<DecisionType>(e.bytes[0] & 0x7);
+    const uint8_t w = (e.bytes[0] >> 3) & 0x3;
+    f.who = w == 1 ? Player::US : (w == 2 ? Player::USSR : Player::NONE);
+    f.flags = static_cast<uint8_t>(e.bytes[0] & 0xE0);
+    f.primary = static_cast<uint8_t>(payload & 0xFF);
+    f.secondary = static_cast<uint8_t>((payload >> 8) & 0x7);
+    f.card = static_cast<uint8_t>((payload >> 11) & 0x7F);
+    f.us_before = static_cast<uint8_t>((payload >> 18) & 0x7F);
+    f.ussr_before = static_cast<uint8_t>((payload >> 25) & 0x7F);
+    f.us_after = static_cast<uint8_t>((payload >> 32) & 0x7F);
+    f.ussr_after = static_cast<uint8_t>((payload >> 39) & 0x7F);
+    f.country = static_cast<uint8_t>((payload >> 46) & 0x7F);
+    f.defcon = static_cast<uint8_t>((payload >> 53) & 0x7);
+    const int v = static_cast<int>((payload >> 56) & 0x3F);
+    f.vp = static_cast<int8_t>(v >= 32 ? v - 64 : v);
+    return f;
 }
 
 // An entry: `ma` as applied, `who`, the card being resolved, the country its facts are of (NO_COUNTRY: none) with
 // both sides' influence there before the step (`us_before`, `ussr_before`) and in `post`, and DEFCON and VP of `post`.
 inline TurnRecordEntry make(const MicroAction& ma, Player who, uint8_t card, uint8_t country, uint8_t us_before,
                             uint8_t ussr_before, const GameState& post) noexcept {
-    TurnRecordEntry e{};
-    e.head = static_cast<uint8_t>((static_cast<uint8_t>(ma.decision_type) & 0x7) | (who_code(who) << 3) |
-                                  (ma.flags & 0xE0));
-    e.primary = ma.primary_id;
-    e.secondary = ma.secondary_id;
-    e.card = card;
+    Fields f;
+    f.decision_type = ma.decision_type;
+    f.who = who;
+    f.flags = static_cast<uint8_t>(ma.flags & 0xE0);
+    f.primary = ma.primary_id;
+    f.secondary = ma.secondary_id;
+    f.card = card;
     if (country < 84) {
-        e.us_before = us_before;
-        e.ussr_before = ussr_before;
-        e.us_after = post.countries[country].us_influence;
-        e.ussr_after = post.countries[country].ussr_influence;
-    } else {
-        country = NO_COUNTRY;
+        f.country = country;
+        f.us_before = us_before;
+        f.ussr_before = ussr_before;
+        f.us_after = post.countries[country].us_influence;
+        f.ussr_after = post.countries[country].ussr_influence;
     }
-    const int vp = post.victory_points < -32 ? -32 : (post.victory_points > 31 ? 31 : post.victory_points);
-    const uint16_t tail = static_cast<uint16_t>((country & 0x7F) | ((post.defcon & 0x7) << 7) |
-                                                ((static_cast<unsigned>(vp) & 0x3F) << 10));
-    e.tail_lo = static_cast<uint8_t>(tail & 0xFF);
-    e.tail_hi = static_cast<uint8_t>(tail >> 8);
-    return e;
+    f.defcon = post.defcon;
+    f.vp = post.victory_points;
+    return encode(f);
 }
 
 inline void clear(GameState& s) noexcept {

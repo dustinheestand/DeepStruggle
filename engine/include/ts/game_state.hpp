@@ -61,32 +61,25 @@ struct EventTrackRecord {
 static_assert(sizeof(EventTrackRecord) == 4, "EventTrackRecord must be exactly 4 bytes");
 
 // P65 (owner, 2026-12-14, "Level 1"): one entry of the turn record -- one public engine micro-action of the current
-// turn, as the engine applied it, with the raw local facts at the time. 10 bytes, alignment 1:
-//
-//   head       bits 0-2 decision type (DecisionType 1..7); bits 3-4 who acted (0 nobody, 1 US, 2 USSR); bits 5-7
-//              the MicroAction's flags (0x20 REGION, 0x40 DEFCON_VALUE, 0x80 CONFIRM_DONE, in place)
-//   primary    MicroAction::primary_id: a card, a country, a branch, a play mode -- or, on a die (ROLL_DIE), the
-//              acting side's die
-//   secondary  MicroAction::secondary_id -- on a die the opponent's die (Summit: US die, USSR die; see turn_record.hpp)
-//   card       the card being resolved: the frame's resolving_card, else its pending_op_card (0 none)
-//   us_before / ussr_before / us_after / ussr_after
-//              both sides' influence in the entry's country just before and just after the step that applied it
-//              (exact: CountryState is uint8_t, saturating at 255); 0 with no country
-//   tail       bits 0-6 the country (0..83; 127 none); bits 7-9 DEFCON after the step (1..5); bits 10-15 VP after
-//              the step, signed (-20..20, the engine's clamp)
+// turn, as the engine applied it, with the raw local facts at the time. 9 bytes, alignment 1 (owner: 9 bytes, the
+// freed 192 kept as headroom). Byte 0, `head`: bits 0-2 the decision type (DecisionType 1..7), bits 3-4 who acted
+// (0 nobody, 1 US, 2 USSR), bits 5-7 the MicroAction's flags in place (0x20 REGION, 0x40 DEFCON_VALUE, 0x80
+// CONFIRM_DONE). Bytes 1-8, a little-endian 64-bit field (ts/turn_record.hpp packs and unpacks it):
+//   bits  0-7   primary_id: a card, a country, a branch, a play mode -- on a die (ROLL_DIE) the acting side's die
+//   bits  8-10  secondary_id: on a die the opponent's (Summit: the USSR's); 0 on every other decision, and stored
+//               capped at 7 (the engine reads it only on a die, 0..6)
+//   bits 11-17  the card being resolved: the frame's resolving_card, else its pending_op_card (0 none)
+//   bits 18-45  both sides' influence in the entry's country just before and just after the step, US before, USSR
+//               before, US after, USSR after, 7 bits each, capped at 127 (INFLUENCE_CAP in turn_record.hpp; a test and
+//               ts_fuzz fail if any influence reaches it, so the cap is never met silently); 0 with no country
+//   bits 46-52  the country (0..83; 127 none)
+//   bits 53-55  DEFCON after the step (1..5)
+//   bits 56-61  VP after the step, signed (-20..20, the engine's clamp)
+//   bits 62-63  unused
 struct TurnRecordEntry {
-    uint8_t head;
-    uint8_t primary;
-    uint8_t secondary;
-    uint8_t card;
-    uint8_t us_before;
-    uint8_t ussr_before;
-    uint8_t us_after;
-    uint8_t ussr_after;
-    uint8_t tail_lo;
-    uint8_t tail_hi;
+    uint8_t bytes[9];
 };
-static_assert(sizeof(TurnRecordEntry) == 10, "TurnRecordEntry must be exactly 10 bytes");
+static_assert(sizeof(TurnRecordEntry) == 9, "TurnRecordEntry must be exactly 9 bytes");
 static_assert(alignof(TurnRecordEntry) == 1, "TurnRecordEntry must pack without padding");
 
 // P65: the current turn's public micro-actions, in order (ts/turn_record.hpp writes it, StateMachine::step being
@@ -98,7 +91,7 @@ struct TurnRecord {
     uint8_t count;
     uint8_t overflow;   // 1: the turn held more than CAPACITY entries; those after the last are not recorded
 };
-static_assert(sizeof(TurnRecord) == 192 * 10 + 2, "TurnRecord packs its entries without padding");
+static_assert(sizeof(TurnRecord) == 192 * 9 + 2, "TurnRecord packs its entries without padding");
 
 // Influence state per country node (84 countries)
 struct alignas(2) CountryState {

@@ -617,15 +617,13 @@ NB_MODULE(ts_engine, m) {
         .def("turn_record", [](const ts::GameState& s) {
             nb::list out;
             for (uint8_t i = 0; i < s.turn_record.count && i < ts::TurnRecord::CAPACITY; ++i) {
-                const ts::TurnRecordEntry& e = s.turn_record.entries[i];
-                const uint8_t c = ts::turn_record::country_of(e);
+                const ts::turn_record::Fields e = ts::turn_record::decode(s.turn_record.entries[i]);
                 out.append(nb::make_tuple(
-                    static_cast<int>(ts::turn_record::decision_type_of(e)), static_cast<int>(e.primary),
-                    static_cast<int>(e.secondary), static_cast<int>(ts::turn_record::flags_of(e)),
-                    static_cast<int>(ts::turn_record::who_of(e)), static_cast<int>(e.card),
-                    c < 84 ? static_cast<int>(c) : -1, static_cast<int>(e.us_before), static_cast<int>(e.ussr_before),
-                    static_cast<int>(e.us_after), static_cast<int>(e.ussr_after),
-                    static_cast<int>(ts::turn_record::defcon_of(e)), static_cast<int>(ts::turn_record::vp_of(e))));
+                    static_cast<int>(e.decision_type), static_cast<int>(e.primary), static_cast<int>(e.secondary),
+                    static_cast<int>(e.flags), static_cast<int>(e.who), static_cast<int>(e.card),
+                    e.country < 84 ? static_cast<int>(e.country) : -1, static_cast<int>(e.us_before),
+                    static_cast<int>(e.ussr_before), static_cast<int>(e.us_after), static_cast<int>(e.ussr_after),
+                    static_cast<int>(e.defcon), static_cast<int>(e.vp)));
             }
             return out;
         }, "P65: the turn's public micro-actions, in order: (decision_type, primary, secondary, flags, who (Player as "
@@ -1900,6 +1898,7 @@ NB_MODULE(ts_engine, m) {
     m.attr("OBS_TURN_RECORD_WIDTH") = static_cast<int>(ts::obs_features::TURN_RECORD_WIDTH);
     m.attr("OBS_TURN_RECORD_FIELDS") = static_cast<int>(ts::obs_features::TURN_RECORD_FIELDS);
     m.attr("TURN_RECORD_CAPACITY") = static_cast<int>(ts::TurnRecord::CAPACITY);
+    m.attr("TURN_RECORD_INFLUENCE_CAP") = static_cast<int>(ts::turn_record::INFLUENCE_CAP);
     m.def("turn_record_overflow_drops", []() { return static_cast<uint64_t>(ts::turn_record::overflow_drops.load()); },
           "P65: entries dropped by a full turn record, process-wide (a diagnostic).");
     //: P59: the LAST_PLAY block's width and layout (ts::obs_features::LAST_PLAY_*), offsets inside the block.

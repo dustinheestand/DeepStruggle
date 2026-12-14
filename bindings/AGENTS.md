@@ -188,7 +188,7 @@ are cited from elsewhere; keep them.
     decision state machine** (`ctx_stack`, `ctx_stack_depth`): without the stack (v1) a state saved
     mid-decision restored at a different decision — 91 of 97 positions on one seed — with every
     visible field matching. The turn record (P65, engine/AGENTS.md section 29) is saved as `turn_record`
-    (each entry's 10 bytes and the overflow flag) once it holds anything; a save without it loads empty.
+    (each entry's 9 bytes and the overflow flag) once it holds anything; a save without it loads empty.
     `GameState.turn_record()` decodes it (a tuple per entry), `turn_record_overflow` and
     `ts.turn_record_overflow_drops()` report overflow, `OBS_FEATURE_TURN_RECORD` / `OBS_TURN_RECORD_WIDTH` /
     `OBS_TURN_RECORD_FIELDS` / `TURN_RECORD_CAPACITY` name its block.

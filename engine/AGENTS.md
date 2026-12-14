@@ -990,15 +990,18 @@ unchanged, and the behaviour digest is the same.
   coup, a realignment or a war (its `roll_target`, where the result is) -- both sides' influence there before and after
   the step; DEFCON and VP after the step on every entry. "After" is the end of the step: in about 1.3% of
   country-pointing steps the step went on into automatic effects (the last Ops point firing an owed Event, NORAD).
-* **Packing**: `TurnRecordEntry`, 10 bytes -- `head` (decision type bits 0-2, who 3-4, the flags 0x20/0x40/0x80 in
-  place), primary, secondary, card, the four influences as `uint8_t` (exact: `CountryState` saturates at 255), and a
-  16-bit tail (country bits 0-6, 127 none; DEFCON 7-9; VP 10-15, signed, the engine's -20..20). 192 entries and a
-  2-byte header: 1,922 bytes; `sizeof(GameState)` is 4,096 exactly (2,184 without the record; 30 bytes of members to
-  spare before the next 64-byte step).
+* **Packing** (owner: 9 bytes, the headroom kept): `TurnRecordEntry`, 9 bytes -- byte 0 the decision type (bits
+  0-2), who (3-4) and the flags 0x20/0x40/0x80 in place; bytes 1-8 a 64-bit field: primary (8 bits), secondary (3,
+  capped at 7: the engine reads it only on a die, 0..6), the card being resolved (7), the four influences (7 bits each,
+  **capped at `turn_record::INFLUENCE_CAP` = 127**), the country (7, 127 none), DEFCON (3), VP (6, signed, the engine's
+  -20..20), 2 unused (`turn_record::encode` / `decode`). The engine holds up to 255 per side and country; the largest
+  seen in 9,286 games is 42. **The cap is never met silently**: `ts_fuzz` exits on an influence at or past it, and
+  `tests/engine_logic/test_turn_record.py` asserts it on every step of its games. 192 entries and a 2-byte header:
+  1,730 bytes; `sizeof(GameState)` is 3,904 (192 bytes under 4 KB; 2,184 without the record).
 * **Overflow**: a full record (192) stops recording for the turn, sets `overflow` (the observation's last float), and
   counts the drop (`turn_record::overflow_drops`, `ts.turn_record_overflow_drops()`); never a failure. Measured turns
   peak at 108 public micro-actions (research/plans/P65's sizing).
-* **Carried** by the save (`state_json` `turn_record`: each entry's 10 bytes and the flag, only when non-empty; a save
+* **Carried** by the save (`state_json` `turn_record`: each entry's 9 bytes and the flag, only when non-empty; a save
   without it loads empty), so the page and saved positions have it; the human-log converter fills it by driving its
   decisions (its board repairs between entries are setters and write nothing).
 

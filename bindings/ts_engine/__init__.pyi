@@ -1328,6 +1328,8 @@ OBS_TURN_RECORD_FIELDS: int = 14
 
 TURN_RECORD_CAPACITY: int = 192
 
+TURN_RECORD_INFLUENCE_CAP: int = 127
+
 def turn_record_overflow_drops() -> int:
     """
     P65: entries dropped by a full turn record, process-wide (a diagnostic).

@@ -94,6 +94,8 @@ def _random_game(seed: int, stats: Dict[str, int], max_steps: int = 4000) -> Non
             assert ts.Engine.try_step_flat(s, flat, False)
         post_d = s.to_save_dict()
         after = list(s.turn_record())
+        # The record stores influence in 7 bits, capped: no game may reach the cap (so it is never met silently).
+        assert max(post_d["us_influence"] + post_d["ussr_influence"]) < ts.TURN_RECORD_INFLUENCE_CAP, seed
         want = _expected(pre, pre_d, ma, s, post_d)
         if want is None:
             assert after == [] or after == before, "a step that ends the turn writes nothing"
@@ -188,13 +190,25 @@ def test_a_failed_coup_and_a_failed_realignment_carry_their_dice() -> None:
     raise AssertionError("no seed in 1..199 has both")
 
 
+def _entry_bytes(primary: int, country: int, defcon: int, vp: int) -> List[int]:
+    """A US SELECT_CARD entry's 9 bytes (TurnRecordEntry's layout)."""
+    payload = primary | ((country & 0x7F) << 46) | ((defcon & 0x7) << 53) | ((vp & 0x3F) << 56)
+    return [SELECT_CARD | (1 << 3)] + [(payload >> (8 * k)) & 0xFF for k in range(8)]
+
+
 def _full_record_save(s: ts.GameState) -> Dict[str, Any]:
     d = s.to_save_dict()
-    row = [SELECT_CARD | (1 << 3), 1, 0, 0, 0, 0, 0, 0, 127, 0]
-    row[8] = 127 | ((int(s.defcon) & 1) << 7)
-    row[9] = (int(s.defcon) >> 1) & 0x3
+    row = _entry_bytes(1, 127, int(s.defcon), int(s.victory_points))
     d["turn_record"] = {"entries": [row] * int(ts.TURN_RECORD_CAPACITY), "overflow": 0}
     return d
+
+
+def test_a_saved_entry_decodes_field_by_field() -> None:
+    s = _to_headline(5)
+    d = s.to_save_dict()
+    d["turn_record"] = {"entries": [_entry_bytes(23, 7, 3, -5)], "overflow": 0}
+    rec = ts.state_from_save_dict(d).turn_record()
+    assert rec == [(SELECT_CARD, 23, 0, 0, int(ts.Player.US), 0, 7, 0, 0, 0, 0, 3, -5)]
 
 
 def test_a_full_record_stops_for_the_turn_and_says_so() -> None:

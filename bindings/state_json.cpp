@@ -903,7 +903,7 @@ Value save(const GameState& state) {
     }
 
     // P65: the turn record, only once it holds something, so a save of a position without one is unchanged: each
-    // entry its 10 bytes (TurnRecordEntry's layout), in order, and the overflow flag. A save without it loads with
+    // entry its 9 bytes (TurnRecordEntry's layout), in order, and the overflow flag. A save without it loads with
     // an empty record.
     if (state.turn_record.count != 0 || state.turn_record.overflow != 0) {
         Value tr = Value::object();
@@ -911,10 +911,7 @@ Value save(const GameState& state) {
         for (uint8_t i = 0; i < state.turn_record.count && i < TurnRecord::CAPACITY; ++i) {
             const TurnRecordEntry& e = state.turn_record.entries[i];
             Value row = Value::array();
-            for (uint8_t b : {e.head, e.primary, e.secondary, e.card, e.us_before, e.ussr_before, e.us_after,
-                              e.ussr_after, e.tail_lo, e.tail_hi}) {
-                row.push(I(b));
-            }
+            for (uint8_t b : e.bytes) row.push(I(b));
             entries.push(std::move(row));
         }
         tr.set("entries", std::move(entries));
@@ -1072,11 +1069,11 @@ bool check_ranges(const GameState& s, std::string* error) {
         return fail("open_play out of range");
     }
     for (uint8_t i = 0; i < s.turn_record.count; ++i) {
-        const TurnRecordEntry& e = s.turn_record.entries[i];
-        const uint8_t dt = e.head & 0x7, who = (e.head >> 3) & 0x3, country = turn_record::country_of(e);
-        if (dt == 0 || who == 3 || (country > 83 && country != turn_record::NO_COUNTRY) ||
-            turn_record::defcon_of(e) < 1 || turn_record::defcon_of(e) > 5 || turn_record::vp_of(e) < -20 ||
-            turn_record::vp_of(e) > 20) {
+        const turn_record::Fields f = turn_record::decode(s.turn_record.entries[i]);
+        const uint8_t who = (s.turn_record.entries[i].bytes[0] >> 3) & 0x3;
+        if (f.decision_type == DecisionType::NONE || who == 3 || f.card > 110 ||
+            (f.country > 83 && f.country != turn_record::NO_COUNTRY) || f.defcon < 1 || f.defcon > 5 || f.vp < -20 ||
+            f.vp > 20) {
             return fail("turn_record[" + std::to_string(i) + "] out of range");
         }
     }
@@ -1264,15 +1261,13 @@ bool load_save(const Value& d, GameState& out, std::string* error) {
                 return false;
             }
             for (const Value& row : entries->items()) {
-                if (!row.is_array() || row.items().size() != 10) {
-                    if (error) *error = "a 'turn_record' entry is not 10 bytes";
+                if (!row.is_array() || row.items().size() != sizeof(TurnRecordEntry)) {
+                    if (error) *error = "a 'turn_record' entry is not 9 bytes";
                     return false;
                 }
                 TurnRecordEntry& e = s.turn_record.entries[s.turn_record.count++];
-                uint8_t* bytes[10] = {&e.head, &e.primary, &e.secondary, &e.card, &e.us_before, &e.ussr_before,
-                                      &e.us_after, &e.ussr_after, &e.tail_lo, &e.tail_hi};
-                for (size_t k = 0; k < 10; ++k) {
-                    if (!element<uint8_t>(row.items()[k], bytes[k])) {
+                for (size_t k = 0; k < sizeof(TurnRecordEntry); ++k) {
+                    if (!element<uint8_t>(row.items()[k], &e.bytes[k])) {
                         if (error) *error = "bad byte in a 'turn_record' entry";
                         return false;
                     }

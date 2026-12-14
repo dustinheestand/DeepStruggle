@@ -1,3 +1,4 @@
+#include "ts/turn_record.hpp"
 #include "ts/engine.hpp"
 #include "test_framework.hpp"
 #include "ts/prng.hpp"
@@ -143,6 +144,21 @@ int main(int argc, char** argv) {
         if (state.us_space_track > 8 || state.ussr_space_track > 8) {
             std::cerr << "Invariant violated: space_track US=" << static_cast<int>(state.us_space_track)
                       << ", USSR=" << static_cast<int>(state.ussr_space_track) << std::endl;
+            std::exit(1);
+        }
+        // P65: the turn record stores influence in 7 bits, capped at turn_record::INFLUENCE_CAP (127). No game may
+        // reach it -- the largest seen is 42 -- so the cap is never met silently; nor may the record pass its capacity.
+        for (int c = 0; c < 84; ++c) {
+            if (state.countries[c].us_influence >= ts::turn_record::INFLUENCE_CAP ||
+                state.countries[c].ussr_influence >= ts::turn_record::INFLUENCE_CAP) {
+                std::cerr << "Invariant violated: influence at the turn record's cap in country " << c << " US="
+                          << static_cast<int>(state.countries[c].us_influence) << " USSR="
+                          << static_cast<int>(state.countries[c].ussr_influence) << std::endl;
+                std::exit(1);
+            }
+        }
+        if (state.turn_record.count > ts::TurnRecord::CAPACITY) {
+            std::cerr << "Invariant violated: turn_record.count=" << static_cast<int>(state.turn_record.count) << std::endl;
             std::exit(1);
         }
         // The deepest frame the stack has (six frames since the node-count packing; the bound was 2 when it held

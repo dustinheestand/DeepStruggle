@@ -226,9 +226,9 @@ class SaveOpenPlayDict(TypedDict):
 
 
 class SaveTurnRecordDict(TypedDict):
-    """The turn record in a save (`turn_record`; P65): its entries in order, each its 10 bytes (TurnRecordEntry's
-    layout: head, primary, secondary, card, us_before, ussr_before, us_after, ussr_after, tail_lo, tail_hi), and
-    whether the turn overflowed it (1)."""
+    """The turn record in a save (`turn_record`; P65): its entries in order, each its 9 bytes (TurnRecordEntry's
+    layout: the head byte, then a little-endian 64-bit field of primary, secondary, card, the four influences,
+    country, DEFCON and VP), and whether the turn overflowed it (1)."""
     entries: List[List[int]]
     overflow: int
 
