@@ -107,7 +107,9 @@ graph TD
 ├── ai/
 │   ├── models/                 # ladder_net.py (LadderNet, --arch ladder: the current lineage);
 │   │                           # coldwar_net_v2.py (V2 + ColdWarNetMLP), coldwar_net.py (V1),
-│   │                           # kept so older checkpoints load; grow.py (in-place widening);
+│   │                           # kept so older checkpoints load; grow.py (in-place widening of
+│   │                           # the projections and the fusion trunk, --resume-widen, each
+│   │                           # side's network alike; the token / sphere / macro growers);
 │   │                           # head_registry.py (the one list of policy / value heads that muP,
 │   │                           # head L2, the head reset, head norms and grow all read, and the
 │   │                           # side copies of --ladder-side-heads / --ladder-side-nets: a USSR

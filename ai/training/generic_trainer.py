@@ -26,9 +26,9 @@ from ai.models.coldwar_net import ColdWarNet, create_coldwar_net
 from ai.models.head_registry import HEAD_NORMS, SIDE_COPIES, copy_prefixes, is_side_split
 from ai.models.coldwar_net_v2 import (POLICY_HEAD_MODULES, ColdWarNetV2, create_coldwar_net_v2, create_like,
                                       fresh_policy_head_norms, policy_head_norms, set_on_every_copy)
-from ai.models.grow import (MACRO_START_BIAS, POLICY_OUT, grow_macro_optimizer_state, grow_macro_state_dict,
-                            grow_tokens_optimizer_state, grow_tokens_state_dict, widen_factor,
-                            widen_optimizer_state, widen_state_dict)
+from ai.models.grow import (MACRO_START_BIAS, POLICY_OUT, SPLIT, check_widenable, grow_macro_optimizer_state,
+                            grow_macro_state_dict, grow_tokens_optimizer_state, grow_tokens_state_dict, net_prefixes,
+                            widen_factors, widen_optimizer_state, widen_state_dict)
 from ai.models.hyperspherical import SphereTrunk, register_sphere_projection
 from ai.models.ladder_net import (VALUE_TEMP_PREFIXES, LadderNet, create_ladder_net, has_value_temp_inputs,
                                   value_temp_play)
@@ -1969,11 +1969,12 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
     A state written before the seed was recorded has none, and an explicit seed then wins --
     honouring the flag is less surprising than silently ignoring it.
     """
-    if is_side_split(model) and (widen or grow_tokens or grow_sphere or grow_macro):
+    if is_side_split(model) and (grow_tokens or grow_sphere or grow_macro):
         # The growers rewrite the shared network's keys by name; a side-split network's USSR copy would be left as
-        # saved or refused key by key. Refused here, whole, rather than grown half-way.
-        raise ValueError("--resume-widen / --resume-grow-tokens / --resume-grow-sphere / growing into the macro view "
-                         "are not defined for a side-split network (--ladder-side-heads / --ladder-side-nets)")
+        # saved or refused key by key. Refused here, whole, rather than grown half-way. --resume-widen widens every
+        # copy (ai/models/grow.py, 2026-12-14).
+        raise ValueError("--resume-grow-tokens / --resume-grow-sphere / growing into the macro view are not defined "
+                         "for a side-split network (--ladder-side-heads / --ladder-side-nets)")
     blob = torch.load(path, map_location=trainer.device, weights_only=False)
     if add_rules:
         # --resume-add-rules / --resume-add-features: the branch plays rule bits, or reads zero-width observation
@@ -2018,25 +2019,45 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
             blob["optimizer_state_dict"], blob.get("optimizer_param_names"), blob["model_state_dict"],
             [n for n, _ in model.named_parameters()])
     if widen:
-        # --resume-widen: the model's grouped projections are k times wider than the state's. The
-        # network and pi_ref are widened without changing their function, Adam's moments with them
-        # (ai/models/grow.py); the same perturbation seed widens both alike.
+        # --resume-widen: the model's grouped projections are k_p times, and/or its fusion trunk k_h times, wider than
+        # the state's. The network, pi_ref, any --ema-weights average and --head-l2-init-coef's theta_0 are widened
+        # without changing their function, every side's network alike, and Adam's moments with them
+        # (ai/models/grow.py); the split's draws come from the launch's seed and each tensor's name, so the network
+        # and an identical pi_ref widen identically.
         saved_sd = blob["model_state_dict"]
-        k = widen_factor(saved_sd, model.state_dict())
-        if k == 1:
-            raise ValueError("--resume-widen: the model's projections are no wider than the resume state's")
-        if blob.get("ema_state_dict") is not None:
-            raise ValueError("--resume-widen does not widen an --ema-weights average")
-        p = int(saved_sd["lad_board.0.weight"].shape[0])
+        k_p, k_h = widen_factors(saved_sd, model.state_dict())
+        if k_p == 1 and k_h == 1:
+            raise ValueError("--resume-widen: the model's projections and fusion trunk are no wider than the resume "
+                             "state's")
+        check_widenable(model.state_dict(), k_p, k_h)
+        dims = {pre: (int(saved_sd[f"{pre}lad_board.0.weight"].shape[0]),
+                      int(saved_sd[f"{pre}fusion_in.0.weight"].shape[0])) for pre in net_prefixes(saved_sd)}
+        split_seed = int(seed or 0)
+        stats: Dict[str, int] = {}
         # The saved state indexes the parameters it has: a sphere trunk grown in the same resume is not among them.
         names = [n for n, _ in model.named_parameters() if not (grow_sphere and n.startswith("sphere."))]
-        blob["model_state_dict"] = widen_state_dict(saved_sd, k, generator=torch.Generator().manual_seed(int(seed or 0)))
-        blob["reference_state_dict"] = widen_state_dict(blob["reference_state_dict"], k,
-                                                        generator=torch.Generator().manual_seed(int(seed or 0)))
+        widened = []
+        for key in ("model_state_dict", "reference_state_dict", "ema_state_dict"):
+            if blob.get(key) is not None:
+                blob[key] = widen_state_dict(blob[key], k_p, k_h, seed=split_seed, stats=stats)
+                widened.append({"model_state_dict": "network", "reference_state_dict": "pi_ref",
+                                "ema_state_dict": "EMA average"}[key])
+        if blob.get("head_init_state"):
+            blob["head_init_state"] = widen_state_dict(blob["head_init_state"], k_p, k_h, seed=split_seed, dims=dims,
+                                                       stats=stats)
+            widened.append("head-L2 theta_0")
         if not fresh_optimizer:          # fix verification V-3: a fresh optimiser takes none of the saved state
-            blob["optimizer_state_dict"] = widen_optimizer_state(blob["optimizer_state_dict"], names, p, k)
-        print(f"[resume widen] grouped projections {p} -> {p * k}: each unit copied {k}x, the fusion layer "
-              f"reading each copy at 1/{k}; the network computes what it did", flush=True)
+            blob["optimizer_state_dict"] = widen_optimizer_state(blob["optimizer_state_dict"], names, saved_sd, k_p,
+                                                                 k_h)
+            widened.append("Adam moments")
+        p, h = dims[""]
+        sides = f" in each of {len(dims)} side networks" if len(dims) > 1 else ""
+        print(f"[resume widen] grouped projections {p} -> {p * k_p}, fusion trunk {h} -> {h * k_h}{sides} "
+              f"({', '.join(widened)}): each unit copied with its incoming weights, every reader splitting the old "
+              f"outgoing weight asymmetrically across the copies (relative {SPLIT:g}, seed {split_seed}), the shares "
+              f"summing to it exactly; the network computes what it did"
+              + (f" -- {stats['inexact']} element(s) not exactly split in float32" if stats.get("inexact") else ""),
+              flush=True)
     if grow_tokens:
         # --resume-grow-tokens: the model has token layers the state lacks. The network and pi_ref
         # are grown with zero weights where the fusion layer and the per-entity heads read the new
