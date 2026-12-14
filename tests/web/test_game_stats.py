@@ -156,6 +156,8 @@ def test_the_worker_keeps_no_unsalted_address(played: Dict[str, Any]) -> None:
 def test_a_reload_tries_the_person_rules_python_verifies_with(played: Dict[str, Any]) -> None:
     # game/resume.ts personRuleCandidates and tools/lib/game_stats.py PERSON_RULES_HISTORY name the same rule bits, in
     # the same order (a history entry whose seating cannot be reproduced, bits None, has no bits to try).
-    history = list(dict.fromkeys(r.bits for r in PERSON_RULES_HISTORY if r.bits is not None))
+    # The rule bits a seating plays: always_ask_discard is retired (2026-12-14), a no-op, so a history entry that
+    # seated it is the same rule set without it.
+    history = list(dict.fromkeys(r.bits & ts.OBS_FEATURES_RULES for r in PERSON_RULES_HISTORY if r.bits is not None))
     assert history[0] == ts.OBS_FEATURES_PERSON_RULES, "the newest history entry is the engine's current person rules"
     assert played["person_rules"] == history

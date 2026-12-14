@@ -18,6 +18,8 @@ there precisely to resume them -- so the unwind stops at one, exactly as the act
 import pytest
 import ts_engine as ts
 
+from tests.one_answer import answer_one_answer_questions
+
 MISSILE_ENVY = 49
 ABM_TREATY = 57
 RED_SCARE = 31
@@ -53,6 +55,7 @@ def _headline_missile_envy_against_abm() -> ts.GameState:
         p = state.ctx().decision_player
         card = MISSILE_ENVY if p == ts.Player.USSR else RED_SCARE
         ts.Engine.step_flat(state, card - 1)
+    answer_one_answer_questions(state)
     return state
 
 

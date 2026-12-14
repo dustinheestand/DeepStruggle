@@ -700,12 +700,11 @@ namespace obs_features {
     // Tehran and Kitchen Debates -- count as not occurring, so a starred one played that way (a
     // headline) is discarded, not removed. Clear, they are offered and removed as before.
     constexpr uint32_t OWN_EVENT_GATED = 1u << 9;
-    // A rule bit (no width, owner 2026-11-11): Blockade and Latin American Debt Crisis ask the US even
-    // when it holds no card of 3+ Ops (its one answer is then "done"), so the USSR never learns that it
-    // had none; and Missile Envy asks its giver even when one card qualifies, so its player never learns
-    // there was no tie. Read on either seat: it guards the event player's ignorance and asks the other.
-    // With auto-advance the game is the same as without it -- one forced decision more; clear, the
-    // event resolves at once.
+    // Retired (owner 2026-12-14, "Delete shortcuts"), and kept only so the bit is never reused with another
+    // meaning: from 2026-11-11 a rule bit a person played, under which Blockade and Latin American Debt
+    // Crisis asked the US even with no card of 3+ Ops and Missile Envy asked its giver even with one
+    // candidate. Every seat is now asked so (engine/AGENTS.md section 22). Still accepted by
+    // seat_obs_features, as a no-op outside RULES, so a record of a build that seated it replays; read by nothing.
     constexpr uint32_t ALWAYS_ASK_DISCARD = 1u << 10;
     // No width (owner, 2026-11-26): board slots 24 and 25 -- the influence each side lacks to control the
     // country, / 5 -- are written without their cap of 2.0 (10 points), so "overcontrolled by a lot" keeps
@@ -782,9 +781,9 @@ namespace obs_features {
     constexpr float BOARD_BLOCKED_BY_ORDER = 0.5f;
     constexpr size_t BOARD_MY_PLACEABLE = 19;
     // The bits that change the rules a seat plays (GameState::seat_rules), not its observation.
-    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD;
+    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED;
     // The rule bits a person plays (the page's current rules): game rules, not a model's action order.
-    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD;
+    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED;
     constexpr uint32_t ALL         = OPS_BUDGET | HEADLINE_REVEAL | OPP_EVENT_GATED | CANONICAL | PLACEMENT_LEGAL |
                                      PLACEMENT_ORDER | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD | UNCAPPED_DEFICIT |
                                      HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT;

@@ -292,21 +292,29 @@ def rule_names(bits: int) -> str:
 
 @dataclass(frozen=True)
 class EnvyRules:
-    """How a build's engine asked Missile Envy's giver -- the one question whose asking changed in place
-    after games were played, so a replay must answer it as that build did (`replay`).
+    """How a build's engine asked the three questions whose asking changed in place after games were played
+    -- Missile Envy's giver, and Blockade's and Latin American Debt Crisis's 3-Ops discard -- so a replay
+    must answer them as that build did (`replay`).
 
-    `effective_ops`: ties are among the giver's highest *effective* Ops (4dd0ead, 2026-11-18, owner's
-    ruling); before, among the highest printed Ops. `asks_single`: under always_ask_discard the giver
-    is asked even when one card qualifies (f088816, 2026-11-18); before, that card was exchanged at
-    once. An engine that did not ask exchanged exactly the card the question's one answer gives
-    (f088816: "answering it makes the same exchange"), so a replay answers it itself, from the
-    rules, never from a guess."""
+    `effective_ops`: Missile Envy's ties are among the giver's highest *effective* Ops (4dd0ead, 2026-11-18,
+    owner's ruling); before, among the highest printed Ops. `asks_single`: under always_ask_discard the giver
+    is asked even when one card qualifies (f088816, 2026-11-18); before, that card was exchanged at once.
+    `always`: every seat is asked all three whatever the hand (2026-12-14, owner: "Delete shortcuts");
+    before, Blockade and Latin American Debt Crisis asked a US holding no 3-Ops card only when a seat played
+    always_ask_discard, and Missile Envy a giver with one candidate only so (and `asks_single`). An engine
+    that did not ask made exactly the move the question's one answer makes ("answering it makes the same
+    exchange"; Blockade's and the Crisis's "done"), so a replay answers it itself, from the rules, never
+    from a guess."""
     effective_ops: bool
     asks_single: bool
+    always: bool = False
 
 
-CURRENT_ENVY = EnvyRules(True, True)
+CURRENT_ENVY = EnvyRules(True, True, True)
+_EFFECTIVE_ENVY = EnvyRules(True, True)
 _PRINTED_ENVY = EnvyRules(False, False)
+BLOCKADE = 10
+LATIN_AMERICAN_DEBT_CRISIS = 95
 MISSILE_ENVY = 49
 
 
@@ -322,7 +330,8 @@ class PersonRules:
     @property
     def name(self) -> str:
         return rule_names(self.bits or 0) + ("" if self.envy == CURRENT_ENVY else
-                                              " (Missile Envy as before 4dd0ead)" if self.envy.asks_single else
+                                              " (asked as before the shortcuts were deleted)" if self.envy.effective_ops
+                                              else " (Missile Envy as before 4dd0ead)" if self.envy.asks_single else
                                               " (Missile Envy as before f088816)")
 
 
@@ -331,7 +340,7 @@ class PersonRules:
 #: and engine/include/ts/game_state.hpp (obs_features::RULES, PERSON_RULES).
 PERSON_RULES_HISTORY: Tuple[PersonRules, ...] = (
     PersonRules("4dd0ead4662ef62e87df711a35dbeea8b0913a22", OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD,
-                "Missile Envy's ties are the giver's highest effective Ops (2026-11-18)", CURRENT_ENVY),
+                "Missile Envy's ties are the giver's highest effective Ops (2026-11-18)", _EFFECTIVE_ENVY),
     PersonRules("f08881664c9b585c9bf74944e03ccd2bf5068da9", OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD,
                 "always_ask_discard asks Missile Envy's giver even when one card qualifies (2026-11-18)",
                 EnvyRules(False, True)),
@@ -614,29 +623,48 @@ def seating(sub: SubmissionDict, steps: Sequence[Step], person: int, models: Mod
     return Seating(person, tuple(seats), envy, name or rule_names(person))
 
 
-def _unasked_envy_answer(state: ts.GameState, envy: EnvyRules, seats: Tuple[int, int]) -> Optional[int]:
-    """The flat action answering a Missile Envy giver's question the build's engine never asked, or None.
+def _unasked_answer(state: ts.GameState, envy: EnvyRules, seats: Tuple[int, int]) -> Optional[int]:
+    """The flat action answering a question this engine asks and the build's engine never asked, or None.
 
-    This engine asks the giver to choose among the highest effective-Ops cards, and under
-    always_ask_discard even when one qualifies. A build before 4dd0ead compared printed Ops -- the
-    giver's modifiers apply to every card alike and never lower a higher card below a lower one, so its
-    candidates are the printed-highest among these -- and one before f088816 asked only a real tie.
-    Where the build would have had one candidate and not asked, it exchanged that card at once."""
-    if envy == CURRENT_ENVY:
+    This engine asks every seat, whatever the hand (2026-12-14): Missile Envy's giver to choose among its
+    highest effective-Ops cards, even when one qualifies, and the US whether to discard a 3-Ops card to
+    Blockade or Latin American Debt Crisis, even when it holds none ("done" its one answer). A build before
+    asked those two only under always_ask_discard (on either seat) and otherwise resolved them at once with
+    that answer. For Missile Envy a build before 4dd0ead compared printed Ops -- the giver's modifiers apply
+    to every card alike and never lower a higher card below a lower one, so its candidates are the
+    printed-highest among these -- and one before f088816 asked only a real tie, one between it and now a
+    single candidate only under always_ask_discard. Where the build had one candidate and did not ask, it
+    exchanged that card at once."""
+    if envy.always:
         return None
     ctx = state.ctx()
-    if int(ctx.decision_type) != int(ts.DecisionType.SELECT_CARD) or int(ctx.resolving_card) != MISSILE_ENVY:
+    card = int(ctx.resolving_card)
+    if int(ctx.decision_type) != int(ts.DecisionType.SELECT_CARD) or \
+            card not in (MISSILE_ENVY, BLOCKADE, LATIN_AMERICAN_DEBT_CRISIS):
         return None
-    legal = {int(ActionEncoder.decode(state, int(f)).primary_id): int(f)
-             for f in np.flatnonzero(ActionEncoder.get_legal_mask(state))}
+    flats = [int(f) for f in np.flatnonzero(ActionEncoder.get_legal_mask(state))]
+    seated = bool((seats[0] | seats[1]) & ALWAYS_ASK_DISCARD)
+    if card != MISSILE_ENVY:
+        # No 3-Ops card: "done" is the one answer, given at once unless a seat played the bit.
+        return flats[0] if len(flats) == 1 and not seated else None
+    legal = {int(ActionEncoder.decode(state, f).primary_id): f for f in flats}
     if not envy.effective_ops:
         top = max(int(ts.CardData.get_card_info(c)["ops"]) for c in legal)
         legal = {c: f for c, f in legal.items() if int(ts.CardData.get_card_info(c)["ops"]) == top}
     if len(legal) != 1:
         return None
-    # A single candidate: asked by a build after f088816 only when a person's seat played the bit.
-    asked = envy.asks_single and bool((seats[0] | seats[1]) & ALWAYS_ASK_DISCARD)
+    # A single candidate: asked by a build after f088816 only when a seat played the bit.
+    asked = envy.asks_single and seated
     return None if asked else next(iter(legal.values()))
+
+
+def _answer_unasked(state: ts.GameState, seats: "Seating", i: int) -> None:
+    """Play every question at the state that the build of step `i`'s seats never asked (`_unasked_answer`), with
+    its dice: the build made that move inside the step before it."""
+    while (not ts.Engine.is_terminal(state)
+           and (answer := _unasked_answer(state, seats.envy, seats.seats[i])) is not None):
+        step_checked(state, answer, context="a question the build did not ask")
+        drain_chance(state, context="the answer to a question the build did not ask")
 
 
 class StepRefused(Exception):
@@ -660,9 +688,7 @@ def replay(sub: SubmissionDict, seed: int, steps: Sequence[Step], seats: Seating
     state = start_state(seed, sub["start_position"])
     for i, st in enumerate(steps):
         seats.seat(state, i)
-        while (answer := _unasked_envy_answer(state, seats.envy, seats.seats[i])) is not None:
-            step_checked(state, answer, context="Missile Envy's question the build did not ask")
-            drain_chance(state, context="Missile Envy's exchange")
+        _answer_unasked(state, seats, i)
         if on_step is not None:
             on_step(i, st, state)
         where = describe_step(state, i, len(steps), st)
@@ -670,6 +696,9 @@ def replay(sub: SubmissionDict, seed: int, steps: Sequence[Step], seats: Seating
             play_step(state, st)
         except Exception as e:   # the engine's refusal, whatever its type: it is the finding
             raise StepRefused(f"{where}: {e}") from e
+    if steps:
+        # The build's last step may have run on through a question it did not ask, to the end of the game.
+        _answer_unasked(state, seats, len(steps) - 1)
     return state
 
 

@@ -16,10 +16,11 @@
 // Consistency (audit S-1, 2026-11-22). A hand is consistent with a recorded decision when, with it placed
 // into the decision's position (place_hand), the engine's own legal mask (generate_flat_mask_212) allows
 // the move made, and -- where the decision would not have been asked otherwise -- offers at least two
-// moves: always when the stream is auto-advanced (`auto_advanced`: the engine plays every single-choice
-// decision itself, so every recorded one had a choice), and in any stream at the three questions the
-// engine asks only when the hand allows a choice (Blockade's and Latin American Debt Crisis's discard,
-// Missile Envy's tie) unless a seat plays ALWAYS_ASK_DISCARD. The opponent's real hand is always
+// moves: when the stream is auto-advanced (`auto_advanced`: the engine plays every single-choice decision
+// itself, so every recorded one had a choice). No question is asked only when the hand allows a choice:
+// Blockade's and Latin American Debt Crisis's discard and Missile Envy's exchange, once asked only then
+// unless a seat played ALWAYS_ASK_DISCARD, are asked whatever the hand since 2026-12-14, so being asked
+// says nothing. The opponent's real hand is always
 // consistent: its moves were legal and its questions were asked. A hand inconsistent with any decision has
 // probability zero and is never a particle. The particles are drawn from the uniform prior restricted to
 // consistent hands: by rejection (exact) while that finds them, and otherwise by a stratified proposal

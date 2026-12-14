@@ -288,8 +288,11 @@ TEST(LateCardsTest, Card95_LatinAmericanDebtCrisis_USSRDoubles) {
     ts::GameState state{};
     state.countries[ts::countries::CHILE].ussr_influence = 2;
     state.countries[ts::countries::ARGENTINA].ussr_influence = 1;
-    // US has no 3+ ops card in hand
+    // US has no 3+ ops card in hand: still asked (2026-12-14), its one answer "done"
     bool done = ts::CardHandlers::trigger_event(state, ts::card_ids::LATIN_AMERICAN_DEBT_CRISIS, ts::Player::USSR);
+    ASSERT_FALSE(done);
+    ASSERT_EQ(state.ctx().decision_player, ts::Player::US);
+    done = ts::CardHandlers::handle_event_step(state, ts::MicroAction(ts::DecisionType::SELECT_CARD, 0, 0, ts::action_flags::CONFIRM_DONE));
     ASSERT_FALSE(done);
     ASSERT_EQ(state.ctx().decision_player, ts::Player::USSR);
     ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::POINT_NODE);

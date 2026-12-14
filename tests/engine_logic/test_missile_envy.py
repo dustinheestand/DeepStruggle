@@ -19,6 +19,7 @@ import ts_engine as ts
 
 from ai.eval.positions import PLAY_MODE_ACTION, PositionBuilder
 from bindings.action_encoder import ActionEncoder
+from tests.one_answer import answer_one_answer_questions
 
 MISSILE_ENVY = 49
 MARSHALL_PLAN, NUCLEAR_TEST_BAN, WE_WILL_BURY_YOU = 23, 34, 50
@@ -33,6 +34,7 @@ def _ussr_plays_missile_envy(us_hand: List[int], **kwargs: Any) -> ts.GameState:
     ).build()
     ts.Engine.step_flat(st, MISSILE_ENVY - 1)
     ts.Engine.step_flat(st, PLAY_MODE_ACTION["event"])
+    answer_one_answer_questions(st)
     return st
 
 
@@ -118,6 +120,7 @@ def test_duck_and_cover_event_does_not_trigger_when_ussr_completes_ops() -> None
     # USSR plays Missile Envy for Event
     ts.Engine.step_flat(st, MISSILE_ENVY - 1)
     ts.Engine.step_flat(st, PLAY_MODE_ACTION["event"])
+    answer_one_answer_questions(st)
 
     assert st.ctx().decision_type == ts.DecisionType.SELECT_OP_MODE
     assert st.ctx().decision_player == ts.Player.USSR
@@ -150,6 +153,7 @@ def test_forced_missile_envy_can_only_be_played_for_ops() -> None:
     # USSR plays Missile Envy for Event
     ts.Engine.step_flat(st, MISSILE_ENVY - 1)
     ts.Engine.step_flat(st, PLAY_MODE_ACTION["event"])
+    answer_one_answer_questions(st)
 
     # USSR spends Ops (Influence)
     ts.Engine.step(st, ts.MicroAction(ts.DecisionType.SELECT_OP_MODE, 0, 0, 0))

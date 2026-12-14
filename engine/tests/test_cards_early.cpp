@@ -163,8 +163,13 @@ TEST(EarlyCardsTest, Card10_Blockade_Discard3OpsCard) {
 TEST(EarlyCardsTest, Card10_Blockade_No3OpsCard) {
     ts::GameState state{};
     state.countries[ts::countries::WEST_GERMANY].us_influence = 4;
-    // US has no 3+ ops cards in hand
+    // US has no 3+ ops cards in hand: still asked (2026-12-14), its one answer "done"
     bool done = ts::CardHandlers::trigger_event(state, ts::card_ids::BLOCKADE, ts::Player::USSR);
+    ASSERT_FALSE(done);
+    ASSERT_EQ(state.ctx().decision_player, ts::Player::US);
+    ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_CARD);
+    ASSERT_EQ(state.countries[ts::countries::WEST_GERMANY].us_influence, 4);
+    done = ts::CardHandlers::handle_event_step(state, ts::MicroAction(ts::DecisionType::SELECT_CARD, 0, 0, ts::action_flags::CONFIRM_DONE));
     ASSERT_TRUE(done);
     ASSERT_EQ(state.countries[ts::countries::WEST_GERMANY].us_influence, 0); // Removed!
 }

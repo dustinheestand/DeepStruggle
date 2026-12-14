@@ -732,7 +732,13 @@ PYTHONPATH=.:build/release python tools/game_stats.py rating data/game_stats/gam
     changes of 2026-11-18 changed whether **Missile Envy**'s giver is asked: f088816 asks under
     always_ask_discard even with one candidate, and 4dd0ead ties on effective rather than printed Ops.
     For a build before them the replay answers the question that build never asked with its one legal
-    answer -- the exchange the build made at once (`EnvyRules`); 24 games of 2026-11-14..19 need it. Between d2cc85f and
+    answer -- the exchange the build made at once (`EnvyRules`); 24 games of 2026-11-14..19 need it. Since
+    2026-12-14 (owner: "Delete shortcuts") every seat is asked all three questions -- Missile Envy's giver with
+    one candidate, Blockade's and Latin American Debt Crisis's US with no 3-Ops card -- and always_ask_discard
+    is retired (a no-op; the person rules are `opp_event_gated|own_event_gated`). A build before that asked
+    them only under the bit, so a game of one whose seats lacked it gets the same treatment: the replay plays
+    the question's one answer (the exchange; "done") where that build resolved it at once
+    (`_unasked_answer`). Between d2cc85f and
     f383abd the page seated a person with whichever model last analysed it: unverifiable. A build is
     placed from its engine fingerprint: `commits_by_fingerprint` hashes every engine-changing commit
     here with `fingerprint()`'s own rule (unchanged since before the first stored game), and the

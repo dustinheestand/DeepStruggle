@@ -209,6 +209,10 @@ TEST(MidCardsTest, Card49_MissileEnvy_OpponentCardNoEvent) {
 
     // USSR triggers Missile Envy event
     ts::CardHandlers::trigger_event(state, ts::card_ids::MISSILE_ENVY, ts::Player::USSR);
+    // The giver (the US) is asked even with one highest card: its one answer is that card.
+    ASSERT_EQ(state.ctx().decision_player, ts::Player::US);
+    ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_CARD);
+    ASSERT_FALSE(ts::CardHandlers::handle_event_step(state, ts::MicroAction(ts::DecisionType::SELECT_CARD, ts::card_ids::DUCK_AND_COVER, 0, 0)));
 
     ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_OP_MODE);
     ASSERT_EQ(state.ctx().pending_op_card, ts::card_ids::DUCK_AND_COVER);
@@ -245,6 +249,10 @@ TEST(MidCardsTest, Card49_MissileEnvy_StarredOpponentCardIsDiscardedNotRemoved) 
     state.countries[ts::countries::URUGUAY].ussr_influence = 1;
 
     ts::CardHandlers::trigger_event(state, ts::card_ids::MISSILE_ENVY, ts::Player::USSR);
+    // The giver (the US) is asked even with one highest card: its one answer is that card.
+    ASSERT_EQ(state.ctx().decision_player, ts::Player::US);
+    ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_CARD);
+    ASSERT_FALSE(ts::CardHandlers::handle_event_step(state, ts::MicroAction(ts::DecisionType::SELECT_CARD, ts::card_ids::NATO, 0, 0)));
 
     ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_OP_MODE);
     ASSERT_EQ(state.ctx().pending_op_card, ts::card_ids::NATO);
@@ -335,6 +343,10 @@ TEST(MidCardsTest, Card49_MissileEnvy_SingleHighest) {
     state.card_locations[ts::card_ids::FIDEL] = ts::hand_of(ts::Player::USSR); // 2 Ops
 
     ts::CardHandlers::trigger_event(state, ts::card_ids::MISSILE_ENVY, ts::Player::US);
+    // The USSR is asked even with one highest card; its one answer is Duck and Cover.
+    ASSERT_EQ(state.ctx().decision_player, ts::Player::USSR);
+    ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_CARD);
+    ts::CardHandlers::handle_event_step(state, ts::MicroAction(ts::DecisionType::SELECT_CARD, ts::card_ids::DUCK_AND_COVER, 0, 0));
     // US took Duck and Cover (US event -> executed immediately and discarded), gave Missile Envy to USSR
     ASSERT_EQ(state.card_locations[ts::card_ids::DUCK_AND_COVER], ts::CardLocation::DISCARD_PILE);
     ASSERT_EQ(state.victory_points, 1);
@@ -426,6 +438,8 @@ TEST(MidCardsTest, Card49_MissileEnvy_GiverPurgeKeepsAStrictlyHigherCardHighest)
     ts::GameState state{};                                             // 3 -> 2 still beats 1
     missile_envy_against(state, ts::Player::USSR, {ts::card_ids::DUCK_AND_COVER, ts::card_ids::CIA_CREATED},
                          {ts::effect_bits::PURGE_US_ACTIVE});
+    ASSERT_EQ(missile_envy_offer(state), (std::vector<uint8_t>{ts::card_ids::DUCK_AND_COVER}));   // asked, one answer
+    give(state, ts::card_ids::DUCK_AND_COVER);
     ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_OP_MODE);
     ASSERT_EQ(state.ctx().pending_op_card, ts::card_ids::DUCK_AND_COVER);
     ASSERT_EQ(state.ctx().pending_ops_value, 3);
@@ -435,6 +449,8 @@ TEST(MidCardsTest, Card49_MissileEnvy_VietnamRevoltsMakesNoTie) {
     ts::GameState state{};                                             // the giver is the USSR
     missile_envy_against(state, ts::Player::US, {ts::card_ids::FIDEL, ts::card_ids::NASSER},
                          {ts::effect_bits::VIETNAM_REVOLTS_ACTIVE});
+    ASSERT_EQ(missile_envy_offer(state), (std::vector<uint8_t>{ts::card_ids::FIDEL}));   // asked, one answer
+    give(state, ts::card_ids::FIDEL);
     ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_OP_MODE);
     ASSERT_EQ(state.ctx().pending_op_card, ts::card_ids::FIDEL);
     ASSERT_EQ(state.ctx().pending_ops_value, 2);
@@ -451,6 +467,8 @@ TEST(MidCardsTest, Card49_MissileEnvy_TakerModifiersApplyToTheOpsItGets) {
     for (const Case& c : cases) {
         ts::GameState state{};
         missile_envy_against(state, c.player, {c.taken, c.other}, {c.flag});
+        ASSERT_EQ(missile_envy_offer(state), (std::vector<uint8_t>{c.taken}));   // asked, one answer
+        give(state, c.taken);
         ASSERT_EQ(state.ctx().decision_player, c.player);
         ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_OP_MODE);
         ASSERT_EQ(state.ctx().pending_op_card, c.taken);

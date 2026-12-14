@@ -193,36 +193,17 @@ bool trigger_chernobyl(GameState& state, Player p) noexcept {
 }
 
 bool trigger_latin_debt_crisis(GameState& state, Player p) noexcept {
-    // Check if US has 3+ Ops card
-    bool has_3ops = false;
-    for (uint8_t i = 1; i <= 110; ++i) {
-        // Effective Ops, as the discard itself is judged.
-        if (in_hand_of(state.card_locations[i], Player::US) && !state.card_in_play(i) &&
-            Operations::get_effective_ops(state, i, Player::US) >= 3) {
-            has_3ops = true;
-            break;
-        }
-    }
-    // Under ALWAYS_ASK_DISCARD the US is asked even with no such card, as for Blockade: going
-    // straight to the doubling told the USSR that it had none.
-    if (!has_3ops && !either_seat_plays_rule(state, obs_features::ALWAYS_ASK_DISCARD)) {
-        // USSR doubles USSR influence in 2 countries in South America
-        state.ctx().decision_player = Player::USSR;
-        state.ctx().decision_type = DecisionType::POINT_NODE;
-        state.ctx().remaining_steps = 2;
-        state.ctx().max_per_country = 1;
-        state.ctx().allow_early_stop = 1;
-        state.ctx().resolving_card = card_ids::LATIN_AMERICAN_DEBT_CRISIS;
-        return false;
-    } else {
-        // US decides whether to discard 3+ Ops card or allow USSR to double
-        state.ctx().decision_player = Player::US;
-        state.ctx().decision_type = DecisionType::SELECT_CARD;
-        state.ctx().remaining_steps = 1;
-        state.ctx().allow_early_stop = 1; // Confirm done means US chooses not to discard and allows USSR to double
-        state.ctx().resolving_card = card_ids::LATIN_AMERICAN_DEBT_CRISIS;
-        return false;
-    }
+    // The US is always asked whether to discard a card of 3+ effective Ops; "done" (its one legal answer
+    // when it holds none) lets the USSR double its Influence in two South American countries
+    // (card_dispatcher.cpp). Going straight to the doubling when it held none told the USSR so: as for
+    // Blockade, a person's rule bit from 2026-11-11, the only path since 2026-12-14 ("Delete shortcuts").
+    (void)p;
+    state.ctx().decision_player = Player::US;
+    state.ctx().decision_type = DecisionType::SELECT_CARD;
+    state.ctx().remaining_steps = 1;
+    state.ctx().allow_early_stop = 1; // Confirm done means US chooses not to discard and allows USSR to double
+    state.ctx().resolving_card = card_ids::LATIN_AMERICAN_DEBT_CRISIS;
+    return false;
 }
 
 bool trigger_tear_down_this_wall(GameState& state, Player p) noexcept {
