@@ -735,7 +735,7 @@ PYTHONPATH=.:build/release python tools/game_stats.py rating data/game_stats/gam
     answer -- the exchange the build made at once (`EnvyRules`); 24 games of 2026-11-14..19 need it. Since
     2026-12-14 (owner: "Delete shortcuts") every seat is asked all three questions -- Missile Envy's giver with
     one candidate, Blockade's and Latin American Debt Crisis's US with no 3-Ops card -- and always_ask_discard
-    is retired (a no-op; the person rules are `opp_event_gated|own_event_gated`). A build before that asked
+    is retired (a no-op; the person rules are `opp_event_gated|own_event_gated`, from ca70856). A build before that asked
     them only under the bit, so a game of one whose seats lacked it gets the same treatment: the replay plays
     the question's one answer (the exchange; "done") where that build resolved it at once
     (`_unasked_answer`). Between d2cc85f and

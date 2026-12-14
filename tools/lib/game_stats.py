@@ -339,6 +339,9 @@ class PersonRules:
 #: (`seatSides`), bindings/wasm/ts_engine_wasm.cpp (`ts_obs_features_rules`, the page's currentRules)
 #: and engine/include/ts/game_state.hpp (obs_features::RULES, PERSON_RULES).
 PERSON_RULES_HISTORY: Tuple[PersonRules, ...] = (
+    PersonRules("ca708568ac49326efa726c943991d399e438451a", OPP_EVENT_GATED | OWN_EVENT_GATED,
+                "every seat is asked Blockade's, Latin American Debt Crisis's and Missile Envy's question; "
+                "always_ask_discard retired (2026-12-14)", CURRENT_ENVY),
     PersonRules("4dd0ead4662ef62e87df711a35dbeea8b0913a22", OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD,
                 "Missile Envy's ties are the giver's highest effective Ops (2026-11-18)", _EFFECTIVE_ENVY),
     PersonRules("f08881664c9b585c9bf74944e03ccd2bf5068da9", OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD,
