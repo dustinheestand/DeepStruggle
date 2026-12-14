@@ -420,9 +420,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="With --resume: after restoring the run's state (steps, optimizer, opponent pool, RNG), load "
                              "these weights (same architecture) into the network and pi_ref -- e.g. RL continued from a soup.")
     parser.add_argument("--resume-widen", action="store_true", default=False,
-                        help="With --resume: the model's grouped input projections (--ladder-entity-proj-dim) are an "
-                             "integer multiple of the state's; widen the network, pi_ref and Adam's moments without "
-                             "changing what it plays (ai/models/grow.py) and continue.")
+                        help="With --resume: the model's grouped input projections (--ladder-entity-proj-dim) and/or "
+                             "its one-layer fusion trunk (--ladder-hidden-dim) are integer multiples of the state's; "
+                             "widen the network, pi_ref, any EMA average and Adam's moments -- every side's network "
+                             "under --ladder-side-nets -- without changing what it plays (each unit copied, its "
+                             "readers splitting the old weight exactly across the copies, asymmetrically from --seed; "
+                             "ai/models/grow.py) and continue.")
     parser.add_argument("--resume-grow-sphere", action="store_true", default=False,
                         help="With --resume (P39 arm 6): the model has a --ladder-sphere-carry-norm trunk the state "
                              "lacks; insert it at the identity (every alpha 0), so the network plays what it did, "
