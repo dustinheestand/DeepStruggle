@@ -93,7 +93,7 @@ Value display_state(const GameState& state);
 // The named-field save of a position, mid-game included (format "ts_save_v2"): scalars, RNG,
 // card locations, influence, headline owners, the die-roll record and the decision-context
 // stack. Round-trips through load_save exactly (the observation and the legal mask included).
-// Does not carry action_history or turn_aggregates, which are diagnostics no rule reads.
+// Carries the turn record (P65) when it holds anything.
 Value save(const GameState& state);
 
 // Rebuild a position from a save. Missing keys take their default and unknown keys are ignored,

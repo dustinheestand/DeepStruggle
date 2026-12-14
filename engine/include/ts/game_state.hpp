@@ -60,53 +60,45 @@ struct EventTrackRecord {
 };
 static_assert(sizeof(EventTrackRecord) == 4, "EventTrackRecord must be exactly 4 bytes");
 
-// Single Micro-Action Token in rolling history (16 bytes, 16-byte aligned)
-struct alignas(16) ActionToken {
-    Player     acting_player;        // US or USSR
-    ActionType action_type;          // Micro-action executed
-    uint8_t    card_id;              // Primary card associated with action (0 if N/A)
-    uint8_t    secondary_card_id;    // Paired card (e.g. UN Intervention paired card) (0 if N/A)
-    uint8_t    target_id;            // Target country index (255 if N/A)
-    uint8_t    ops_value;            // Effective Ops used (0..5)
-    uint8_t    die_roll;             // Die roll result (0 if no roll)
-    int8_t     us_inf_delta;         // Net US influence delta at target
-    int8_t     ussr_inf_delta;       // Net USSR influence delta at target
-    uint8_t    defcon_after;         // Global DEFCON level after action
-    uint8_t    padding[5];
+// P65 (owner, 2026-12-14, "Level 1"): one entry of the turn record -- one public engine micro-action of the current
+// turn, as the engine applied it, with the raw local facts at the time. 10 bytes, alignment 1:
+//
+//   head       bits 0-2 decision type (DecisionType 1..7); bits 3-4 who acted (0 nobody, 1 US, 2 USSR); bits 5-7
+//              the MicroAction's flags (0x20 REGION, 0x40 DEFCON_VALUE, 0x80 CONFIRM_DONE, in place)
+//   primary    MicroAction::primary_id: a card, a country, a branch, a play mode -- or, on a die (ROLL_DIE), the
+//              acting side's die
+//   secondary  MicroAction::secondary_id -- on a die the opponent's die (Summit: US die, USSR die; see turn_record.hpp)
+//   card       the card being resolved: the frame's resolving_card, else its pending_op_card (0 none)
+//   us_before / ussr_before / us_after / ussr_after
+//              both sides' influence in the entry's country just before and just after the step that applied it
+//              (exact: CountryState is uint8_t, saturating at 255); 0 with no country
+//   tail       bits 0-6 the country (0..83; 127 none); bits 7-9 DEFCON after the step (1..5); bits 10-15 VP after
+//              the step, signed (-20..20, the engine's clamp)
+struct TurnRecordEntry {
+    uint8_t head;
+    uint8_t primary;
+    uint8_t secondary;
+    uint8_t card;
+    uint8_t us_before;
+    uint8_t ussr_before;
+    uint8_t us_after;
+    uint8_t ussr_after;
+    uint8_t tail_lo;
+    uint8_t tail_hi;
 };
-static_assert(sizeof(ActionToken) == 16, "ActionToken must be exactly 16 bytes");
+static_assert(sizeof(TurnRecordEntry) == 10, "TurnRecordEntry must be exactly 10 bytes");
+static_assert(alignof(TurnRecordEntry) == 1, "TurnRecordEntry must pack without padding");
 
-// Rolling 16-step action history ring buffer
-struct ActionHistoryBuffer {
-    std::array<ActionToken, 16> ring_buffer;
-    uint8_t head_idx;                // Current insertion index (0..15)
-    uint8_t total_count;             // Cumulative actions recorded in match
-
-    inline void record(const ActionToken& token) noexcept {
-        ring_buffer[head_idx] = token;
-        head_idx = (head_idx + 1) & 15;
-        if (total_count < 255) total_count++;
-    }
+// P65: the current turn's public micro-actions, in order (ts/turn_record.hpp writes it, StateMachine::step being
+// the one writer; start_turn clears it). It replaces the action-history ring and the turn aggregates, which no
+// code read. On overflow the turn stops being recorded and `overflow` says so until the next turn's start.
+struct TurnRecord {
+    static constexpr uint8_t CAPACITY = 192;
+    std::array<TurnRecordEntry, CAPACITY> entries;
+    uint8_t count;
+    uint8_t overflow;   // 1: the turn held more than CAPACITY entries; those after the last are not recorded
 };
-
-// Aggregated operational metrics accumulated during current turn
-struct TurnAggregates {
-    // Index 0 = US, Index 1 = USSR; 6 regions (Europe, Asia, ME, Africa, CA, SA)
-    std::array<std::array<uint8_t, 6>, 2> ops_spent_by_region;
-    std::array<std::array<uint8_t, 6>, 2> coups_by_region;
-    std::array<std::array<uint8_t, 6>, 2> realignments_by_region;
-
-    std::array<uint8_t, 2> headlines_played;       // [0]=US Headline, [1]=USSR Headline
-    std::array<uint8_t, 2> space_attempts;         // Space attempts executed this turn
-
-    inline void clear() noexcept {
-        ops_spent_by_region = {};
-        coups_by_region = {};
-        realignments_by_region = {};
-        headlines_played = {};
-        space_attempts = {};
-    }
-};
+static_assert(sizeof(TurnRecord) == 192 * 10 + 2, "TurnRecord packs its entries without padding");
 
 // Influence state per country node (84 countries)
 struct alignas(2) CountryState {
@@ -503,10 +495,9 @@ struct alignas(64) GameState {
     }
 
     // -------------------------------------------------------------------------
-    // 9. Play History & Turn Aggregates
+    // 9. The turn record (P65): the current turn's public micro-actions, in order. No rule reads it.
     // -------------------------------------------------------------------------
-    ActionHistoryBuffer action_history;
-    TurnAggregates      turn_aggregates;
+    TurnRecord turn_record;
 
     // P59: each side's last completed card play, by seat_index(), and the play in progress. Read only by the
     // LAST_PLAY observation block and the display; no rule reads either, so a game is the same with or without them.
@@ -765,6 +756,19 @@ namespace obs_features {
     // slot, so only a model trained (or branched) with the bit reads it so.
     constexpr uint32_t COUP_LOSS_SLOT = 1u << 16;
     constexpr size_t BOARD_COUP_LOSES = 7;
+    // A block (owner, 2026-12-14, P65 "Level 1"; its layout is a proposal for the owner): the turn record
+    // (GameState::turn_record) from the perspective D, one row of TURN_RECORD_FIELDS floats per entry, 192 rows,
+    // then 2 floats. Per entry: present (1); who (+1 D, -1 the opponent, 0 nobody: a die or an Event's random draw);
+    // the decision type, primary, secondary, flags and card as their raw integers (the identities an encoder embeds,
+    // not scaled); the country (raw 0..83, -1 none); D's influence there before, the opponent's before, D's after,
+    // the opponent's after (each / 10, as the base's raw influence slot); DEFCON after / 5; VP after from D's side
+    // / 20. Rows past the count are 0. The 2 floats: the count / 192 and the overflow flag. Clear, nothing is
+    // appended: a seat without the bit reads exactly the floats it read before.
+    constexpr uint32_t TURN_RECORD = 1u << 17;
+    constexpr size_t TURN_RECORD_ROWS = 192;
+    constexpr size_t TURN_RECORD_FIELDS = 14;
+    constexpr size_t TURN_RECORD_WIDTH = TURN_RECORD_ROWS * TURN_RECORD_FIELDS + 2;
+    constexpr float TURN_RECORD_INFLUENCE_SCALE = 10.0f;
     constexpr std::array<std::pair<uint8_t, uint8_t>, 5> RELATIVE_EFFECT_PAIRS{{
         {6, 18},    // CONTAINMENT_ACTIVE / BREZHNEV_DOCTRINE_ACTIVE: +1 Ops this turn
         {7, 8},     // PURGE_US_ACTIVE / PURGE_USSR_ACTIVE (Red Scare/Purge): -1 Ops this turn
@@ -786,12 +790,14 @@ namespace obs_features {
     constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED;
     constexpr uint32_t ALL         = OPS_BUDGET | HEADLINE_REVEAL | OPP_EVENT_GATED | CANONICAL | PLACEMENT_LEGAL |
                                      PLACEMENT_ORDER | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD | UNCAPPED_DEFICIT |
-                                     HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT;
+                                     HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT |
+                                     TURN_RECORD;
 
     constexpr size_t OPS_BUDGET_WIDTH = 3;
 
     constexpr size_t extra_width(uint32_t features) noexcept {
-        return ((features & OPS_BUDGET) ? OPS_BUDGET_WIDTH : 0) + ((features & LAST_PLAY) ? LAST_PLAY_WIDTH : 0);
+        return ((features & OPS_BUDGET) ? OPS_BUDGET_WIDTH : 0) + ((features & LAST_PLAY) ? LAST_PLAY_WIDTH : 0) +
+               ((features & TURN_RECORD) ? TURN_RECORD_WIDTH : 0);
     }
 }
 

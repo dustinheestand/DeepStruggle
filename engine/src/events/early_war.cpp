@@ -1,4 +1,5 @@
 #include "ts/card_handlers.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/invariant.hpp"
 #include "ts/war_events.hpp"
 #include "ts/card_data.hpp"
@@ -51,6 +52,7 @@ bool trigger_five_year_plan(GameState& state, Player p) noexcept {
 
     uint32_t chosen_idx = Prng::random_index(state.rng_state, count);
     uint8_t chosen_card = ussr_cards[chosen_idx];
+    turn_record::stage_draw(Player::USSR, card_ids::FIVE_YEAR_PLAN, chosen_card);   // P65: a public random discard
 
     const auto& c_info = CardData::get_card(chosen_card);
     if (c_info.side == Player::US) {

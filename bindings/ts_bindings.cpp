@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <nanobind/ndarray.h>
+#include "ts/turn_record.hpp"
 #include "ts/observation.hpp"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
@@ -612,6 +613,26 @@ NB_MODULE(ts_engine, m) {
            nb::arg("other_delta"),
            "P59: write `player`'s last completed card play, for a position rebuilt from a record that is not driven "
            "through the plays (the human-log converter). A driven game writes it itself.")
+        // P65: the turn record (GameState::turn_record), decoded: one tuple per entry, in order.
+        .def("turn_record", [](const ts::GameState& s) {
+            nb::list out;
+            for (uint8_t i = 0; i < s.turn_record.count && i < ts::TurnRecord::CAPACITY; ++i) {
+                const ts::TurnRecordEntry& e = s.turn_record.entries[i];
+                const uint8_t c = ts::turn_record::country_of(e);
+                out.append(nb::make_tuple(
+                    static_cast<int>(ts::turn_record::decision_type_of(e)), static_cast<int>(e.primary),
+                    static_cast<int>(e.secondary), static_cast<int>(ts::turn_record::flags_of(e)),
+                    static_cast<int>(ts::turn_record::who_of(e)), static_cast<int>(e.card),
+                    c < 84 ? static_cast<int>(c) : -1, static_cast<int>(e.us_before), static_cast<int>(e.ussr_before),
+                    static_cast<int>(e.us_after), static_cast<int>(e.ussr_after),
+                    static_cast<int>(ts::turn_record::defcon_of(e)), static_cast<int>(ts::turn_record::vp_of(e))));
+            }
+            return out;
+        }, "P65: the turn's public micro-actions, in order: (decision_type, primary, secondary, flags, who (Player as "
+           "int: 1 US, -1 USSR, 0 nobody), card being resolved, country (-1 none), us_before, ussr_before, us_after, "
+           "ussr_after, DEFCON after, VP after).")
+        .def_prop_ro("turn_record_overflow", [](const ts::GameState& s) { return s.turn_record.overflow != 0; },
+                     "P65: the turn held more than TURN_RECORD_CAPACITY entries; later ones are not recorded.")
         .def_prop_ro("open_play_owner", [](const ts::GameState& s) { return s.open_play.owner; },
                      "P59: the side whose card play is in progress (NONE between plays).")
         .def("set_flag", &ts::GameState::set_flag)
@@ -692,8 +713,7 @@ NB_MODULE(ts_engine, m) {
              "influence, the headline owners, the die-roll record AND the decision-context stack "
              "(ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every "
              "position of whole games, comparing the pending decision, the legal mask and the "
-             "observation. Does NOT carry action_history or turn_aggregates, which nothing reads "
-             "for rules or for the observation; they are diagnostics.")
+             "observation -- and the turn record (P65), when it holds anything.")
         .def("to_save_json", &game_state_to_save_json,
              "The save as canonical JSON text: keys sorted, compact -- the same bytes as "
              "json.dumps(self.to_save_dict(), sort_keys=True, separators=(',', ':')). Written in "
@@ -907,8 +927,7 @@ NB_MODULE(ts_engine, m) {
           "Rebuild a position from to_save_dict output, mid-game included. Missing keys take their "
           "default, so a save written before a field existed still loads, and an unknown key is "
           "ignored, so a save from a newer build opens minus what it cannot use. Restores the "
-          "decision-context stack; does not restore action_history or turn_aggregates, which are "
-          "diagnostics that no rule and no observation reads.");
+          "decision-context stack and the turn record (P65; empty when the save has none).");
     m.def("selftest_digest", [](int games) {
               uint32_t steps = 0;
               const uint32_t d = ts::selftest::digest(games, &steps);
@@ -1877,6 +1896,12 @@ NB_MODULE(ts_engine, m) {
     m.attr("OBS_FEATURE_LAST_PLAY") = static_cast<uint32_t>(ts::obs_features::LAST_PLAY);
     m.attr("OBS_FEATURE_OWN_KNOWN") = static_cast<uint32_t>(ts::obs_features::OWN_KNOWN);
     m.attr("OBS_FEATURE_COUP_LOSS_SLOT") = static_cast<uint32_t>(ts::obs_features::COUP_LOSS_SLOT);
+    m.attr("OBS_FEATURE_TURN_RECORD") = static_cast<uint32_t>(ts::obs_features::TURN_RECORD);
+    m.attr("OBS_TURN_RECORD_WIDTH") = static_cast<int>(ts::obs_features::TURN_RECORD_WIDTH);
+    m.attr("OBS_TURN_RECORD_FIELDS") = static_cast<int>(ts::obs_features::TURN_RECORD_FIELDS);
+    m.attr("TURN_RECORD_CAPACITY") = static_cast<int>(ts::TurnRecord::CAPACITY);
+    m.def("turn_record_overflow_drops", []() { return static_cast<uint64_t>(ts::turn_record::overflow_drops.load()); },
+          "P65: entries dropped by a full turn record, process-wide (a diagnostic).");
     //: P59: the LAST_PLAY block's width and layout (ts::obs_features::LAST_PLAY_*), offsets inside the block.
     m.attr("OBS_LAST_PLAY_WIDTH") = static_cast<int>(ts::obs_features::LAST_PLAY_WIDTH);
     m.attr("OBS_LAST_PLAY_OPP_DELTA") = static_cast<int>(ts::obs_features::LAST_PLAY_OPP_DELTA);

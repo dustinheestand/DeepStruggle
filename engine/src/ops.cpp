@@ -412,13 +412,6 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
         .net_delta = static_cast<int8_t>(res.opp_inf_removed + res.player_inf_added)
     };
 
-    // Record turn aggregate
-    size_t p_idx = player_to_index(p);
-    size_t r_idx = static_cast<size_t>(c_info.region);
-    if (p_idx < 2 && r_idx < 6) {
-        state.turn_aggregates.coups_by_region[p_idx][r_idx]++;
-    }
-
     if (defcon_one_loss) {
         res.caused_defcon_suicide = true;
         resolve_defcon_one_loss(state, p);
@@ -501,13 +494,6 @@ RealignResult Operations::execute_realign(GameState& state, Player p, uint8_t co
         .success = (res.winner == p),
         .net_delta = static_cast<int8_t>(res.inf_removed)
     };
-
-    // Record turn aggregate
-    size_t p_idx = player_to_index(p);
-    size_t r_idx = static_cast<size_t>(c_info.region);
-    if (p_idx < 2 && r_idx < 6) {
-        state.turn_aggregates.realignments_by_region[p_idx][r_idx]++;
-    }
 
     return res;
 }

@@ -1,4 +1,5 @@
 #include "ts/card_handlers.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/defcon.hpp"
 #include "ts/invariant.hpp"
 #include "ts/war_events.hpp"
@@ -396,6 +397,7 @@ bool trigger_grain_sales(GameState& state, Player p) noexcept {
 
     uint32_t chosen_idx = Prng::random_index(state.rng_state, cnt);
     uint8_t chosen_card = ussr_cards[chosen_idx];
+    turn_record::stage_draw(Player::US, card_ids::GRAIN_SALES, chosen_card);   // P65: drawn, public to both
     // Drawn out of the USSR hand and shown to the US, which is a location and not a note kept
     // beside one. PEEKED_TEMP is where the engine already puts a card someone is looking at,
     // and it is what the observation reads, so the player being asked to keep or return the

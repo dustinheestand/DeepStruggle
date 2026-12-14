@@ -1,3 +1,4 @@
+#include "ts/turn_record.hpp"
 #include "ts/observation.hpp"
 #include "ts/action_mask.hpp"
 #include "ts/canonical.hpp"
@@ -552,6 +553,39 @@ size_t extract_observation_features(const GameState& state, Player perspective, 
             b[of::LAST_PLAY_THIS_TURN] = r.turn == state.turn ? 1.0f : 0.0f;
         }
         at += of::LAST_PLAY_WIDTH;
+    }
+    if (features & obs_features::TURN_RECORD) {
+        // P65: the turn's public micro-actions (GameState::turn_record), seen from the perspective.
+        namespace of = obs_features;
+        float* b = out + at;
+        std::fill(b, b + of::TURN_RECORD_WIDTH, 0.0f);
+        const TurnRecord& r = state.turn_record;
+        const Player opp = get_opponent(perspective);
+        const float sign = perspective == Player::US ? 1.0f : -1.0f;
+        for (uint8_t i = 0; i < r.count && i < of::TURN_RECORD_ROWS; ++i) {
+            const TurnRecordEntry& e = r.entries[i];
+            float* row = b + static_cast<size_t>(i) * of::TURN_RECORD_FIELDS;
+            const Player who = turn_record::who_of(e);
+            const uint8_t country = turn_record::country_of(e);
+            const bool mine_us = perspective == Player::US;
+            row[0] = 1.0f;
+            row[1] = who == perspective ? 1.0f : (who == opp ? -1.0f : 0.0f);
+            row[2] = static_cast<float>(static_cast<uint8_t>(turn_record::decision_type_of(e)));
+            row[3] = static_cast<float>(e.primary);
+            row[4] = static_cast<float>(e.secondary);
+            row[5] = static_cast<float>(turn_record::flags_of(e));
+            row[6] = static_cast<float>(e.card);
+            row[7] = country < 84 ? static_cast<float>(country) : -1.0f;
+            row[8] = static_cast<float>(mine_us ? e.us_before : e.ussr_before) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[9] = static_cast<float>(mine_us ? e.ussr_before : e.us_before) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[10] = static_cast<float>(mine_us ? e.us_after : e.ussr_after) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[11] = static_cast<float>(mine_us ? e.ussr_after : e.us_after) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[12] = static_cast<float>(turn_record::defcon_of(e)) / 5.0f;
+            row[13] = sign * static_cast<float>(turn_record::vp_of(e)) / 20.0f;
+        }
+        b[of::TURN_RECORD_ROWS * of::TURN_RECORD_FIELDS] = static_cast<float>(r.count) / of::TURN_RECORD_ROWS;
+        b[of::TURN_RECORD_ROWS * of::TURN_RECORD_FIELDS + 1] = r.overflow ? 1.0f : 0.0f;
+        at += of::TURN_RECORD_WIDTH;
     }
     if (features & obs_features::PLACEMENT_LEGAL) {
         const auto& ctx = state.ctx();
