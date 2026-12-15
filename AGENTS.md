@@ -310,6 +310,22 @@ already off the critical path: removing the step observations' transfer altogeth
 rollout (contended A/B, rollout 0.872 -> 0.856 s mean, 0.897 -> 0.860 s median), while coding them cost 0.31 ms a
 step (~0.04 s an iteration) of CPU on the critical path. The runner code getters and their bit-for-bit tests are parked,
 unmerged, on branch `train-speed-a2` @ 7c28cf2 -- do not rebuild it for speed.
+**The overlapped rollout** (B1, `--overlap-rollout`, owner 2026-12-14; `ai/training/overlap.py`): rollout k+1 is
+collected on the main thread -- by the actor, a frozen copy of the learner's weights from before update k, on its own
+high-priority CUDA stream, sampling from its own generator -- while update k runs on one persistent worker thread on
+the rollout collected during update k-1, so every update trains on data exactly one update stale (the PPO ratio against
+the stored behaviour log-probabilities; values, GAE and the afterstate / pre-deal targets from that rollout's critic).
+What the update reads from the rollout -- the buffer (copied for it), the afterstate and pre-deal rows -- and the
+`active_net` the rollout acts with are `PhaseScoped` trainer attributes, which a thread may hold its own value of; every
+other option is on an allow-list at the base recipe's value (`overlap.SAFE` and the fast host path's `REVIEWED`
+attributes) and anything else is refused. No CUDA graph is captured while both run (`graphed_forward.forbid_captures`):
+**the first attempt's intermittent "capture/reset" failures** (branch `wip/overlap-rollout`, 104d464) came from its
+second rollout buffer capturing its GAE graph (`RolloutBuffer._gae_backward_graphed`, default "global" capture mode) in
+the rollout thread while the update ran, where any sync or `cudaMalloc` of the update thread breaks the capture. The
+threaded run equals its two phases run one after the other in either order, and its rollouts equal the pre-update
+learner's own collection, bit for bit (`tests/training/test_overlap_rollout.py`; on the GPU
+`tests/training/test_overlap_rollout_gpu.py` and `tools/scripts/overlap_soak.py`, run alone). `step_flat_all` releases
+the GIL for it. Off: today's iteration bit for bit.
 Every `training_metrics.jsonl` metric is mirrored to `<run-dir>/tb` for TensorBoard
 (`.venv/bin/python -m tensorboard.main --logdir <run-dir>/tb`; `--no-tensorboard` to skip).
 How to run and rate an arm, and how to record it: `research/method/running_experiments.md`,

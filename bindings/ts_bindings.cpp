@@ -2894,7 +2894,10 @@ NB_MODULE(ts_engine, m) {
         .def("set_merged_influence_env", &VectorizedBatchRunner::set_merged_influence_env,
              nb::arg("env_index"), nb::arg("us"), nb::arg("ussr"),
              "P23 / E4.1: the same for one env; rebuilds only that env's cached mask.")
-        .def("step_flat_all", &VectorizedBatchRunner::step_flat_all, nb::arg("actions"), nb::arg("auto_advance") = false)
+        // The GIL is released while the envs step (pure C++: the arguments are converted before, the result after), so
+        // a Python thread beside the rollout -- the trainer's --overlap-rollout update -- keeps running meanwhile.
+        .def("step_flat_all", &VectorizedBatchRunner::step_flat_all, nb::arg("actions"), nb::arg("auto_advance") = false,
+             nb::call_guard<nb::gil_scoped_release>())
         .def("get_afterstate_faces", [](VectorizedBatchRunner& self) {
                  if (!self.capture_roll_faces) throw std::runtime_error("get_afterstate_faces: roll faces are off (set_capture_afterstates(on, roll_faces=True))");
                  const size_t w = self.obs_width;

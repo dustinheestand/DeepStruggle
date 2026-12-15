@@ -517,6 +517,10 @@ are cited from elsewhere; keep them.
     `ENDING_REASON_KEYS`: `20vp`, `europe_control`, `final_scoring`, `defcon1_self`,
     `defcon1_provoked`, `defcon1_headline`, `held_scoring`, `wargames`). The same values are per-env in
     `info["terminal_turns"]` / `["terminal_plies"]` / `["ending_reasons"]`.
+  - **`step_flat_all` releases the GIL** while the envs step (2026-12-14, for the trainer's `--overlap-rollout`, whose
+    update thread runs Python beside the rollout): the step is pure C++ -- the actions are converted before and the
+    results after -- so nothing changes for a single-threaded caller; one runner must still be stepped by one thread at
+    a time, and its numpy views (observations, masks) are read only between steps by that thread.
   - **The runner's cached observation and mask**: `step_flat_all` rebuilds each env it steps,
     `reset_game` the env it resets, and `set_state` nothing — whoever calls it must refresh.
     `TsVectorizedEnv` refreshes only after `_apply_start_position` actually injects a start position

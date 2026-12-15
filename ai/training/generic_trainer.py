@@ -2573,6 +2573,7 @@ def train_pipeline(
     inject_setup_only: bool = False,
     cuda_graphs: bool = True,
     fast_host_copies: bool = True,
+    overlap_rollout: bool = False,
     start_pool_frac: float = 0.0,
     start_pool_capacity: int = 512,
     start_pool_episodes: int = 600,
@@ -3179,6 +3180,7 @@ def train_pipeline(
         "inject_setup_only": bool(inject_setup_only),
         "cuda_graphs": bool(cuda_graphs),
         "fast_host_copies": bool(fast_host_copies),
+        "overlap_rollout": bool(overlap_rollout),
         # P28 step 2. lr_schedule_start None means "where this run starts", i.e. the resume point.
         "lr_schedule": str(lr_schedule),
         "lr_schedule_start": None if lr_schedule_start is None else int(lr_schedule_start),
@@ -3665,6 +3667,7 @@ def train_pipeline(
         explore=_explore,
         policy_temp1_only=bool(policy_temp1_only),
         explore_cut=bool(explore_cut),
+        overlap_rollout=bool(overlap_rollout),
         cuda_graphs=cuda_graphs,
         device=dev,
     )
