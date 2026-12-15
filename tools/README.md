@@ -488,7 +488,9 @@ gate, so a match can seat one side gated and the other not: `--models "rollout:<
 "obsbits:+leaky_stop:rollout:<ckpt>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16"`. Every rollout root counts the
 leaves it valued, those read from a side not deciding, and those of them where the gated and the leaky view part
 (`RolloutRoot.leaf_stop`, from `RolloutBatch.leaf_stop_counts`); a tournament played in one process (no `--workers`)
-prints them as `[leaf stop] ...` and records them in its JSON as `leaf_stop`.
+prints them as `[leaf stop] ...` and records them in its JSON as `leaf_stop`. A `leaf=own` root (the one above)
+reads every leaf at the mover's own decision, so its count of non-decider leaves is 0 and the two seatings play the
+same games; a `leaf=mover` root shows where they part.
 
 **From a bank of start states (P64 K1).** `--write-start-bank <bank.jsonl.gz> --models <net.pt>
 --bank-positions 2000 --base-seed <seed>` writes a bank ([`tools/lib/start_bank.py`](lib/start_bank.py)) instead

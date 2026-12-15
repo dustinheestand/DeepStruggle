@@ -1046,8 +1046,17 @@ games and the results are the earlier engine's, and the non-decider's view diffe
 4.95%), where it reads 0; with one seat in `LEAKY_STOP` (either) the games are the same. With the gate a redeal of
 72,409 decisions of R226's sampled games moves no observation of either side, in four feature sets (the turn record and
 last play included); in the leaky view it moves global 86 alone (51 times). The behaviour digest is unchanged (it
-observes no `HONEST_CONTEXT` set), so E9 keeps its digest; the searched players whose network reads `honest_context`
-played their stored games with the leak.
+observes no `HONEST_CONTEXT` set), so E9 keeps its digest.
+
+**The deployed rollout root never reads a non-decider's view.** Under `leaf=own` (`Leaf::kOwn`, every leaderboard
+root's and `rollout:<net>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16`) a playout reaching its stop plays on to the
+root mover's own next decision and is read there, from the decider's side; its root and playout rows are deciders'
+too. So such a root plays the same games gated and leaky (measured: 0 non-decider leaves of 2,052 on K1 bank
+positions and of 67,251 in six whole games of R226's root gated against leaky (8 worlds), and on the bank
+positions, picks identical), and none of the stored leaderboard games played the leak: every E9 searched player is a
+`leaf=own` root, and the E7/E8 `leaf=mover` roots and Gumbel players read networks without `HONEST_CONTEXT`. The gate
+matters where a non-decider's row is read: `leaf=mover` / `decider` roots, the tree searches, the afterstate critic,
+the belief and the evaluations.
 
 `RolloutBatch::leaf_stop_counts` (`ts.RolloutBatch.leaf_stop_counts()`, summed in `RolloutRoot.leaf_stop`, printed and
 recorded as `leaf_stop` by `tools/tournament.py`) counts, over the leaves a batch valued, those read from a side that

@@ -197,5 +197,9 @@ def test_rollout_leaves_read_the_batchs_view_and_the_count_is_where_they_part() 
         assert leaves == g.shape[0] and differ == parts.size and differ <= non_decider <= leaves
         if leaf == "mover":
             assert differ > 0
+        else:
+            # leaf=own (the deployed root's): every leaf is read at the root mover's own next decision, so no leaf is
+            # a non-decider's view and the gated and leaky batches read the same leaves.
+            assert non_decider == 0 and np.array_equal(g, lk)
         # Without HONEST_CONTEXT the slot is the same in every view: nothing parts.
         assert _batch(0, positions, leaf)[0].leaf_stop_counts()[2] == 0
