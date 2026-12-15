@@ -49,7 +49,8 @@ The script does the following:
 2. Picks the reviewer: the top rated player on the leaderboard for this engine, and the search it's rated with. It notes any networks added to GitHub's leaderboard since.
 3. For each choice, finds what the reviewer would play there, with the search it's rated with, and compares the player's whole line with it.
 4. For each coup or realignment, reads the win chance after every possible roll.
-5. Plays the player's seed from the first placement 24 times, with the reviewer on the player's side and the opponent they faced, using the workbench's search settings, on the other. If the reviewer's setup differs from the player's, it plays the same 24 again with the player's setup forced. It writes `model_game_won.html` and `model_game_lost.html`, two of those games laid out like the review, and links them from the report.
+5. Runs a self-perceived **luck audit** across every turn deal, mid-turn random card event (`Five Year Plan`, `Grain Sales`, `Terrorism`, `Ask Not` redraw, `Our Man in Tehran`), and die roll (coups, realignments, war cards, Space Race, traps, Olympic Games, Summit), summed in raw win-percentage points from the player's own side (`--no-luck` skips it; `scripts/luck_audit.py <play_by_play.json> --update-pbp` can add it to an existing review without re-running search).
+6. Plays the player's seed from the first placement 24 times, with the reviewer on the player's side and the opponent they faced, using the workbench's search settings, on the other. If the reviewer's setup differs from the player's, it plays the same 24 again with the player's setup forced. It writes `model_game_won.html` and `model_game_lost.html`, two of those games laid out like the review, and links them from the report.
 
 ### 4. Hand it over
 
@@ -57,6 +58,7 @@ Give the player the path to the HTML and a few lines:
 
 - The main pattern across the rows that hold up.
 - The largest gaps worth a second look, as what the model would have played instead, not as proven blunders.
+- The luck audit headline (own deals, card pulls, dice, and any reshuffle reveals if notable).
 - How the model did on the player's deal, and the setup comparison if there is one.
 - Anything you checked or couldn't check.
 

@@ -31,12 +31,13 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import luck_audit
 import model_games
 import ts_engine as ts
 from ai.eval.replay_critic import load_actions, verify
@@ -627,8 +628,161 @@ def games_html(g: Dict[str, Any], side: str) -> str:
     return "".join(out)
 
 
+def _fmt_signed(x: float) -> str:
+    return f"{x:+.1f}" if abs(x) >= 0.05 else "0.0"
+
+
+_ROLL_TYPE_ORDER = [
+    ("COUP", "Coups"),
+    ("WAR_EVENT", "War events"),
+    ("SPACE_RACE", "Space Race"),
+    ("REALIGNMENT", "Realignments"),
+    ("TRAP_ESCAPE", "Trap escapes"),
+    ("OLYMPIC_GAMES", "Olympic Games"),
+    ("SUMMIT", "Summit"),
+]
+
+
+def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]]) -> str:
+    """Self-perceived luck audit (cards + dice) rendered in raw win-percentage points."""
+    s = luck["summary"]
+    has_rev = bool(s.get("has_reshuffles"))
+    has_pulls = int(s.get("pull_count", 0)) > 0
+    chunk_steps = {int(c["step"]) for c in chunks}
+
+    out = [
+        "<h2 style='border:0;margin-top:12px'>Luck audit (cards and dice)</h2>"
+        f"<p class='small mute'>Self-perceived win-percentage shift from right before each random draw or die roll to right after, "
+        f"summed raw across all turns ({s['worlds']} worlds per deal/roll) from your side alone — hidden opponent cards are never read. "
+        f"Raw sums naturally weight early, close turns over already-decided turns. "
+        f"Turn deals use unbiased top-4 headline search so raw-policy headline quirks aren't counted as bad luck; "
+        f"reshuffle reveals (card-counting deduction when the deck empties) are shown separately from your own draws; "
+        f"mid-turn random pulls use follow-up search evaluated through the end of the turn. "
+        f"Self-perceived luck isn't strictly zero-sum between the two sides because each player reacts to public rolls and deals given their own hidden hand.</p>"
+    ]
+
+    # 1. Summary totals table
+    rows = [
+        f"<tr><td>Turn deals — your own hand</td><td class='n'>{_fmt_signed(s['own_deals'])}</td></tr>",
+    ]
+    if has_rev:
+        rows.append(
+            f"<tr><td>Reshuffle reveals <span class='mute small'>(opponent cards revealed when deck emptied)</span></td>"
+            f"<td class='n'>{_fmt_signed(s['reshuffle_reveals'])}</td></tr>"
+        )
+    if has_pulls:
+        rows.append(
+            f"<tr><td>Mid-turn random card events ({s['pull_count']})</td><td class='n'>{_fmt_signed(s['pulls'])}</td></tr>"
+        )
+    card_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['card_with_reveal'])})</span>" if has_rev else ""
+    rows.append(
+        f"<tr class='best'><td>Total card luck (own draws + pulls){card_note}</td><td class='n'>{_fmt_signed(s['card_own'])}</td></tr>"
+    )
+    rows.append(
+        f"<tr class='best'><td>Dice luck (all {s['dice_count']} rolls: yours {_fmt_signed(s['dice_own'])}, opponent {_fmt_signed(s['dice_opp'])})</td>"
+        f"<td class='n'>{_fmt_signed(s['dice'])}</td></tr>"
+    )
+    by_t = s.get("dice_by_type") or {}
+    for key, title in _ROLL_TYPE_ORDER:
+        if key in by_t and by_t[key]["count"] > 0:
+            rows.append(
+                f"<tr><td class='small mute' style='padding-left:20px'>— {title} ({by_t[key]['count']})</td>"
+                f"<td class='n small mute'>{_fmt_signed(by_t[key]['luck'])}</td></tr>"
+            )
+    comb_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['combined_with_reveal'])})</span>" if has_rev else ""
+    rows.append(
+        f"<tr class='you'><td><b>Combined luck (own cards + dice)</b>{comb_note}</td><td class='n'><b>{_fmt_signed(s['combined_own'])}</b></td></tr>"
+    )
+    out.append(
+        "<table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
+        + "".join(rows)
+        + "</table>"
+    )
+
+    # 2. Turn-by-turn breakdown
+    t_head = "<tr><th>Turn</th><th class='n'>Own deal</th>"
+    if has_rev:
+        t_head += "<th class='n'>Reshuffle reveal</th>"
+    if has_pulls:
+        t_head += "<th class='n'>Card pulls</th>"
+    t_head += "<th class='n'>Dice</th><th class='n'>Turn total</th></tr>"
+    t_rows = []
+    for row in luck["by_turn"]:
+        t = row["turn"]
+        cells = f"<td><a href='#t{t}'>T{t}</a></td><td class='n'>{_fmt_signed(row['own_deal'])}</td>"
+        if has_rev:
+            rev_txt = _fmt_signed(row["reshuffle_reveal"]) if row.get("reshuffle") else "—"
+            cells += f"<td class='n'>{rev_txt}</td>"
+        if has_pulls:
+            p_txt = _fmt_signed(row["pulls"]) if any(p["turn"] == t for p in luck["pulls"]) else "—"
+            cells += f"<td class='n'>{p_txt}</td>"
+        tot = row["total_with_reveal"] if has_rev else row["total_own"]
+        cells += f"<td class='n'>{_fmt_signed(row['dice'])}</td><td class='n'><b>{_fmt_signed(tot)}</b></td>"
+        t_rows.append(f"<tr>{cells}</tr>")
+    out.append(f"<table style='max-width:720px'>{t_head}{''.join(t_rows)}</table>")
+
+    # 3. Biggest individual swings (|luck| >= 1.5, up to 15)
+    swings: List[Dict[str, Any]] = []
+    for d in luck["deals"]:
+        if abs(d["own_luck"]) >= 1.5:
+            desc = f"Turn {d['turn']} deal (own hand)"
+            if d.get("reshuffle") and abs(d["reveal_luck"]) >= 0.5:
+                desc += f" · reshuffle reveal {_fmt_signed(d['reveal_luck'])}"
+            ob = d.get("own_before", d["before"])
+            oa = d.get("own_after", ob + d["own_luck"])
+            swings.append(dict(href=f"#t{d['turn']}", when=f"T{d['turn']} deal", desc=desc,
+                               before=ob, after=oa, luck=d["own_luck"]))
+    for p in luck["pulls"]:
+        if abs(p["luck"]) >= 1.0:
+            href = f"#s{p['step']}" if p["step"] in chunk_steps else f"#t{p['turn']}"
+            desc = f"{p['event']} → {p['outcome']}"
+            if abs(p.get("reveal_luck", 0.0)) >= 0.5:
+                desc += f" (pull {_fmt_signed(p['pull_luck'])}, hand reveal {_fmt_signed(p['reveal_luck'])})"
+            ar_lbl = "HL" if p["ar"] == 0 else f"AR{p['ar']}"
+            when = f"T{p['turn']} {ar_lbl}"
+            swings.append(dict(href=href, when=when, desc=desc, before=p["before"], after=p["after"], luck=p["luck"]))
+    for r in luck["dice"]:
+        if abs(r["luck"]) >= 1.5:
+            href = f"#s{r['step']}" if r["step"] in chunk_steps else f"#t{r['turn']}"
+            r1, r2 = r["actual_roll"]
+            roll_txt = f"{r1}/{r2}" if r2 else str(r1)
+            rt = r["roll_type"]
+            if rt == "COUP":
+                desc = f"{r['roller']} coup {r['label']} (rolled {roll_txt})"
+            elif rt == "REALIGNMENT":
+                desc = f"{r['roller']} realign {r['label']} (rolled {roll_txt})"
+            elif rt == "TRAP_ESCAPE":
+                desc = f"{r['roller']} {r['label']} escape (rolled {roll_txt})"
+            elif rt in ("OLYMPIC_GAMES", "SUMMIT"):
+                desc = f"{r['label']} (rolled {roll_txt})"
+            else:
+                desc = f"{r['roller']} {r['label']} (rolled {roll_txt})"
+            ar_lbl = "HL" if r["ar"] == 0 else f"AR{r['ar']}"
+            when = f"T{r['turn']} {ar_lbl}"
+            swings.append(dict(href=href, when=when, desc=desc, before=r["before"], after=r["after"], luck=r["luck"]))
+
+    swings.sort(key=lambda x: -abs(x["luck"]))
+    if swings:
+        s_rows = []
+        for sw in swings[:15]:
+            s_rows.append(
+                f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
+                f"<td>{html.escape(sw['desc'])}</td>"
+                f"<td class='n'>{sw['before']:.1f}% → {sw['after']:.1f}%</td>"
+                f"<td class='n'><b>{_fmt_signed(sw['luck'])}</b></td></tr>"
+            )
+        out.append(
+            "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
+            "<table><tr><th>When</th><th>Event</th><th class='n'>Win %</th><th class='n'>Luck</th></tr>"
+            + "".join(s_rows)
+            + "</table>"
+        )
+    return "".join(out)
+
+
 def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], reviewer: Dict[str, Any], worlds: str,
-           games: Optional[Dict[str, Any]] = None, intro: Optional[Tuple[str, str]] = None) -> str:
+           games: Optional[Dict[str, Any]] = None, intro: Optional[Tuple[str, str]] = None,
+           luck: Optional[Dict[str, Any]] = None) -> str:
     """The review page; with `intro` (title, paragraph) a model game's page instead, without the review's notes."""
     side = data["side"]
     chunks = [dict(c) for c in data["chunks"]]
@@ -678,6 +832,8 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
                    "[...tb.rows].sort((a,b)=>parseFloat(b.dataset[k])-parseFloat(a.dataset[k])).forEach(r=>tb.appendChild(r));"
                    "hs.forEach(x=>{const on=x===h;x.classList.toggle('active',on);"
                    "x.textContent=x.textContent.replace(/ ▾$/,'')+(on?' ▾':'');});}));})();</script>")
+    if luck and not intro:
+        out.append(luck_html(luck, side, chunks))
 
     # The opponent's headline is asked first but hidden until both are chosen, so it's shown second,
     # unless the human holds the Space Race's box 4 and really did see it first.
@@ -693,7 +849,7 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
     for c in chunks:
         if c["turn"] != turn:
             turn = c["turn"]
-            out.append(f"<h2>Turn {turn}</h2>")
+            out.append(f"<h2 id='t{turn}'>Turn {turn}</h2>")
             if c.get("board_start"):
                 out.append(board_html(c["board_start"], side))
         out.append(chunk_html(c, cards, side))
@@ -812,6 +968,8 @@ def main() -> None:
     ap.add_argument("--no-setup-check", action="store_true", help="skip the model games with the player's setup forced")
     ap.add_argument("--opponent", help="load_agent spec for the opponent in the model games, when the game file doesn't name it")
     ap.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="processes for the model games")
+    ap.add_argument("--no-luck", action="store_true", help="skip the luck audit (cards and dice)")
+    ap.add_argument("--luck-worlds", type=int, default=luck_audit.DEFAULT_LUCK_WORLDS, help="worlds per deal/roll in the luck audit")
     ap.add_argument("--rerender", action="store_true", help="re-render play_by_play.html from an existing play_by_play.json without re-running search")
     a = ap.parse_args()
     if not os.path.exists("rules/cards.json") or not os.path.exists("tools/game_stats.py"):
@@ -829,7 +987,7 @@ def main() -> None:
         json.dump(doc, open(src, "w"), indent=0, default=str)
         worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
         out_html = src.with_suffix(".html")
-        out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games")))
+        out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games"), luck=doc.get("luck")))
         print(f"REPORT {out_html}")
         return
 
@@ -854,11 +1012,16 @@ def main() -> None:
     cards = {int(c["id"]): c for c in (cl if isinstance(cl, list) else cl.values())}
     t0 = time.time()
     inference = reviewer.get("inference") or {}
-    data = play_by_play(meta, a, model, cards, play=inference if inference.get("kind") == "rollout" else DEFAULT_PLAY)
+    play_cfg = inference if inference.get("kind") == "rollout" else DEFAULT_PLAY
+    only = {int(x) for x in a.turns.split(",")} if a.turns else None
+    data = play_by_play(meta, a, model, cards, play=play_cfg)
+    luck = None if a.no_luck else luck_audit.run_luck_audit(
+        meta["replay"], meta["side"], model, cards, online=a.online, worlds=a.luck_worlds, play=play_cfg, only_turns=only
+    )
     games = play_model_games(meta, a, reviewer, cards, rd) if a.model_games > 0 else None
-    json.dump(dict(meta=meta, reviewer=reviewer, data=data, games=games), open(rd / "play_by_play.json", "w"), indent=0, default=str)
+    json.dump(dict(meta=meta, reviewer=reviewer, data=data, luck=luck, games=games), open(rd / "play_by_play.json", "w"), indent=0, default=str)
     worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
-    (rd / "play_by_play.html").write_text(render(data, meta, cards, reviewer, worlds, games=games))
+    (rd / "play_by_play.html").write_text(render(data, meta, cards, reviewer, worlds, games=games, luck=luck))
     print(f"done in {time.time() - t0:.0f}s\nREPORT {rd / 'play_by_play.html'}")
 
 

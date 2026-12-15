@@ -8,6 +8,7 @@ These are the things that are easy to get wrong. Each one was a real mistake or 
 - Which network reviews, and how far to trust it
 - Reading a row of the report
 - Dice tables
+- Luck audit (cards and dice)
 - Model games on the player's seed
 - Twilight Struggle facts to check, not recall
 - What the workbench's labels mean
@@ -80,7 +81,19 @@ For each coup or realignment the player chose, the table shows the win chance af
 - The average over rolls should match the line's win chance to within about a point. If not, something is wrong.
 - This is the reviewer's estimate alone, so trust differences between rolls more than exact values.
 - A big spread means the outcome really hinged on the die. To judge a choice, compare the average with other lines, not the roll that happened.
-- War cards and space rolls aren't included.
+- War cards and space rolls aren't included in the per-move tables (they *are* included in the Luck audit).
+
+## Luck audit (cards and dice)
+
+The luck audit sums each random event's raw win-percentage shift (`after − before`) across the whole game from the human's own side of the table, without ever reading the opponent's hidden hand.
+
+- **Why raw percentage points (not scaled):** unlike move-quality gaps (where a late mistake still matters for learning), luck is measured by outcome impact — a lucky draw at 1% → 2% shouldn't outweigh a Turn 1 Iran coup or Turn 2 hand. Raw sums naturally weight close, early turns over decided ones.
+- **Turn deals (unbiased headline search):** Turns 2–10 compare random legal deals against the actual dealt hand using top-4 headline search on both sides (unbiased split-sample on random deals so there is no winner's-curse inflation). Without root headline search, a raw-policy headline blunder gets miscounted as bad deal luck.
+- **Reshuffle reveals separated:** when the draw deck empties mid-deal, the engine marks the opponent's pre-reshuffle cards as `KNOWN` (perfect card counting). The audit splits out `own deal` luck (with newly reshuffle-revealed opponent cards hidden) from `reshuffle reveal` luck (the extra shift from deducing the opponent's hand), since human players don't always track every unseen card on the spot.
+- **Mid-turn random card events:** automatically detects every player step that consumes engine randomness (`Five Year Plan`, `Grain Sales to Soviets`, `Terrorism`, `Ask Not` redraw, `Our Man in Tehran` peek). When a pull lands on an immediate follow-up decision (such as `CIA Created`'s 1-op or `Grain Sales`'s keep/return), it runs general whole-line follow-up search evaluated through the end of the turn so raw-policy blunders right after a pull are never blamed on card luck. When a pull also reveals the opponent's hand (e.g. `CIA Created`), it splits pure pull luck from hand-reveal news.
+- **All die rolls:** covers every roll by both players (coups, realignments, war cards, Space Race, trap escapes, Olympic Games excluding rerolled ties, and Summit). Late in a turn when the opponent has 0 action rounds left (and isn't trapped in Bear Trap / Quagmire), worlds that deal the opponent an impossible held scoring card are excluded so artificial turn-cleanup losses don't inflate win chances.
+- **Why USSR and US luck aren't exact negatives:** each player sees only their own hand. On deals, both players can simultaneously draw cards aligned with their own side (both positive) or each other's nasty events (both negative). Even on public die rolls, players holding different hidden hands (e.g. scoring cards or painful opponent events) react with different sensitivities — so both sides can even have slightly negative self-perceived dice luck on the same turn.
+- **Same network limits apply:** all values come from the single reviewer's rollouts with uniform random unseen opponent hands (no inference from prior plays in the turn).
 
 ## Model games on the player's seed
 
