@@ -17,6 +17,7 @@ import ts_engine as ts
 from ai.eval.positions import PLAY_MODE_ACTION, PositionBuilder
 from ai.rewards.reward_calculator import ENDING_FAMILY
 from bindings.ts_env import _classify_ending, credits_defcon_blunder
+from tests.one_answer import answer_one_answer_questions
 
 MISSILE_ENVY = 49
 WE_WILL_BURY_YOU = 50      # USSR, 4 Ops: DEFCON -1
@@ -55,6 +56,7 @@ def _headline(us: List[int], ussr: List[int], defcon: int) -> ts.GameState:
     for _ in range(2):
         p = state.ctx().decision_player
         ts.Engine.step_flat(state, (us[0] if p == ts.Player.US else ussr[0]) - 1)
+    answer_one_answer_questions(state)
     return state
 
 
@@ -104,12 +106,13 @@ def test_the_taken_cards_own_event_firing_is_a_headline_ending() -> None:
     the USSR's highest card and a US one, so it fires for the US and takes DEFCON to 1."""
     state = _headline([MISSILE_ENVY, CIA_CREATED], [WE_WILL_BURY_YOU, DUCK_AND_COVER, ROMANIAN_ABDICATION], defcon=3)
     _over_by_defcon(state, ts.Player.US)
-    # What the final state holds: the Event ended without a decision, so the headline machinery ran on to stage 3 and
-    # cleared the two resolving cards; the loser's own headline still names Missile Envy.
-    assert int(state.headline_stage) == 3
-    assert int(state.headline_first_card) == 0 and int(state.headline_second_card) == 0
+    # What the final state holds: the USSR is asked which card to give even with one (2026-12-14), and the game ends in
+    # that answer's step, inside the second headline -- stage 2, both resolving cards named, the question's frame
+    # finished; the loser's own headline still names Missile Envy.
+    assert int(state.headline_stage) == 2
+    assert int(state.headline_first_card) == WE_WILL_BURY_YOU and int(state.headline_second_card) == MISSILE_ENVY
     assert int(state.headline_us_card) == MISSILE_ENVY and state.phasing_player == ts.Player.US
-    assert int(state.ctx().resolving_card) == MISSILE_ENVY and int(state.ctx().pending_op_card) == 0
+    assert int(state.ctx().resolving_card) == 0 and int(state.ctx().pending_op_card) == 0
     _labelled_headline(state)
 
 
@@ -124,6 +127,7 @@ def test_a_coup_with_the_taken_cards_ops_is_a_headline_ending_too() -> None:
     for _ in range(2):
         p = state.ctx().decision_player
         ts.Engine.step_flat(state, (MISSILE_ENVY if p == ts.Player.US else WE_WILL_BURY_YOU) - 1)
+    answer_one_answer_questions(state)
     assert state.ctx().decision_type == ts.DecisionType.SELECT_OP_MODE
     assert int(state.ctx().pending_op_card) == COMECON
     coup_mode = [i for i in _legal(state)
@@ -170,6 +174,7 @@ def test_an_action_round_missile_envy_death_keeps_its_label() -> None:
                             opponent_hand=[DUCK_AND_COVER, ROMANIAN_ABDICATION]).build()
     ts.Engine.step_flat(state, MISSILE_ENVY - 1)
     ts.Engine.step_flat(state, PLAY_MODE_ACTION["event"])
+    answer_one_answer_questions(state)
     assert state.current_phase == ts.Phase.GAME_OVER and int(state.defcon) == 1
     assert int(state.action_round) >= 1
     assert not state.has_flag(ts.EffectBits.DEFCON_SUICIDE_PROVOKED)

@@ -705,7 +705,8 @@ has one action sequence. The helpers are `ts/canonical.hpp`.
   400M. `PLACEMENT_ORDER` (bit 8, 2026-11-08) keeps slot 19 as access and marks only the countries the run's order
   blocks now as 0.5 (0 no access, 1 access), while a floor is in force and not released. Both edit a base slot at no
   width, so only a model trained with the bit reads them so.
-* **A person plays none of them** (`obs_features::PERSON_RULES` for the page's current rules: ENG-9's bit and §22's).
+* **A person plays none of them** (`obs_features::PERSON_RULES` for the page's current rules: ENG-9's bit and §22's
+  `OWN_EVENT_GATED`).
 
 Tests: `CanonicalPlacement.*` in `engine/tests/test_canonical_placement.cpp` -- every setup board reached
 by exactly one sequence, exhaustively, for both orders; and on Ops plays and covered event runs from 120
@@ -714,9 +715,9 @@ orders. `tests/bindings/test_canonical_placement.py`.
 
 ## 22. A person's rules: events that would do nothing, and discards that tell (owner 2026-11-11)
 
-Two **rule bits** of no width, in `obs_features::RULES` and `PERSON_RULES` (a person plays them; no
-training name, so no network does). Unseated, both are the rule from before them, and the behaviour
-digest is unchanged (E8's, as on `main`).
+A **rule bit** of no width, in `obs_features::RULES` and `PERSON_RULES` (a person plays it; no training
+name, so no network does), and a retired one whose rule every seat now plays. Unseated, `OWN_EVENT_GATED`
+is the rule from before it.
 
 * **`OWN_EVENT_GATED`** (bit 9): a seat's own or neutral card offers its Event only where
   `CardHandlers::event_has_effect` says something would happen. That already covered Our Man in Tehran and
@@ -724,14 +725,25 @@ digest is unchanged (E8's, as on `main`).
   **Wargames** (only at DEFCON 2), whose Events are nothing but their "If ...". Played anyway (a headline),
   such a card did not occur, so a starred one is discarded rather than removed (`relocate_played_card`).
   Without the bit both cases return true, as before: offered, nothing happens, removed.
-* **`ALWAYS_ASK_DISCARD`** (bit 10): Blockade and Latin American Debt Crisis ask the US even when it holds no
-  card of 3+ effective Ops; its one legal answer is then CONFIRM_DONE. Resolving at once told the USSR the
-  US hand held no such card, which at a table nobody learns. Read on **either** seat
-  (`either_seat_plays_rule`): it guards the USSR's ignorance as much as it asks the US, so a person on either
-  side of a game against a network gets it. The same bit asks **Missile Envy**'s giver even when only one
-  non-scoring card has the highest Ops (2026-11-18): exchanging at once told the Missile Envy player there was
-  no tie. The giver gets the `SELECT_CARD` a tie gets, its one legal answer that card (no "done"). With
-  auto-advance the game is the same as without the bit (the forced answer is taken), one micro-step longer.
+* **Discards that tell: always asked** (bit 10, `ALWAYS_ASK_DISCARD`, retired 2026-12-14). Blockade and Latin
+  American Debt Crisis ask the US whether to discard a card of 3+ effective Ops even when it holds none; its one
+  legal answer is then CONFIRM_DONE (West Germany cleared; the USSR's doubling). Resolving at once told the USSR
+  the US hand held no such card, which at a table nobody learns. Missile Envy's giver is asked even when only one
+  non-scoring card has the highest Ops: the `SELECT_CARD` a tie gets, its one legal answer that card (no "done");
+  exchanging at once told the Missile Envy player there was no tie. From 2026-11-11 (Missile Envy 2026-11-18) this
+  was a rule bit a person played, read on either seat; since 2026-12-14 (owner: "Delete shortcuts") the automatic
+  branches are gone and every seat is asked (`trigger_blockade`, `trigger_latin_debt_crisis`,
+  `trigger_missile_envy`; the answers are `CardHandlers::handle_event_step`'s). With auto-advance the game is the
+  same as on the old automatic path, one forced micro-step longer, except two context slots the asked path leaves
+  set, which the observation reads while the taken card resolves: Missile Envy's question frame stays under the
+  taken card's Event (card 49's ACTIVE_CARD slot "suspended", observation.cpp's chain), and `remaining_steps` 1
+  survives into the `SELECT_OP_MODE` of an opponent's card taken for its Ops (global REMAINING_STEPS 1/7). Under the
+  automatic path those slots differed with whether the giver had a tie, so they told the Missile Envy player what
+  the question now hides; asked always, they are uniform. The bit stays reserved and is never reused: it is outside
+  `RULES` and `PERSON_RULES`, still accepted by `seat_obs_features` (in `ALL`) as a no-op so records of builds that
+  seated it replay, and read by nothing. Records of builds that did not ask are answered by the replay
+  (`tools/lib/game_stats.py` `_unasked_answer`); the belief sampler no longer reads "asked, so the hand allowed a
+  choice" off these questions (bindings/AGENTS.md).
 
 The page also has a display-only hook here: `StateMachine::pause_between_headlines` (thread-local, off
 except inside the wasm `ts_first_headline_json`) stops a copy of the game between the two headlines, so the
@@ -740,7 +752,8 @@ headline's last frame in place, so `ts_first_headline_json` sets it to `Decision
 display state -- which builds the legal masks, and on a spent `POINT_NODE` reported a false "POINT_NODE with no
 legal target" anomaly with the whole state (2026-12-02).
 
-Tests: `OwnEventGated*`, `AlwaysAskDiscard*` (Blockade, Latin American Debt Crisis, Missile Envy) in `engine/tests/test_bugs_regression.cpp`.
+Tests: `OwnEventGated*`, `BlockadeAsksWithNothingToDiscard`, `LatinAmericanDebtCrisisAsksWithNothingToDiscard`,
+`MissileEnvyAsksWithOneCandidate` in `engine/tests/test_bugs_regression.cpp`.
 
 ## 23. Star Wars may not take UN Intervention in a headline (2026-11-18)
 

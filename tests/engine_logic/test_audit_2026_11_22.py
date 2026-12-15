@@ -10,6 +10,8 @@ from typing import Callable, List
 import numpy as np
 import ts_engine as ts
 
+from tests.one_answer import answer_one_answer_questions
+
 E = ts.Engine
 L = ts.CardLocation
 P = ts.Player
@@ -198,7 +200,11 @@ def test_e6_the_debt_crisis_never_counts_itself_as_the_discard() -> None:
         step(s, CARD + ladc - 1)
         step(s, mode)
         advance_to(s, lambda s: s.ctx().resolving_card == ladc, 12)
-        # No 3-Ops card but the one being played: straight to the USSR's doubling, no US prompt.
+        # No 3-Ops card but the one being played: the US is asked (2026-12-14), "done" its one answer, and then the
+        # USSR doubles.
+        assert s.ctx().decision_player == P.US and s.ctx().decision_type == DT.SELECT_CARD, mode
+        assert mask(s) == [DONE], mode
+        step(s, DONE)
         assert s.ctx().decision_player == P.USSR and s.ctx().decision_type == DT.POINT_NODE, mode
 
 
@@ -378,6 +384,7 @@ def _missile_envy_hands_over(player: ts.Player, given: str, seed: int, containme
         s.set_flag(ts.EffectBits.CONTAINMENT_ACTIVE)   # +1 to US cards: Missile Envy is a 3-Ops discard
     step(s, CARD + ME - 1)
     step(s, EVENT_FIRST)
+    answer_one_answer_questions(s)   # the giver hands over its one card
     assert ts.in_hand_of(s.get_card_location(card(given)), player) or \
         s.get_card_location(card(given)) in (L.DISCARD_PILE, L.REMOVED_FROM_GAME)
     return s
@@ -399,6 +406,7 @@ def test_v1_terrorism_discards_the_missile_envy_just_handed_over() -> None:
         set_hand(s, P.USSR, [card("Terrorism")])
         step(s, CARD + ME - 1)
         step(s, EVENT_FIRST)
+        answer_one_answer_questions(s)
         assert s.get_card_location(ME) == L.DISCARD_PILE, k
 
 

@@ -100,8 +100,9 @@ are cited from elsewhere; keep them.
     record `us_obs_features` / `ussr_obs_features`, which `WarmupDataset` seats (absent: 0). The wasm
     build exports `ts_seat_obs_features`, `ts_seat_rules` and `ts_obs_features_rules`, the rules a
     person plays: `OBS_FEATURES_PERSON_RULES`, every rule bit but the canonical orders
-    (`OBS_FEATURE_OPP_EVENT_GATED`, and `OBS_FEATURE_OWN_EVENT_GATED` / `OBS_FEATURE_ALWAYS_ASK_DISCARD`,
-    a person's rules with no training name, [`engine/AGENTS.md`](../engine/AGENTS.md) §22).
+    (`OBS_FEATURE_OPP_EVENT_GATED`, and `OBS_FEATURE_OWN_EVENT_GATED`, a person's rule with no training name,
+    [`engine/AGENTS.md`](../engine/AGENTS.md) §22). `OBS_FEATURE_ALWAYS_ASK_DISCARD` (bit 10) is retired
+    (2026-12-14: every seat is asked its questions) and kept reserved: accepted by `seat_obs_features`, a no-op.
     `OBS_FEATURE_UNCAPPED_DEFICIT` (bit 11), `OBS_FEATURE_HONEST_CONTEXT` (bit 12) and `OBS_FEATURE_RELATIVE_EFFECTS`
     (bit 13, with `OBS_RELATIVE_EFFECT_PAIRS`, `OBS_RELATIVE_ATTEMPT_BITS`, `OBS_GLOBAL_EFFECT_BITS`), all 2026-11-26,
     are observation bits of no width, not rules: base board slots 24-25 without their cap; the decision-context slots
@@ -448,12 +449,11 @@ are cited from elsewhere; keep them.
   position, the engine's legal mask allows the move, and -- where the decision would not have been asked
   otherwise -- offers two moves or more: at every decision when the stream is auto-advanced
   (`auto_advanced`, the tournament's `auto_advance` through `new_games(auto_advance)`: a trapped discard
-  then shows the hand held another eligible card), and in any stream at Blockade's / Latin American Debt
-  Crisis's discard and Missile Envy's tie unless a seat plays `ALWAYS_ASK_DISCARD` (engine/AGENTS.md
-  §22). The real hand always is consistent; the information the engine gives by *not* asking (Blockade
-  resolved at once, Missile Envy exchanged at once, in a stream without `ALWAYS_ASK_DISCARD`) is not used --
-  a lost conditioning, not a wrong one. The sampler (belief.cpp `draw`) targets the uniform prior restricted
-  to consistent hands: rejection from the prior first (exact; its first round is the old uniform draw, so
+  then shows the hand held another eligible card). No question is asked only when the hand allows a choice:
+  Blockade's / Latin American Debt Crisis's discard and Missile Envy's exchange, asked so unless a seat
+  played `ALWAYS_ASK_DISCARD` until 2026-12-14, are asked whatever the hand since (engine/AGENTS.md §22), and
+  the sampler no longer weighs them as choices. The real hand always is consistent. The sampler (belief.cpp
+  `draw`) targets the uniform prior restricted to consistent hands: rejection from the prior first (exact; its first round is the old uniform draw, so
   beliefs where every prior hand was consistent are unchanged), and where that cannot fill the particles a
   stratified proposal -- count vectors over scoring / 1 / 2 / 3 / 4+ effective Ops at the most rejecting
   decision, each weighed by its prior mass times its tried consistent fraction plus a floor, so every hand
