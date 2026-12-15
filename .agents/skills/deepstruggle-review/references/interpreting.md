@@ -64,8 +64,9 @@ Each world deals the opponent a random hand, ignoring what they chose to play ea
 ## Reading a row of the report
 
 - **Win chance** is the reviewer's search value of that line, from the player's side. It's an opinion, measured precisely, and not the player's real odds.
-- **"vs the model's choice"** is each line against the line the model would play. Under about 0.5 points is noise. A candidate it passed over can read a point or two higher; that's not a hidden better move.
-- **Gaps overlap.** Don't add them. A lost position has less left to lose, so late gaps shrink even when the mistake is just as bad.
+- **"vs model"** is each line against the line the model would play, in raw win-percentage points (outcome impact). Under about 0.5 points is noise. A candidate it passed over can read a point or two higher; that's not a hidden better move.
+- **"50%-eq" / Scaled** is the log-odds gap (`25 × (logit(best) − logit(you))`, clamped to `0.5%–99.5%`), normalized so it equals raw percentage points near `50%` and lifts mistakes made when far ahead or behind (e.g. `4.2% → 10.5%` is `6.2` raw but `24.3` scaled). Small raw gaps (`< 0.5` or `< 2 × SE`) are not flagged at the top so boundary noise near `0%`/`100%` doesn't dominate.
+- **Gaps overlap.** Don't add them. Raw gaps shrink in lopsided positions because less equity remains; use the scaled column to judge move quality late in the game, and raw gap to judge impact on the outcome.
 - **Falls in win chance aren't mistakes.** They include dice, the deal and the opponent's play.
 - **Repeated alternatives are one decision.** If the model would play one card many times, the player is re-making one choice. Say so instead of listing a dozen mistakes.
 - **Check the repeated card's safety yourself.** A dangerous card can be best at some points and terrible at others. Look at the board for what changed.

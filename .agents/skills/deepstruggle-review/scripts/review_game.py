@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import os
 import pathlib
 import re
@@ -50,8 +51,37 @@ HF = "https://huggingface.co/mihaild/deepstruggle/resolve/main/"
 REGIONS = [("Europe", ts.Region.EUROPE), ("Asia", ts.Region.ASIA), ("Middle East", ts.Region.MIDDLE_EAST),
            ("Africa", ts.Region.AFRICA), ("Central America", ts.Region.CENTRAL_AMERICA),
            ("South America", ts.Region.SOUTH_AMERICA)]
-TIE = 0.5       # win-percentage points: below this, two lines are the same choice as far as this can tell
-BIG_GAP = 3.0   # gaps at least this big are listed at the top of the report
+TIE = 0.5          # win-percentage points: below this, two lines are the same choice as far as this can tell
+BIG_GAP = 3.0      # raw gaps at least this big are listed at the top of the report
+BIG_SCALED = 6.0   # score-adjusted (50%-eq log-odds) gaps at least this big (when >= TIE and >= 2*SE) are listed too
+LOGIT_CLAMP = 0.005  # clamp [0.5%, 99.5%] so log-odds stays finite near 0% and 100%
+
+
+def logit_diff(a_pct: float, b_pct: float) -> float:
+    """Log-odds difference (a - b) scaled by 25 so it equals raw percentage points near 50%."""
+    pa = max(LOGIT_CLAMP, min(1.0 - LOGIT_CLAMP, a_pct / 100.0))
+    pb = max(LOGIT_CLAMP, min(1.0 - LOGIT_CLAMP, b_pct / 100.0))
+    return 25.0 * (math.log(pa / (1.0 - pa)) - math.log(pb / (1.0 - pb)))
+
+
+def scaled_gap(e: Dict[str, Any]) -> float:
+    """Score-adjusted gap (50%-equivalent log-odds points); falls back for older JSON files."""
+    if "scaled_gap" in e and e["scaled_gap"] is not None:
+        return float(e["scaled_gap"])
+    return max(0.0, logit_diff(float(e["best_win"]), float(e["you_win"])))
+
+
+def is_big(e: Dict[str, Any]) -> bool:
+    """Worth flagging at the top of the report: big raw gap, or big score-adjusted gap clear of noise."""
+    gap = float(e["gap"])
+    if gap >= BIG_GAP:
+        return True
+    if gap < TIE:
+        return False
+    se = e["options"][0].get("se") if e.get("options") else None
+    if se is not None and se > 0 and gap < 2.0 * float(se):
+        return False
+    return scaled_gap(e) >= BIG_SCALED
 
 
 def fail(msg: str) -> None:
@@ -357,11 +387,12 @@ def evaluate(search: TurnSearch, start: ts.GameState, actions: List[int], cards:
     best = rows[0]
     you = next(r for r in rows if r["is_human"])
     gap = max(0.0, best["win"] - you["win"])
+    sgap = max(0.0, logit_diff(best["win"], you["win"]))
     for r in rows:
         r.pop("key", None)
         r.pop("line", None)
         r["targets"] = list(r["targets"])
-    return dict(options=rows, you_win=you["win"], best_win=best["win"], gap=gap, penult=human.penult, last=human.last)
+    return dict(options=rows, you_win=you["win"], best_win=best["win"], gap=gap, scaled_gap=sgap, penult=human.penult, last=human.last)
 
 
 def dice_table(search: TurnSearch, penult: ts.GameState, last: int, seed: int) -> Optional[Dict[str, Any]]:
@@ -474,6 +505,7 @@ th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;f
 .hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:#fff}.c.USSR{border-color:#e3b4b1;color:#8e1d17}.c.US{border-color:#b4c9ea;color:#174a96}.c.scoring{background:#fff4d6;border-color:#d8b45a;color:#6d5310}.c.used{outline:2px solid #223}
 tr.you td{background:#f3f4f9}tr.best td:first-child{font-weight:600}tr.real td{background:#f3f4f9;font-weight:600}
 .small{font-size:12px}.delta{color:var(--mute);font-size:12.5px}
+th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:#223;text-decoration:underline}
 """
 
 
@@ -520,9 +552,11 @@ def options_html(e: Dict[str, Any]) -> str:
         who = [w for w, on in (("the model plays this", r["model"]), ("you", r["is_human"])) if on]
         tag = f' <span class="mute small">← {" and ".join(who)}</span>' if who else ""
         diff = "" if r["model"] else f"{r['win'] - top:+.1f}"
-        rows.append(f'<tr class="{cls}"><td>{name}{tag}</td><td class="n">{r["win"]:.1f}%</td><td class="n">{diff}</td></tr>')
+        sdiff = "" if r["model"] else f"{logit_diff(r['win'], top):+.1f}"
+        rows.append(f'<tr class="{cls}"><td>{name}{tag}</td><td class="n">{r["win"]:.1f}%</td><td class="n">{diff}</td><td class="n">{sdiff}</td></tr>')
     return ('<table><tr><th>Line (the model\'s candidates, each finished its way, and yours)</th><th class="n">Win chance</th>'
-            '<th class="n">vs the model\'s choice</th></tr>' + "".join(rows) + "</table>")
+            '<th class="n">vs model</th><th class="n" title="Log-odds difference scaled by 25 so it matches percentage points near 50%">50%-eq</th></tr>'
+            + "".join(rows) + "</table>")
 
 
 def dice_html(o: Dict[str, Any], chunk: Dict[str, Any]) -> str:
@@ -597,7 +631,7 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
            games: Optional[Dict[str, Any]] = None, intro: Optional[Tuple[str, str]] = None) -> str:
     """The review page; with `intro` (title, paragraph) a model game's page instead, without the review's notes."""
     side = data["side"]
-    chunks = data["chunks"]
+    chunks = [dict(c) for c in data["chunks"]]
     out = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"]
     res = meta.get("result") or {}
     result = f"{res.get('winner', '?')} won, turn {res.get('end_turn', res.get('turn', '?'))}: {res.get('reason', '')}" if isinstance(res, dict) else str(res)
@@ -614,22 +648,36 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
                f"The model's choice is what it would play in your seat with the search it's rated with: it plays out its network's top {play_k(reviewer)} moves "
                f"and leaves its first instinct only when the playouts clearly favour another. The other rows are those candidates, each finished the model's way, "
                f"and every row is then valued on the same fresh worlds, so a candidate it passed over can read a little higher than its choice. "
-               f"Differences under about {TIE:g} points are noise. <b>This is one model's opinion: trust which line it prefers more than the size of the gap, and don't read its win chances as your real odds, especially early in the game.</b> "
+               f"Differences under about {TIE:g} points are noise. <b>50%-eq</b> scales gaps by log-odds (25 × Δlogit, clamped to 0.5%–99.5%): it equals raw percentage points near 50% and lifts mistakes made when far ahead or behind; small raw gaps under {TIE:g} or within 2 SE aren't flagged so boundary noise doesn't dominate. "
+               f"<b>This is one model's opinion: trust which line it prefers more than the size of the gap, and don't read its win chances as your real odds, especially early in the game.</b> "
                f"It deals the opponent random hands, so it doesn't infer anything from what they chose to play. {html.escape(meta['integrity'][0].upper() + meta['integrity'][1:])}.</p>")
     if games:
         out.append(games_html(games, side))
 
-    big = sorted((c for c in chunks if c.get("eval") and c["eval"]["gap"] >= BIG_GAP), key=lambda c: -c["eval"]["gap"])
+    big = sorted((c for c in chunks if c.get("eval") and is_big(c["eval"])),
+                 key=lambda c: (-scaled_gap(c["eval"]), -c["eval"]["gap"]))
     if big:
-        out.append(f"<h2 style='border:0;margin-top:12px'>Where the model disagreed by {BIG_GAP:g}+ points</h2>"
-                   "<table><tr><th>When</th><th>You</th><th>Model plays</th><th class='n'>Gap</th></tr>")
+        out.append(f"<h2 style='border:0;margin-top:12px'>Where the model disagreed ({BIG_GAP:g}+ raw or {BIG_SCALED:g}+ scaled)</h2>"
+                   "<table id='disagreements'><thead><tr><th>When</th><th>You</th><th>Model plays</th><th class='n'>Win %</th>"
+                   "<th class='n sort-th' data-sort='raw' title='Sort by raw win-percentage gap'>Raw gap</th>"
+                   "<th class='n sort-th active' data-sort='scaled' title='Sort by 50%-equivalent log-odds gap'>Scaled (50%-eq) ▾</th></tr></thead><tbody>")
         for c in big:
             e = c["eval"]
+            sc = scaled_gap(e)
             best = e["options"][0]
             you = next(r for r in e["options"] if r["is_human"])
-            out.append(f"<tr><td><a href='#s{c['step']}'>T{c['turn']} {ar_name(c)}</a></td><td>{html.escape(label(you['card'], you['text']))}</td>"
-                       f"<td>{html.escape(label(best['card'], best['text']))}</td><td class='n'>{e['gap']:.1f}</td></tr>")
-        out.append("</table>")
+            out.append(f"<tr data-raw='{e['gap']:.6f}' data-scaled='{sc:.6f}'>"
+                       f"<td><a href='#s{c['step']}'>T{c['turn']} {ar_name(c)}</a></td><td>{html.escape(label(you['card'], you['text']))}</td>"
+                       f"<td>{html.escape(label(best['card'], best['text']))}</td>"
+                       f"<td class='n'>{e['you_win']:.1f}% → {e['best_win']:.1f}%</td>"
+                       f"<td class='n'>{e['gap']:.1f}</td><td class='n'>{sc:.1f}</td></tr>")
+        out.append("</tbody></table>"
+                   "<script>(function(){const t=document.getElementById('disagreements');if(!t)return;"
+                   "const hs=t.querySelectorAll('th.sort-th'),tb=t.tBodies[0];"
+                   "hs.forEach(h=>h.addEventListener('click',()=>{const k=h.dataset.sort;"
+                   "[...tb.rows].sort((a,b)=>parseFloat(b.dataset[k])-parseFloat(a.dataset[k])).forEach(r=>tb.appendChild(r));"
+                   "hs.forEach(x=>{const on=x===h;x.classList.toggle('active',on);"
+                   "x.textContent=x.textContent.replace(/ ▾$/,'')+(on?' ▾':'');});}));})();</script>")
 
     # The opponent's headline is asked first but hidden until both are chosen, so it's shown second,
     # unless the human holds the Space Race's box 4 and really did see it first.
@@ -677,18 +725,21 @@ def chunk_html(c: Dict[str, Any], cards: Dict[int, Any], side: str) -> str:
         return f'<div class="ar opp"><span class="{"u" if c["player"] == "US" else "r"}">{c["player"]}</span> {ar_name(c)}: {title}{extra}</div>'
     e = c.get("eval")
     pills = ""
+    big_row = bool(e and is_big(e))
     if e:
         pills += f'<span class="pill">{e["you_win"]:.1f}%</span>'
-        if e["gap"] >= BIG_GAP:
-            pills += f'<span class="pill warn">model\'s choice +{e["gap"]:.1f}</span>'
+        sc = scaled_gap(e)
+        sc_note = f" ({sc:.1f} scaled)" if abs(sc - e["gap"]) >= 0.5 else ""
+        if big_row:
+            pills += f'<span class="pill warn">model\'s choice +{e["gap"]:.1f}{sc_note}</span>'
         elif e["gap"] >= TIE:
-            pills += f'<span class="pill">model\'s choice +{e["gap"]:.1f}</span>'
+            pills += f'<span class="pill">model\'s choice +{e["gap"]:.1f}{sc_note}</span>'
         else:
             pills += '<span class="pill ok">matches the model</span>'
     response = " (during the opponent's round)" if c["phasing"] != side and c["phase"] != "HEADLINE" else ""
     used = act.get("card_id")
     hand = "".join(card_chip(x, cards, used) for x in c.get("hand", []))
-    parts = [f'<div class="ar{" big" if e and e["gap"] >= BIG_GAP else ""}" id="s{c["step"]}"><div class="head"><b>{ar_name(c)}{response}</b>{pills}'
+    parts = [f'<div class="ar{" big" if big_row else ""}" id="s{c["step"]}"><div class="head"><b>{ar_name(c)}{response}</b>{pills}'
              f'<span class="mute small">VP {c["before"]["vp"]:+d} · DEFCON {c["before"]["defcon"]}</span></div>']
     if hand:
         parts.append(f'<div class="hand">{hand}</div>')
@@ -761,9 +812,26 @@ def main() -> None:
     ap.add_argument("--no-setup-check", action="store_true", help="skip the model games with the player's setup forced")
     ap.add_argument("--opponent", help="load_agent spec for the opponent in the model games, when the game file doesn't name it")
     ap.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="processes for the model games")
+    ap.add_argument("--rerender", action="store_true", help="re-render play_by_play.html from an existing play_by_play.json without re-running search")
     a = ap.parse_args()
     if not os.path.exists("rules/cards.json") or not os.path.exists("tools/game_stats.py"):
         fail("run this from the root of a DeepStruggle checkout")
+
+    if a.rerender:
+        src = pathlib.Path(a.game)
+        doc = json.load(open(src))
+        cl = json.load(open("rules/cards.json"))
+        cl = cl["cards"] if isinstance(cl, dict) and "cards" in cl else cl
+        cards = {int(c["id"]): c for c in (cl if isinstance(cl, list) else cl.values())}
+        for c in doc["data"]["chunks"]:
+            if c.get("eval"):
+                c["eval"]["scaled_gap"] = scaled_gap(c["eval"])
+        json.dump(doc, open(src, "w"), indent=0, default=str)
+        worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
+        out_html = src.with_suffix(".html")
+        out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games")))
+        print(f"REPORT {out_html}")
+        return
 
     meta = prepare(a)
     rd = pathlib.Path("reviews") / meta["id"]
