@@ -1,5 +1,6 @@
 #include "ts/state_machine.hpp"
 #include "ts/last_play.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/invariant.hpp"
 #include "ts/map_data.hpp"
 #include "ts/card_data.hpp"
@@ -209,6 +210,7 @@ void StateMachine::init_new_game(GameState& state, uint64_t seed) noexcept {
 
 void StateMachine::start_turn(GameState& state) noexcept {
     if (state.current_phase == Phase::GAME_OVER) return;
+    turn_record::clear(state);   // P65: the record holds the turn's public micro-actions
 
     // Reset decision context cleanly for the new turn
     state.ctx() = DecisionContext{};
@@ -815,7 +817,6 @@ void StateMachine::finish_end_turn(GameState& state) noexcept {
 
     // Phase H: Advance Turn
     state.persistent_effects &= ~effect_bits::TURN_CLEANUP_MASK;
-    state.turn_aggregates.clear();
 
     state.turn++;
     state.action_round = 0;
@@ -942,6 +943,107 @@ bool StateMachine::step(GameState& state, const MicroAction& action) noexcept {
     return step(state, action, nullptr);
 }
 
+namespace {
+
+// P65: what the turn record needs of the state before a step (ts/turn_record.hpp): the decision answered, the
+// headline cards already chosen, and both sides' influence in the country the step points at.
+struct RecordPre {
+    Phase phase;
+    uint8_t turn;
+    uint8_t headline_stage;
+    uint8_t headline_us_card;
+    uint8_t headline_ussr_card;
+    Player decider;
+    DecisionType decision_type;
+    uint8_t card;          // the frame's resolving_card, else its pending_op_card
+    RollType pending_roll;
+    uint8_t country;       // turn_record::NO_COUNTRY: none
+    uint8_t us_before;
+    uint8_t ussr_before;
+};
+
+RecordPre record_pre(const GameState& s, const MicroAction& a) noexcept {
+    const DecisionContext& c = s.ctx();
+    RecordPre r{};
+    r.phase = s.current_phase;
+    r.turn = s.turn;
+    r.headline_stage = s.headline_stage;
+    r.headline_us_card = s.headline_us_card;
+    r.headline_ussr_card = s.headline_ussr_card;
+    r.decider = c.decision_player;
+    r.decision_type = c.decision_type;
+    r.card = c.resolving_card != 0 ? c.resolving_card : c.pending_op_card;
+    r.pending_roll = c.pending_roll;
+    r.country = turn_record::NO_COUNTRY;
+    const bool chance = c.decision_player == Player::NONE && c.decision_type == DecisionType::ROLL_DIE;
+    if (!chance && c.decision_type == DecisionType::POINT_NODE && a.decision_type == DecisionType::POINT_NODE &&
+        a.primary_id < 84) {
+        r.country = a.primary_id;
+    } else if (chance && c.roll_target < 84 &&
+               (c.pending_roll == RollType::COUP || c.pending_roll == RollType::REALIGNMENT ||
+                c.pending_roll == RollType::WAR_EVENT)) {
+        r.country = c.roll_target;   // the result lands here, on the die
+    }
+    if (r.country < 84) {
+        r.us_before = s.countries[r.country].us_influence;
+        r.ussr_before = s.countries[r.country].ussr_influence;
+    }
+    return r;
+}
+
+// The die a chance step rolled, in the forced-die form that replays it (StateMachine::step_impl's ROLL_DIE):
+// the acting side's die, then the opponent's -- the Summit's US die then the USSR's, the Olympic Games' sponsor's
+// raw die then the opponent's, as their handlers read a forced pair.
+MicroAction rolled_die(const GameState& post) noexcept {
+    const DieRollRecord& r = post.last_roll;
+    MicroAction ma{DecisionType::ROLL_DIE, r.roll1, r.roll2, 0};
+    if (r.type == RollType::REALIGNMENT && r.roller == Player::USSR) {   // the record holds the US die first
+        ma.primary_id = r.roll2;
+        ma.secondary_id = r.roll1;
+    }
+    return ma;
+}
+
+// Write the step just applied (turn_record.hpp says what is written and what is not).
+void record_step(GameState& post, const MicroAction& action, const RecordPre& pre) noexcept {
+    turn_record::Staged& staged = turn_record::staged;
+    const bool chance = pre.decider == Player::NONE && pre.decision_type == DecisionType::ROLL_DIE;
+    // The setup is not a turn; a step that ended the turn (the cleanup, the Eagle/Bear Landed discard) has
+    // cleared the record for the next one inside it.
+    if (pre.phase == Phase::SETUP || post.turn != pre.turn || (chance && pre.pending_roll == RollType::TURN_CLEANUP)) {
+        staged.n = 0;
+        return;
+    }
+    const bool headline_choice = pre.phase == Phase::HEADLINE && pre.headline_stage == 0 &&
+                                 pre.decision_type == DecisionType::SELECT_CARD && pre.card == 0 &&
+                                 action.decision_type == DecisionType::SELECT_CARD;
+    if (headline_choice) {
+        // Nothing until both are chosen; then both, the first chooser's first, written at the reveal.
+        const bool revealed = !(post.current_phase == Phase::HEADLINE && post.headline_stage == 0);
+        if (revealed) {
+            const Player first = get_opponent(pre.decider);
+            const uint8_t first_card = first == Player::US ? pre.headline_us_card : pre.headline_ussr_card;
+            const MicroAction first_ma{DecisionType::SELECT_CARD, first_card, 0, 0};
+            turn_record::append(post, turn_record::make(first_ma, first, 0, turn_record::NO_COUNTRY, 0, 0, post));
+            turn_record::append(post, turn_record::make(action, pre.decider, 0, turn_record::NO_COUNTRY, 0, 0, post));
+        }
+    } else if (chance) {
+        turn_record::append(post, turn_record::make(rolled_die(post), post.last_roll.roller, pre.card, pre.country,
+                                                    pre.us_before, pre.ussr_before, post));
+    } else {
+        turn_record::append(post, turn_record::make(action, pre.decider, pre.card, pre.country, pre.us_before,
+                                                    pre.ussr_before, post));
+    }
+    for (uint8_t i = 0; i < staged.n; ++i) {
+        const turn_record::Draw& d = staged.draws[i];
+        const MicroAction ma{DecisionType::SELECT_CARD, d.card, 0, 0};
+        turn_record::append(post, turn_record::make(ma, d.who, d.resolving, turn_record::NO_COUNTRY, 0, 0, post));
+    }
+    staged.n = 0;
+}
+
+}  // namespace
+
 // P43 (ts/canonical.hpp): a placement in a covered run moves the run's floor to the country placed,
 // in the placing seat's order. Written only for a seat playing a canonical bit, so a game without one
 // never touches the fields; anything else that happens in the frame clears a floor it left. The step
@@ -962,7 +1064,13 @@ bool StateMachine::step(GameState& state, const MicroAction& action, const uint8
         if (targets != 1) return false;
         order = 0;
     }
-    if (!step_impl(state, action, legal)) return false;
+    const RecordPre record = record_pre(state, action);
+    turn_record::staged.n = 0;
+    if (!step_impl(state, action, legal)) {
+        turn_record::staged.n = 0;
+        return false;
+    }
+    record_step(state, action, record);
     // A Missile Envy obligation lives exactly as long as the card is in its holder's hand. Any
     // card that takes it out ends it -- discarded by Five Year Plan, Terrorism, Blockade, Latin
     // American Debt Crisis, Aldrich Ames, Ask Not or a trap, or drawn by Grain Sales (owner's

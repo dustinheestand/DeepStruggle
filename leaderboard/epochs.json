@@ -190,6 +190,16 @@
           "mcts": "cbaa2a2a48518f226720a671fb5d6772b545d64c2dd335b2b1171e66ad4cc24a"
         },
         "why": "Two rules fixes (engine/AGENTS.md section 6, item 9; owner 2026-12-02): Missile Envy with nothing to take (the opponent's hand empty, or only scoring cards) still goes to the opponent, who owes it on their next action round -- it used to stay in the player's hand, playable as an Event every round; and the China Card is not offered when the scoring cards held need every action round left, where playing it lost the game at the turn's end. Every section moves, because the seeded random games reach both paths. In human play they are rare: of the 300 ts-replayer games only replay 154 differs (the US plays the China Card at turn 10 AR7 holding South America Scoring), and it is dropped from the corpus (tools/lib/corpus_paths.py DROPPED_REPLAYS, owner 2026-12-02). Kept in E9 as a minor fix (owner, 2026-12-02); the E9 records played before it are kept."
+      },
+      {
+        "behaviour": {
+          "version": 3,
+          "runner": "cec90609e3c7bf3ca56cb0cbb9dbba210ac4fbfeedf0f9a27bdb2dd431b9f7a0",
+          "state": "cdc57b668416a80e118b5fd01b91446b0253d97c9fbc4df409437c241cc27908",
+          "rollout": "dfc1f37c7d8ec265810e0b677819d201e1eec3014bf03485b80ba9ed0a354f6b",
+          "mcts": "cbaa2a2a48518f226720a671fb5d6772b545d64c2dd335b2b1171e66ad4cc24a"
+        },
+        "why": "Shortcuts deleted (engine/AGENTS.md section 22, owner 2026-12-14: \"Delete shortcuts\"): Blockade and Latin American Debt Crisis ask the US even with no 3-Ops card, and Missile Envy asks its giver even with one candidate, for every seat (always_ask_discard retired). With auto-advance the forced answer is the old automatic move, one micro-step longer, and the game is the same except two context slots the asked path leaves set while the taken card resolves -- card 49's ACTIVE_CARD slot 'suspended' and REMAINING_STEPS 1/7 at the following SELECT_OP_MODE -- which under the shortcut differed with whether the giver had a tie (a leak to the Missile Envy player, now closed). Seed-matched greedy self-play, 2,000 seeds each: the base network's SWA 30,320-30,400M parts in 295 games and R226's 38,320-38,400M in 285, every one first on one of those two slots; 3 and 6 results differ. Runner, state and rollout move. Kept in E9 as a minor fix (owner's standing rule); E9 records played before it are kept."
       }
     ]
   }

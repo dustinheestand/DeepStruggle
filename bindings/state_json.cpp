@@ -7,6 +7,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "ts/turn_record.hpp"
 #include "ts/action_mask.hpp"
 #include "ts/card_data.hpp"
 #include "ts/card_handlers.hpp"
@@ -901,6 +902,23 @@ Value save(const GameState& state) {
         d.set("open_play", std::move(o));
     }
 
+    // P65: the turn record, only once it holds something, so a save of a position without one is unchanged: each
+    // entry its 9 bytes (TurnRecordEntry's layout), in order, and the overflow flag. A save without it loads with
+    // an empty record.
+    if (state.turn_record.count != 0 || state.turn_record.overflow != 0) {
+        Value tr = Value::object();
+        Value entries = Value::array();
+        for (uint8_t i = 0; i < state.turn_record.count && i < TurnRecord::CAPACITY; ++i) {
+            const TurnRecordEntry& e = state.turn_record.entries[i];
+            Value row = Value::array();
+            for (uint8_t b : e.bytes) row.push(I(b));
+            entries.push(std::move(row));
+        }
+        tr.set("entries", std::move(entries));
+        tr.set("overflow", I(state.turn_record.overflow));
+        d.set("turn_record", std::move(tr));
+    }
+
     // The decision state machine. Without it the restored state points at a different decision
     // than the saved one, and every legal action and every observation differs.
     Value frames = Value::array();
@@ -1049,6 +1067,15 @@ bool check_ranges(const GameState& s, std::string* error) {
         s.open_play.next_headline_card > 110 ||
         static_cast<int>(s.open_play.use) > static_cast<int>(PlayUse::PENDING_OPS)) {
         return fail("open_play out of range");
+    }
+    for (uint8_t i = 0; i < s.turn_record.count; ++i) {
+        const turn_record::Fields f = turn_record::decode(s.turn_record.entries[i]);
+        const uint8_t who = (s.turn_record.entries[i].bytes[0] >> 3) & 0x3;
+        if (f.decision_type == DecisionType::NONE || who == 3 || f.card > 110 ||
+            (f.country > 83 && f.country != turn_record::NO_COUNTRY) || f.defcon < 1 || f.defcon > 5 || f.vp < -20 ||
+            f.vp > 20) {
+            return fail("turn_record[" + std::to_string(i) + "] out of range");
+        }
     }
     for (size_t i = 0; i <= 110; ++i) {
         if (static_cast<int>(s.card_locations[i]) > static_cast<int>(CardLocation::HEADLINE_COMMITTED)) {
@@ -1219,6 +1246,37 @@ bool load_save(const Value& d, GameState& out, std::string* error) {
     }
 
     const Value* frames = nullptr;
+    // P65: absent in a save made before the turn record, or of a position whose record is empty.
+    s.turn_record = TurnRecord{};
+    if (const Value* tr = d.find("turn_record")) {
+        if (!tr->is_object()) {
+            if (error) *error = "'turn_record' is not an object";
+            return false;
+        }
+        const Value* entries = nullptr;
+        if (!list_of(*tr, "entries", &entries, error)) return false;
+        if (entries) {
+            if (entries->items().size() > TurnRecord::CAPACITY) {
+                if (error) *error = "'turn_record' holds more entries than its capacity";
+                return false;
+            }
+            for (const Value& row : entries->items()) {
+                if (!row.is_array() || row.items().size() != sizeof(TurnRecordEntry)) {
+                    if (error) *error = "a 'turn_record' entry is not 9 bytes";
+                    return false;
+                }
+                TurnRecordEntry& e = s.turn_record.entries[s.turn_record.count++];
+                for (size_t k = 0; k < sizeof(TurnRecordEntry); ++k) {
+                    if (!element<uint8_t>(row.items()[k], &e.bytes[k])) {
+                        if (error) *error = "bad byte in a 'turn_record' entry";
+                        return false;
+                    }
+                }
+            }
+        }
+        s.turn_record.overflow = get<uint8_t>(*tr, "overflow", 0) != 0 ? 1 : 0;
+    }
+
     if (!list_of(d, "ctx_stack", &frames, error)) return false;
     if (frames) {
         const auto& items = frames->items();

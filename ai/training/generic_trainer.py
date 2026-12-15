@@ -2242,8 +2242,9 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
 #: (P43): every placement run placed in non-decreasing country rank, most important first or last, one action
 #: sequence per board (at most one of the two).
 #: The bit of each feature a network can be trained with, read from the engine (ts.OBS_FEATURE_<NAME>) rather than
-#: kept as a second copy of engine/include/ts/game_state.hpp's numbers. own_event_gated and always_ask_discard are
-#: rule bits a person plays and no network does, so they have no training name.
+#: kept as a second copy of engine/include/ts/game_state.hpp's numbers. own_event_gated is a rule bit a person
+#: plays and no network does, and always_ask_discard is retired (2026-12-14: every seat is asked), so neither has a
+#: training name.
 OBS_FEATURE_BITS: Dict[str, int] = {
     name: int(getattr(ts, f"OBS_FEATURE_{name.upper()}"))
     for name in ("ops_budget", "headline_reveal", "opp_event_gated", "canonical_first", "canonical_last",

@@ -124,6 +124,17 @@ def test_the_split_is_exact_in_storage_and_the_copies_differ() -> None:
             assert torch.equal(r_new[:, 48:], r_old[:, 24:])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU: the device a resume loads to")
+def test_a_state_on_the_gpu_widens_exactly_as_on_the_cpu() -> None:
+    """A resume loads the state to the trainer's device before widening it; the split's draws come from a CPU
+    generator, so the GPU state must split exactly as the CPU one (probe (b), 2026-12-15, failed on the mixed devices).
+    GPU-gated, like the host-copy tests: run on the GPU as acceptance for a change to grow.py."""
+    sd = _trained(16, 24, side_nets=True).state_dict()
+    cpu = widen_state_dict(sd, 2, 2, seed=45)
+    gpu = widen_state_dict({n: t.cuda() for n, t in sd.items()}, 2, 2, seed=45)
+    assert all(torch.equal(cpu[n], gpu[n].cpu()) for n in cpu)
+
+
 def test_every_reader_of_the_trunk_is_split() -> None:
     """A tensor whose second dimension is the trunk width, outside the trunk itself, is one of TRUNK_READERS'."""
     old = _net(16, 24, side_nets=True, **ALL_HEADS).state_dict()

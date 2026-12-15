@@ -56,17 +56,6 @@ double uniform01(uint64_t& rng) noexcept {
     return static_cast<double>(Prng::next_u64(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
-// The three questions the engine asks only when the hand gives the asked a choice (unless a seat plays
-// ALWAYS_ASK_DISCARD): Blockade's and Latin American Debt Crisis's 3-Ops discard (else resolved at once) and
-// Missile Envy's tie (else exchanged at once). Asked, the hand then allowed two answers or more.
-bool asked_only_with_choice(const GameState& s) noexcept {
-    const auto& c = s.ctx();
-    if (c.decision_type != DecisionType::SELECT_CARD) return false;
-    if (c.resolving_card != card_ids::BLOCKADE && c.resolving_card != card_ids::LATIN_AMERICAN_DEBT_CRISIS &&
-        c.resolving_card != card_ids::MISSILE_ENVY) return false;
-    return !either_seat_plays_rule(s, obs_features::ALWAYS_ASK_DISCARD);
-}
-
 template <class F>
 void for_each_index(int64_t n, F body) {
 #ifndef __EMSCRIPTEN__
@@ -470,7 +459,10 @@ std::vector<bool> Tracker::prepare(const std::vector<size_t>& games, const std::
             std::array<uint8_t, 110> left{};
             if (!left_since(d, me, now, left)) continue;
             // Legality binds on every decision on the record; the likelihood only on the kinds asked for.
-            cons.push_back(Constraint{i, left, auto_advanced_ || asked_only_with_choice(d.state)});
+            // Blockade's and Latin American Debt Crisis's discard and Missile Envy's exchange are asked whatever
+            // the hand (2026-12-14), so being asked them says nothing about it: only an auto-advanced stream
+            // shows that a recorded decision had a choice.
+            cons.push_back(Constraint{i, left, auto_advanced_});
             if (!all_decisions_ && t != DecisionType::SELECT_CARD && t != DecisionType::SELECT_PLAY_MODE) continue;
             job.decisions.push_back(i);
             job.lefts.push_back(left);

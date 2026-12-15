@@ -60,53 +60,38 @@ struct EventTrackRecord {
 };
 static_assert(sizeof(EventTrackRecord) == 4, "EventTrackRecord must be exactly 4 bytes");
 
-// Single Micro-Action Token in rolling history (16 bytes, 16-byte aligned)
-struct alignas(16) ActionToken {
-    Player     acting_player;        // US or USSR
-    ActionType action_type;          // Micro-action executed
-    uint8_t    card_id;              // Primary card associated with action (0 if N/A)
-    uint8_t    secondary_card_id;    // Paired card (e.g. UN Intervention paired card) (0 if N/A)
-    uint8_t    target_id;            // Target country index (255 if N/A)
-    uint8_t    ops_value;            // Effective Ops used (0..5)
-    uint8_t    die_roll;             // Die roll result (0 if no roll)
-    int8_t     us_inf_delta;         // Net US influence delta at target
-    int8_t     ussr_inf_delta;       // Net USSR influence delta at target
-    uint8_t    defcon_after;         // Global DEFCON level after action
-    uint8_t    padding[5];
+// P65 (owner, 2026-12-14, "Level 1"): one entry of the turn record -- one public engine micro-action of the current
+// turn, as the engine applied it, with the raw local facts at the time. 9 bytes, alignment 1 (owner: 9 bytes, the
+// freed 192 kept as headroom). Byte 0, `head`: bits 0-2 the decision type (DecisionType 1..7), bits 3-4 who acted
+// (0 nobody, 1 US, 2 USSR), bits 5-7 the MicroAction's flags in place (0x20 REGION, 0x40 DEFCON_VALUE, 0x80
+// CONFIRM_DONE). Bytes 1-8, a little-endian 64-bit field (ts/turn_record.hpp packs and unpacks it):
+//   bits  0-7   primary_id: a card, a country, a branch, a play mode -- on a die (ROLL_DIE) the acting side's die
+//   bits  8-10  secondary_id: on a die the opponent's (Summit: the USSR's); 0 on every other decision, and stored
+//               capped at 7 (the engine reads it only on a die, 0..6)
+//   bits 11-17  the card being resolved: the frame's resolving_card, else its pending_op_card (0 none)
+//   bits 18-45  both sides' influence in the entry's country just before and just after the step, US before, USSR
+//               before, US after, USSR after, 7 bits each, capped at 127 (INFLUENCE_CAP in turn_record.hpp; a test and
+//               ts_fuzz fail if any influence reaches it, so the cap is never met silently); 0 with no country
+//   bits 46-52  the country (0..83; 127 none)
+//   bits 53-55  DEFCON after the step (1..5)
+//   bits 56-61  VP after the step, signed (-20..20, the engine's clamp)
+//   bits 62-63  unused
+struct TurnRecordEntry {
+    uint8_t bytes[9];
 };
-static_assert(sizeof(ActionToken) == 16, "ActionToken must be exactly 16 bytes");
+static_assert(sizeof(TurnRecordEntry) == 9, "TurnRecordEntry must be exactly 9 bytes");
+static_assert(alignof(TurnRecordEntry) == 1, "TurnRecordEntry must pack without padding");
 
-// Rolling 16-step action history ring buffer
-struct ActionHistoryBuffer {
-    std::array<ActionToken, 16> ring_buffer;
-    uint8_t head_idx;                // Current insertion index (0..15)
-    uint8_t total_count;             // Cumulative actions recorded in match
-
-    inline void record(const ActionToken& token) noexcept {
-        ring_buffer[head_idx] = token;
-        head_idx = (head_idx + 1) & 15;
-        if (total_count < 255) total_count++;
-    }
+// P65: the current turn's public micro-actions, in order (ts/turn_record.hpp writes it, StateMachine::step being
+// the one writer; start_turn clears it). It replaces the action-history ring and the turn aggregates, which no
+// code read. On overflow the turn stops being recorded and `overflow` says so until the next turn's start.
+struct TurnRecord {
+    static constexpr uint8_t CAPACITY = 192;
+    std::array<TurnRecordEntry, CAPACITY> entries;
+    uint8_t count;
+    uint8_t overflow;   // 1: the turn held more than CAPACITY entries; those after the last are not recorded
 };
-
-// Aggregated operational metrics accumulated during current turn
-struct TurnAggregates {
-    // Index 0 = US, Index 1 = USSR; 6 regions (Europe, Asia, ME, Africa, CA, SA)
-    std::array<std::array<uint8_t, 6>, 2> ops_spent_by_region;
-    std::array<std::array<uint8_t, 6>, 2> coups_by_region;
-    std::array<std::array<uint8_t, 6>, 2> realignments_by_region;
-
-    std::array<uint8_t, 2> headlines_played;       // [0]=US Headline, [1]=USSR Headline
-    std::array<uint8_t, 2> space_attempts;         // Space attempts executed this turn
-
-    inline void clear() noexcept {
-        ops_spent_by_region = {};
-        coups_by_region = {};
-        realignments_by_region = {};
-        headlines_played = {};
-        space_attempts = {};
-    }
-};
+static_assert(sizeof(TurnRecord) == 192 * 9 + 2, "TurnRecord packs its entries without padding");
 
 // Influence state per country node (84 countries)
 struct alignas(2) CountryState {
@@ -503,10 +488,9 @@ struct alignas(64) GameState {
     }
 
     // -------------------------------------------------------------------------
-    // 9. Play History & Turn Aggregates
+    // 9. The turn record (P65): the current turn's public micro-actions, in order. No rule reads it.
     // -------------------------------------------------------------------------
-    ActionHistoryBuffer action_history;
-    TurnAggregates      turn_aggregates;
+    TurnRecord turn_record;
 
     // P59: each side's last completed card play, by seat_index(), and the play in progress. Read only by the
     // LAST_PLAY observation block and the display; no rule reads either, so a game is the same with or without them.
@@ -700,12 +684,11 @@ namespace obs_features {
     // Tehran and Kitchen Debates -- count as not occurring, so a starred one played that way (a
     // headline) is discarded, not removed. Clear, they are offered and removed as before.
     constexpr uint32_t OWN_EVENT_GATED = 1u << 9;
-    // A rule bit (no width, owner 2026-11-11): Blockade and Latin American Debt Crisis ask the US even
-    // when it holds no card of 3+ Ops (its one answer is then "done"), so the USSR never learns that it
-    // had none; and Missile Envy asks its giver even when one card qualifies, so its player never learns
-    // there was no tie. Read on either seat: it guards the event player's ignorance and asks the other.
-    // With auto-advance the game is the same as without it -- one forced decision more; clear, the
-    // event resolves at once.
+    // Retired (owner 2026-12-14, "Delete shortcuts"), and kept only so the bit is never reused with another
+    // meaning: from 2026-11-11 a rule bit a person played, under which Blockade and Latin American Debt
+    // Crisis asked the US even with no card of 3+ Ops and Missile Envy asked its giver even with one
+    // candidate. Every seat is now asked so (engine/AGENTS.md section 22). Still accepted by
+    // seat_obs_features, as a no-op outside RULES, so a record of a build that seated it replays; read by nothing.
     constexpr uint32_t ALWAYS_ASK_DISCARD = 1u << 10;
     // No width (owner, 2026-11-26): board slots 24 and 25 -- the influence each side lacks to control the
     // country, / 5 -- are written without their cap of 2.0 (10 points), so "overcontrolled by a lot" keeps
@@ -766,6 +749,19 @@ namespace obs_features {
     // slot, so only a model trained (or branched) with the bit reads it so.
     constexpr uint32_t COUP_LOSS_SLOT = 1u << 16;
     constexpr size_t BOARD_COUP_LOSES = 7;
+    // A block (owner, 2026-12-14, P65 "Level 1"; its layout is a proposal for the owner): the turn record
+    // (GameState::turn_record) from the perspective D, one row of TURN_RECORD_FIELDS floats per entry, 192 rows,
+    // then 2 floats. Per entry: present (1); who (+1 D, -1 the opponent, 0 nobody: a die or an Event's random draw);
+    // the decision type, primary, secondary, flags and card as their raw integers (the identities an encoder embeds,
+    // not scaled); the country (raw 0..83, -1 none); D's influence there before, the opponent's before, D's after,
+    // the opponent's after (each / 10, as the base's raw influence slot); DEFCON after / 5; VP after from D's side
+    // / 20. Rows past the count are 0. The 2 floats: the count / 192 and the overflow flag. Clear, nothing is
+    // appended: a seat without the bit reads exactly the floats it read before.
+    constexpr uint32_t TURN_RECORD = 1u << 17;
+    constexpr size_t TURN_RECORD_ROWS = 192;
+    constexpr size_t TURN_RECORD_FIELDS = 14;
+    constexpr size_t TURN_RECORD_WIDTH = TURN_RECORD_ROWS * TURN_RECORD_FIELDS + 2;
+    constexpr float TURN_RECORD_INFLUENCE_SCALE = 10.0f;
     constexpr std::array<std::pair<uint8_t, uint8_t>, 5> RELATIVE_EFFECT_PAIRS{{
         {6, 18},    // CONTAINMENT_ACTIVE / BREZHNEV_DOCTRINE_ACTIVE: +1 Ops this turn
         {7, 8},     // PURGE_US_ACTIVE / PURGE_USSR_ACTIVE (Red Scare/Purge): -1 Ops this turn
@@ -782,17 +778,19 @@ namespace obs_features {
     constexpr float BOARD_BLOCKED_BY_ORDER = 0.5f;
     constexpr size_t BOARD_MY_PLACEABLE = 19;
     // The bits that change the rules a seat plays (GameState::seat_rules), not its observation.
-    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD;
+    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED;
     // The rule bits a person plays (the page's current rules): game rules, not a model's action order.
-    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD;
+    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED;
     constexpr uint32_t ALL         = OPS_BUDGET | HEADLINE_REVEAL | OPP_EVENT_GATED | CANONICAL | PLACEMENT_LEGAL |
                                      PLACEMENT_ORDER | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD | UNCAPPED_DEFICIT |
-                                     HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT;
+                                     HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT |
+                                     TURN_RECORD;
 
     constexpr size_t OPS_BUDGET_WIDTH = 3;
 
     constexpr size_t extra_width(uint32_t features) noexcept {
-        return ((features & OPS_BUDGET) ? OPS_BUDGET_WIDTH : 0) + ((features & LAST_PLAY) ? LAST_PLAY_WIDTH : 0);
+        return ((features & OPS_BUDGET) ? OPS_BUDGET_WIDTH : 0) + ((features & LAST_PLAY) ? LAST_PLAY_WIDTH : 0) +
+               ((features & TURN_RECORD) ? TURN_RECORD_WIDTH : 0);
     }
 }
 
