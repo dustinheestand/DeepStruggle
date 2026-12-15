@@ -128,7 +128,9 @@ def _split_cols(w: torch.Tensor, k: int, split: float, gen: torch.Generator) -> 
     if k == 1:
         return w.clone(), 0
     w64 = w.double()
-    z = torch.randn((k,) + tuple(w.shape), generator=gen, dtype=torch.float64)
+    # Drawn on the CPU generator whatever device `w` is on, so a state on the GPU (a resume loads to the trainer's
+    # device) splits exactly as the same state on the CPU.
+    z = torch.randn((k,) + tuple(w.shape), generator=gen, dtype=torch.float64).to(w.device)
     d = (z - z.mean(dim=0, keepdim=True)) * float(split)
     parts = [(w64 * (1.0 + d[m]) / k).to(w.dtype) for m in range(k - 1)]
 
