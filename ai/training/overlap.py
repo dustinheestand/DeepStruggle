@@ -216,7 +216,8 @@ class OverlapState:
         self.generator = torch.Generator(device=device)
         self.generator.manual_seed(int(torch.randint(0, 2 ** 62, (1,), dtype=torch.int64).item()))
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nashpg-update",
-                                           initializer=self._init_worker, initargs=(torch.get_num_threads(),))
+                                           initializer=self._init_worker,
+                                           initargs=(torch.get_num_threads(), self._device_index()))
         self.ready: Optional[Handoff] = None
         #: Whether the first update has run (alone: compile and autotuning see an idle GPU).
         self.warm = False
@@ -228,11 +229,18 @@ class OverlapState:
         #: for whatever the update thread has issued on that stream since.
         self.actor_synced: Optional[torch.cuda.Event] = None
 
-    def _init_worker(self, threads: int) -> None:
+    def _device_index(self) -> Optional[int]:
+        """The CUDA device's index -- the trainer's device is usually plain "cuda", which `torch.cuda.set_device`
+        refuses -- read on the main thread (the current device is per thread); None on the CPU."""
+        if not self.cuda:
+            return None
+        return self.device.index if self.device.index is not None else torch.cuda.current_device()
+
+    def _init_worker(self, threads: int, device_index: Optional[int]) -> None:
         # The worker's own thread-local settings, as the main thread's: torch's intra-op threads, the device.
         torch.set_num_threads(threads)
-        if self.cuda:
-            torch.cuda.set_device(self.device)
+        if device_index is not None:
+            torch.cuda.set_device(device_index)
 
     @contextmanager
     def scope(self, **values: Any) -> Iterator[None]:
