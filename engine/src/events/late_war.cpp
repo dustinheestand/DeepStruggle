@@ -1,4 +1,5 @@
 #include "ts/card_handlers.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/war_events.hpp"
 #include "ts/card_data.hpp"
 #include "ts/map_data.hpp"
@@ -175,6 +176,7 @@ bool trigger_terrorism(GameState& state, Player p) noexcept {
         if (cnt == 0) break;
         uint32_t chosen = Prng::random_index(state.rng_state, cnt);
         state.card_locations[cards[chosen]] = CardLocation::DISCARD_PILE;
+        turn_record::stage_draw(opp, card_ids::TERRORISM, cards[chosen]);   // P65: a public random discard
     }
     return true;
 }

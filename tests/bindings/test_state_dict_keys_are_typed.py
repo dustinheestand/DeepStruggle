@@ -50,6 +50,7 @@ SAVE: Dict[Tuple[str, ...], Any] = {
     ("ctx_stack", "[]"): rt.SaveDecisionFrameDict,
     ("last_play", "[]"): rt.SaveLastPlayDict,
     ("open_play",): rt.SaveOpenPlayDict,
+    ("turn_record",): rt.SaveTurnRecordDict,
 }
 #: The keys of DISPLAY_MAPS' maps that are literal in the source (the two sides).
 SIDE_KEYS = {"US", "USSR"}

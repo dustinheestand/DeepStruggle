@@ -611,6 +611,17 @@ class GameState:
         P59: write `player`'s last completed card play, for a position rebuilt from a record that is not driven through the plays (the human-log converter). A driven game writes it itself.
         """
 
+    def turn_record(self) -> list:
+        """
+        P65: the turn's public micro-actions, in order: (decision_type, primary, secondary, flags, who (Player as int: 1 US, -1 USSR, 0 nobody), card being resolved, country (-1 none), us_before, ussr_before, us_after, ussr_after, DEFCON after, VP after).
+        """
+
+    @property
+    def turn_record_overflow(self) -> bool:
+        """
+        P65: the turn held more than TURN_RECORD_CAPACITY entries; later ones are not recorded.
+        """
+
     @property
     def open_play_owner(self) -> Player:
         """P59: the side whose card play is in progress (NONE between plays)."""
@@ -663,7 +674,7 @@ class GameState:
 
     def to_save_dict(self) -> dict:
         """
-        Named-field save of a position, mid-game included: scalars, RNG, card locations, board influence, the headline owners, the die-roll record AND the decision-context stack (ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every position of whole games, comparing the pending decision, the legal mask and the observation. Does NOT carry action_history or turn_aggregates, which nothing reads for rules or for the observation; they are diagnostics.
+        Named-field save of a position, mid-game included: scalars, RNG, card locations, board influence, the headline owners, the die-roll record AND the decision-context stack (ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every position of whole games, comparing the pending decision, the legal mask and the observation -- and the turn record (P65), when it holds anything.
         """
 
     def to_save_json(self) -> str:
@@ -887,7 +898,7 @@ def state_to_dict(arg: GameState, /) -> dict:
 
 def state_from_save_dict(arg: dict, /) -> GameState:
     """
-    Rebuild a position from to_save_dict output, mid-game included. Missing keys take their default, so a save written before a field existed still loads, and an unknown key is ignored, so a save from a newer build opens minus what it cannot use. Restores the decision-context stack; does not restore action_history or turn_aggregates, which are diagnostics that no rule and no observation reads.
+    Rebuild a position from to_save_dict output, mid-game included. Missing keys take their default, so a save written before a field existed still loads, and an unknown key is ignored, so a save from a newer build opens minus what it cannot use. Restores the decision-context stack and the turn record (P65; empty when the save has none).
     """
 
 def selftest_digest(games: int) -> tuple[int, int]:
@@ -1309,6 +1320,21 @@ OBS_FEATURE_OWN_KNOWN: int = 32768
 
 OBS_FEATURE_COUP_LOSS_SLOT: int = 65536
 
+OBS_FEATURE_TURN_RECORD: int = 131072
+
+OBS_TURN_RECORD_WIDTH: int = 2690
+
+OBS_TURN_RECORD_FIELDS: int = 14
+
+TURN_RECORD_CAPACITY: int = 192
+
+TURN_RECORD_INFLUENCE_CAP: int = 127
+
+def turn_record_overflow_drops() -> int:
+    """
+    P65: entries dropped by a full turn record, process-wide (a diagnostic).
+    """
+
 OBS_LAST_PLAY_WIDTH: int = 176
 
 OBS_LAST_PLAY_OPP_DELTA: int = 0
@@ -1345,7 +1371,7 @@ PLAY_USE_SPACE: int = 5
 
 OBS_FEATURES_PERSON_RULES: int = 520
 
-OBS_FEATURES_ALL: int = 131070
+OBS_FEATURES_ALL: int = 262142
 
 OBS_FLAG_STAGED_CARDS: int = 1
 
