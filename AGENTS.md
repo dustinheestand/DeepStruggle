@@ -432,9 +432,10 @@ Numbered as in `CLAUDE.md`.
     from templates (`research/findings/training/e4_architecture_discontinuity.md`).
 
 Also the owner's: **never change the observation without asking** (`CLAUDE.md` "Architecture",
-`engine/AGENTS.md` §6a, which lists every `obs_features` bit; the latest, bit 16 `coup_loss_slot` (2026-12-09, a default
-of new runs), reads board slot 7 as the coup plays it -- Nuclear Subs and the Cuban Missile Crisis included,
-`engine/AGENTS.md` §28). And: **a per-side network's two sides are two independent models** (owner, 2026-11-26):
+`engine/AGENTS.md` §6a, which lists every `obs_features` bit; bit 16 `coup_loss_slot` (2026-12-09, a default
+of new runs) reads board slot 7 as the coup plays it -- Nuclear Subs and the Cuban Missile Crisis included,
+`engine/AGENTS.md` §28; since 2026-12-15 `honest_context`'s global 86, "may the mover stop or pass", is the decider's
+alone in every network's view, and bit 18 `leaky_stop` only reproduces the earlier view, `engine/AGENTS.md` §30). And: **a per-side network's two sides are two independent models** (owner, 2026-11-26):
 no searcher reads one side's critic for the other side's decisions. Each side's moves come from its own network
 (every row is observed from its decider's side); the rollout root reads leaves with the mover's critic
 (`leaf=mover` / `own`; `leaf=decider` is refused), a tree search values every node with the searching side's
