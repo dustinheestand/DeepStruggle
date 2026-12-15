@@ -11,7 +11,11 @@ import ts_engine as ts
 from ai.training.generic_trainer import OBS_FEATURE_BITS, RULE_FEATURES, VIEW_RULE_FEATURES
 
 #: Rule bits a person plays and no network does (engine/AGENTS.md §22): no training name.
-PERSON_ONLY = {"own_event_gated", "always_ask_discard"}
+PERSON_ONLY = {"own_event_gated"}
+#: Retired bits, reserved so they are never reused (engine/AGENTS.md §22): accepted, read by nothing, in no rule set.
+RETIRED = {"always_ask_discard"}
+#: Blocks no network is trained with yet, so no training name (P65's turn record: its encoder is still being settled).
+NOT_YET_TRAINED = {"turn_record"}
 
 
 def _engine_bits() -> dict:
@@ -21,10 +25,12 @@ def _engine_bits() -> dict:
 
 def test_every_engine_feature_has_a_training_name_or_is_a_persons() -> None:
     engine = _engine_bits()
-    assert set(OBS_FEATURE_BITS) | PERSON_ONLY == set(engine)
+    assert set(OBS_FEATURE_BITS) | PERSON_ONLY | RETIRED | NOT_YET_TRAINED == set(engine)
     for name, bit in OBS_FEATURE_BITS.items():
         assert bit == engine[name] and bit & (bit - 1) == 0, name
-    assert sum(OBS_FEATURE_BITS.values()) | sum(engine[n] for n in PERSON_ONLY) == ts.OBS_FEATURES_ALL
+    assert sum(OBS_FEATURE_BITS.values()) | sum(engine[n] for n in PERSON_ONLY | RETIRED | NOT_YET_TRAINED) == \
+        ts.OBS_FEATURES_ALL
+    assert not sum(engine[n] for n in RETIRED) & (ts.OBS_FEATURES_RULES | ts.OBS_FEATURES_PERSON_RULES)
 
 
 def test_the_rule_bits_are_the_engines() -> None:

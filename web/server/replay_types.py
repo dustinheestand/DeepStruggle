@@ -225,6 +225,14 @@ class SaveOpenPlayDict(TypedDict):
     ussr_start: List[int]
 
 
+class SaveTurnRecordDict(TypedDict):
+    """The turn record in a save (`turn_record`; P65): its entries in order, each its 9 bytes (TurnRecordEntry's
+    layout: the head byte, then a little-endian 64-bit field of primary, secondary, card, the four influences,
+    country, DEFCON and VP), and whether the turn overflowed it (1)."""
+    entries: List[List[int]]
+    overflow: int
+
+
 class SaveDecisionFrameDict(TypedDict, total=False):
     """One frame of the decision stack in a save (`ctx_stack`), enums as their integers; the `canon_*` fields only when
     a canonical-order rule set them (P43)."""
@@ -291,6 +299,8 @@ class SaveStateDict(TypedDict, total=False):
     # P59: the last card plays and the play in progress, once there is one (a save before any play has neither).
     last_play: List[SaveLastPlayDict]
     open_play: SaveOpenPlayDict
+    # P65: the turn's public micro-actions, once the turn holds one (a save of a position before any has none).
+    turn_record: SaveTurnRecordDict
     ctx_stack: List[SaveDecisionFrameDict]
     ctx_stack_depth: int
     card_locations: List[int]

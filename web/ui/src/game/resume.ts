@@ -14,7 +14,8 @@ import { engineLayout, obsFeatureBit } from "../engine/layout";
 
 /** The rule bits a person's side has played on this site, newest first after the page's current ones:
  *  opp_event_gated (f383abd, 2026-11-06), then none -- tools/lib/game_stats.py's PERSON_RULES_HISTORY, whose
- *  distinct rule bits tests/web/test_game_stats.py holds this list to. The bit is the engine's own export. */
+ *  distinct rule bits tests/web/test_game_stats.py holds this list to (always_ask_discard, seated 2026-11-11 to
+ *  2026-12-14, is retired and a no-op: every seat is asked now). The bit is the engine's own export. */
 export function personRuleCandidates(current: number): number[] {
   const layout = engineLayout();
   if (!layout) throw new Error("no engine loaded: the person rules are the engine's bits");

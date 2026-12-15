@@ -1,4 +1,5 @@
 #include "ts/card_handlers.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/invariant.hpp"
 #include "ts/war_events.hpp"
 #include "ts/card_data.hpp"
@@ -51,6 +52,7 @@ bool trigger_five_year_plan(GameState& state, Player p) noexcept {
 
     uint32_t chosen_idx = Prng::random_index(state.rng_state, count);
     uint8_t chosen_card = ussr_cards[chosen_idx];
+    turn_record::stage_draw(Player::USSR, card_ids::FIVE_YEAR_PLAN, chosen_card);   // P65: a public random discard
 
     const auto& c_info = CardData::get_card(chosen_card);
     if (c_info.side == Player::US) {
@@ -108,27 +110,12 @@ bool trigger_vietnam_revolts(GameState& state, Player p) noexcept {
 }
 
 bool trigger_blockade(GameState& state, Player p) noexcept {
-    // Check if US has any card with Ops >= 3 to discard
-    bool has_3ops = false;
-    for (uint8_t i = 1; i <= 110; ++i) {
-        if (in_hand_of(state.card_locations[i], Player::US) && !state.card_in_play(i)) {
-            // Effective Ops, as the discard itself is judged: Containment's +1 can make a
-            // printed 2 qualify, and this test decides whether the US is asked at all.
-            if (Operations::get_effective_ops(state, i, Player::US) >= 3) {
-                has_3ops = true;
-                break;
-            }
-        }
-    }
-    // Under ALWAYS_ASK_DISCARD the US is asked even with no such card (its one answer is then
-    // "done"): resolving at once told the USSR the US hand held none, which at a table nobody learns.
-    if (!has_3ops && !either_seat_plays_rule(state, obs_features::ALWAYS_ASK_DISCARD)) {
-        // Remove all US influence from West Germany
-        state.countries[countries::WEST_GERMANY].us_influence = 0;
-        return true;
-    }
-
-    // US chooses card to discard
+    // The US is always asked, whether or not it holds a card of 3+ effective Ops. Holding none, its one
+    // legal answer is "done", which removes its West German Influence (card_dispatcher.cpp). Resolving at
+    // once when it held none told the USSR so, which at a table nobody learns: a person's rule bit from
+    // 2026-11-11 (ALWAYS_ASK_DISCARD), the only path since 2026-12-14 (owner: "Delete shortcuts").
+    // With auto-advance the game is the same as before: one forced decision more.
+    (void)p;
     state.ctx().decision_player = Player::US;
     state.ctx().decision_type = DecisionType::SELECT_CARD;
     state.ctx().remaining_steps = 1;

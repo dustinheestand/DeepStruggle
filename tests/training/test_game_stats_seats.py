@@ -24,7 +24,7 @@ from onnx import helper
 
 from tests.game_stats_helpers import CHECKPOINT, MODEL, PERSON, SHA, play_seated, submission, tiny_checkpoint
 from tools.lib.engine_fingerprint import commits_by_fingerprint, fingerprint
-from tools.lib.game_stats import (E9_REASONS_COMMIT, PERSON_RULES_HISTORY, BuildHistory, ModelFiles, ReplayContext,
+from tools.lib.game_stats import (EnvyRules, E9_REASONS_COMMIT, PERSON_RULES_HISTORY, BuildHistory, ModelFiles, ReplayContext,
                                   Seating, StepRefused, SubmissionDict, Unverifiable, decode_log, final_hash, outcome,
                                   parse_hf_source, rating_check, replay, same_reason, seating, verify)
 
@@ -64,11 +64,28 @@ def _first_game(want: Callable[[Dict[str, Any]], bool], auto_sides: List[str], *
     raise AssertionError("no seed in 1..79 plays such a game")
 
 
+def _swapped(sub: Dict[str, Any]) -> Seating:
+    """The game's seats the wrong way round: the person rules on the auto side (US), the model's on the person's."""
+    return Seating(0, ((PERSON, MODEL),) * sub["n_steps"])
+
+
 @pytest.fixture(scope="module")
 def seated_game() -> Dict[str, Any]:
-    """A game whose seats matter: re-driven unseated, it is refused or ends elsewhere."""
+    """A game whose seats matter: re-driven with the seats swapped, it is refused or ends elsewhere. (Re-driven
+    unseated it no longer need be: since 2026-12-14 every seat is asked what always_ask_discard asked, and the
+    person rules left only take options away, which an unseated replay still allows.)"""
     def matters(sub: Dict[str, Any]) -> bool:
-        return _unseated_differs(sub, Seating(0, ((0, 0),) * sub["n_steps"]))
+        return _unseated_differs(sub, _swapped(sub))
+    return _first_game(matters, ["US"])
+
+
+@pytest.fixture(scope="module")
+def asked_game() -> Dict[str, Any]:
+    """A game holding a question a build before 2026-12-14 asked no one (Blockade's or Latin American Debt Crisis's
+    with no 3-Ops card, Missile Envy's with one candidate, all unless a seat played always_ask_discard): re-driven
+    as such a build, which answers it itself, it is refused."""
+    def matters(sub: Dict[str, Any]) -> bool:
+        return _unseated_differs(sub, Seating(0, ((0, 0),) * sub["n_steps"], EnvyRules(False, False)))
     return _first_game(matters, ["US"])
 
 
@@ -80,7 +97,7 @@ def test_a_game_replays_only_with_its_seats(seated_game: Dict[str, Any], models:
     assert not v.other_engine and v.hash_matches and v.seating is not None
     us, ussr = v.seating.seats[0]
     assert (us, ussr) == (MODEL, PERSON), "the auto side its model's bits, the person the person rules"
-    assert _unseated_differs(seated_game, Seating(0, ((0, 0),) * sub["n_steps"]))
+    assert _unseated_differs(seated_game, _swapped(seated_game))
 
 
 def test_a_change_of_auto_side_mid_game_moves_the_seats(tmp_path: pathlib.Path) -> None:
@@ -129,7 +146,8 @@ def test_another_engines_game_must_end_as_submitted(seated_game: Dict[str, Any],
         assert "submitted" in v.detail
 
 
-def test_a_known_build_is_replayed_with_its_own_person_rules(seated_game: Dict[str, Any], models: ModelFiles) -> None:
+def test_a_known_build_is_replayed_with_its_own_person_rules(seated_game: Dict[str, Any], asked_game: Dict[str, Any],
+                                                             models: ModelFiles) -> None:
     """A fingerprint some commit here hashes to names the build's person rules; nothing else is tried."""
     sub = copy.deepcopy(seated_game)
     sub["build"]["engine_fingerprint"] = OTHER
@@ -142,8 +160,10 @@ def test_a_known_build_is_replayed_with_its_own_person_rules(seated_game: Dict[s
 
     v = verify(cast(SubmissionDict, sub), _ctx(models, builds(newest.since)))
     assert v.status == "ok" and "engine of commit bbbbbbbbbb" in v.detail, v.detail
-    # Built before the page gave a person own_event_gated and always_ask_discard: this game, which
-    # needs them, is not that build's.
+    # Built before the page gave a person own_event_gated and always_ask_discard: a game with a question that build
+    # asked no one is not that build's.
+    sub = copy.deepcopy(asked_game)
+    sub["build"]["engine_fingerprint"] = OTHER
     v = verify(cast(SubmissionDict, sub), _ctx(models, builds(opp_era.since)))
     assert v.status == "other-engine" and "person rules opp_event_gated (" in v.detail, v.detail
     assert "always_ask_discard" not in v.detail
@@ -240,7 +260,7 @@ def test_a_refusal_names_the_step_the_decision_and_the_card(seated_game: Dict[st
     sub = cast(SubmissionDict, seated_game)
     seed, steps = decode_log(sub["log"])
     with pytest.raises(StepRefused, match=r"^step \d+ of \d+ \(T\d+ AR\d+, (US|USSR|nobody) [A-Z_]+ \d+/\d+"):
-        replay(sub, seed, steps, Seating(0, ((0, 0),) * len(steps)))
+        replay(sub, seed, steps, _swapped(seated_game))
 
 
 def test_a_commits_engine_fingerprint_is_computed_from_git(tmp_path: pathlib.Path) -> None:

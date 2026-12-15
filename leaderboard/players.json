@@ -671,6 +671,6 @@
       "race": 16
     },
     "description": "R185's 19,920-20,000M SWA under the raced 64-world keyed rollout root (k4, horizon 4, rule z2, stop earlier, leaf=own: each side's own network and critic, keyed chance, aligned, box 4, race 16) -- B6's soup's rollout player's configuration.",
-    "report": null
+    "report": "research/log/per_checkpoint/E9-A39-R169-S45_1600M+R170_10420M+R180_12700M+A40-R181_13540M+R185_19920..20000M_rollout_k_4_worlds_64_horizon_4_rule_z2_stop_earlier_leaf_own_chance_keyed_aligned_true_box4_true_race_16.md"
   }
 }

@@ -206,6 +206,9 @@ TEST(StateLifecycleTest, EventTracks_NestedEventIsRecordedOnce) {
     state.last_event_track_count = 0;
 
     ts::CardHandlers::trigger_event(state, ts::card_ids::MISSILE_ENVY, ts::Player::USSR);
+    // The US is asked even with one card to give (2026-12-14); its one answer makes the exchange.
+    ASSERT_EQ(state.ctx().decision_type, ts::DecisionType::SELECT_CARD);
+    ts::CardHandlers::handle_event_step(state, ts::MicroAction{ts::DecisionType::SELECT_CARD, ts::card_ids::NUCLEAR_TEST_BAN, 0, 0});
 
     ASSERT_EQ(state.victory_points, -2);
     ASSERT_EQ(state.defcon, 5);
