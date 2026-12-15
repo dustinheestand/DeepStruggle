@@ -1753,6 +1753,14 @@ NB_MODULE(ts_engine, m) {
                      nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<float*>(p); });
                      return nb::ndarray<nb::numpy, float, nb::ndim<1>>(data, 1, shape, owner);
                  }, "Every row's value from its mover's side; NaN while live or unvalued.")
+            .def("leaf_stop_counts", [](const RB& self) {
+                     uint64_t c[3];
+                     self.leaf_stop_counts(c);
+                     return nb::make_tuple(c[0], c[1], c[2]);
+                 }, "(leaves, non_decider, parts) over the rows valued as leaves so far: the leaves, those read from "
+                    "a side that is not the leaf's decider, and those of them whose global 86 (ALLOW_EARLY_STOP) the "
+                    "decider reads as 1 -- the leaves whose observation OBS_FEATURE_LEAKY_STOP changes (owner, "
+                    "2026-12-15). A diagnostic.")
             .def("row_position", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(static_cast<int>(self.row(r).position)); return v; })
             .def("row_world", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(self.row(r).world); return v; })
             .def("row_candidate", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(self.row(r).candidate); return v; })
@@ -1895,6 +1903,7 @@ NB_MODULE(ts_engine, m) {
     m.attr("OBS_FEATURE_OWN_KNOWN") = static_cast<uint32_t>(ts::obs_features::OWN_KNOWN);
     m.attr("OBS_FEATURE_COUP_LOSS_SLOT") = static_cast<uint32_t>(ts::obs_features::COUP_LOSS_SLOT);
     m.attr("OBS_FEATURE_TURN_RECORD") = static_cast<uint32_t>(ts::obs_features::TURN_RECORD);
+    m.attr("OBS_FEATURE_LEAKY_STOP") = static_cast<uint32_t>(ts::obs_features::LEAKY_STOP);
     m.attr("OBS_TURN_RECORD_WIDTH") = static_cast<int>(ts::obs_features::TURN_RECORD_WIDTH);
     m.attr("OBS_TURN_RECORD_FIELDS") = static_cast<int>(ts::obs_features::TURN_RECORD_FIELDS);
     m.attr("TURN_RECORD_CAPACITY") = static_cast<int>(ts::TurnRecord::CAPACITY);
