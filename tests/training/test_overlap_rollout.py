@@ -116,7 +116,7 @@ class _Record:
             self.iters.append({
                 "net": {k: _h(v) for k, v in self.t.active_net.state_dict().items()},
                 "ref": {k: _h(v) for k, v in self.t.reference_net.state_dict().items()},
-                "opt": _h(torch.cat([torch.cat([v.reshape(-1).float() for v in s.values()
+                "opt": _h(torch.cat([torch.cat([v.reshape(-1).float().cpu() for v in s.values()
                                                 if isinstance(v, torch.Tensor)]) for s in opt.values()])),
                 "steps": int(self.t.total_env_steps),
                 "metrics": {k: v for k, v in sorted(m.items()) if isinstance(v, (int, float))
