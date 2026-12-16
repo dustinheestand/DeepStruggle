@@ -240,6 +240,8 @@
     "keepPlaying": "Keep playing",
     "resignFailed": "Could not resign: {{error}}",
     "outcomeTitle": "What happened",
+    "liveMoveTitle": "{{side}} moved",
+    "liveHeadlinesTitle": "Headlines revealed",
     "ok": "OK",
     "hideOptions": "▾ Hide",
     "showOptions": "▴ Your move: show",

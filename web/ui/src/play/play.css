@@ -661,3 +661,102 @@ div.ccard[data-info] { cursor: pointer; }
 .sp-ability { font-size: 13px; margin: 4px 0 0 30px; color: var(--text-dim); }
 .sp-ability.us { color: var(--us); }
 .sp-ability.ussr { color: var(--ussr); }
+
+/* ---- outcome & live-move modal (main.ts showOutcomeRange) ---- */
+.play-sheet.play-sheet-outcome {
+  align-items: center;
+  justify-content: center;
+  padding: 16px 14px calc(16px + var(--safe-bottom));
+}
+.play-sheet.play-sheet-outcome .play-sheet-panel {
+  max-width: 480px;
+  max-height: 100%;
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+  padding: 16px;
+}
+.outcome-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-right: 30px;
+}
+.outcome-head h2 { margin: 0; font-size: 18px; }
+.outcome-your-move {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 10px;
+  padding: 2px 8px;
+}
+.outcome-items {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0 14px;
+}
+.outcome-item {
+  background: var(--bg);
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--border-color);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 0;
+}
+.outcome-item.entry-us { border-left-color: var(--us); }
+.outcome-item.entry-ussr { border-left-color: var(--ussr); }
+.outcome-item.entry-system { border-left-color: var(--accent); }
+.outcome-item .upshot { font-size: 14px; line-height: 1.45; margin-top: 8px; }
+.outcome-item .facts { font-size: 14px; line-height: 1.4; margin-top: 6px; }
+.outcome-item .entry-parts { margin-top: 8px; gap: 8px; }
+.outcome-notes { font-size: 13px; color: var(--text-dim); margin-top: 6px; line-height: 1.4; }
+.outcome-notes > div { margin: 2px 0; }
+.outcome-ok { width: 100%; }
+
+/* Visual die rolls inside the outcome modal (roll_tray.ts describeRoll / dieSvg). */
+.outcome-rolls { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.roll-row {
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-left: 3px solid #64748b;
+  border-radius: 8px;
+  background: var(--panel);
+  animation: roll-in 0.3s ease-out;
+}
+.roll-row.roll-ok { border-left-color: #22c55e; color: inherit; font-weight: inherit; }
+.roll-row.roll-fail { border-left-color: var(--ussr); }
+.roll-head { display: flex; align-items: baseline; gap: 6px; font-size: 12px; margin-bottom: 5px; }
+.roll-kind { font-weight: 700; }
+.roll-where { color: var(--text-dim); }
+.roll-body {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.roll-mod { color: #cbd5e1; font-weight: 700; }
+.roll-eq, .roll-vs, .roll-arrow { color: var(--text-dim); font-size: 12px; }
+.roll-result { font-weight: 700; color: var(--text); }
+.roll-result .roll-arrow { margin-right: 4px; }
+.ct-us { color: var(--us); font-weight: 700; }
+.ct-ussr { color: var(--ussr); font-weight: 700; }
+.die { flex: none; width: 26px; height: 26px; }
+.die rect { stroke-width: 1.2; }
+.die circle { fill: #ffffff; }
+.die text { fill: #ffffff; font-size: 11px; font-weight: 900; }
+.die.die-us rect { fill: #2563eb; stroke: #93c5fd; }
+.die.die-ussr rect { fill: #dc2626; stroke: #fca5a5; }
+.die.die-neutral rect { fill: #475569; stroke: #94a3b8; }
+@keyframes roll-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .roll-row { animation: none; }
+}

@@ -22,12 +22,12 @@
 import "./play.css";
 import { WasmEngine } from "../engine/wasm_engine";
 import { GameSession } from "../game/session";
-import { GameState, MicroAction, RegionScores, RegionalStatus } from "../types";
+import { GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
-  OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
+  LiveMovesEvent, OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
   subscribeSeat, testDiscordWebhook, testPushSeat, unsubscribeSeat, webSocketConnect,
 } from "../game/online";
 import { RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
@@ -43,12 +43,13 @@ import { groupLog } from "../game/log_view";
 import { EFFECT_INFO_MAP, activeEffectFlags, effectRegions, effectText } from "../cards_view";
 import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
+import { describeRoll } from "../roll_tray";
 import { ABBR, CARD_H, CARD_W, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
 import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
 import {
-  Count, HistoryEntry, HistoryPart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot, cardWhere, countText,
-  history, isEmptyUpshot, isSeaScoringRemoved, notableLines, regionCountries, regionCounts, revealed, roundsIn,
-  SCORING_VALUES, sinceLastMove, spaceAbilities,
+  Count, HistoryEntry, HistoryPart, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot,
+  cardWhere, countText, history, isEmptyUpshot, isSeaScoringRemoved, notableLines, outcomeForSteps, regionCountries,
+  regionCounts, revealed, roundsIn, SCORING_VALUES, sinceLastMove, spaceAbilities,
 } from "./summary";
 
 type Tab = "board" | "hand" | "history";
@@ -200,6 +201,10 @@ class PlayApp {
   private boardDirty = true;
   private collapsed = false;
   private baseTitle = document.title;
+  /** Kind of sheet currently open: "outcome" extends in place on further live moves, "form" is never clobbered. */
+  private sheetKind: "outcome" | "form" | "other" | null = null;
+  /** Step range currently shown in an open outcome modal (1-based, inclusive). */
+  private outcomeRange: { from: number; to: number } | null = null;
   /** A region as a grid of cards or as a map (region_map.ts); this device's choice. */
   private regionView: "grid" | "map" = (() => {
     // "cards" is what the grid was called at first.
@@ -438,6 +443,7 @@ class PlayApp {
         this.boardDirty = true;
         this.committed = 0;
         this.pendingHeadline = null;
+        if (this.sheetKind === "outcome") this.closeSheet();
         queueMicrotask(() => {
           this.rememberGame();
           this.refreshNotifications();
@@ -463,6 +469,7 @@ class PlayApp {
         this.ended = ended;
         this.lastHeadlineKey = hlKey;
       },
+      liveMoves: (info) => this.onLiveMoves(info),
       pushable: () => this.committed,
       next: () => this.nextToMove(),
       activity: () => {
@@ -712,7 +719,7 @@ class PlayApp {
       <hr class="sheet-sep">
       <h3>${t("app:play.notifyBrowserTitle")}</h3>
       ${browserHtml}
-      ${legacyNtfyHtml}`);
+      ${legacyNtfyHtml}`, "form");
   }
 
   private async saveDiscord() {
@@ -949,7 +956,10 @@ class PlayApp {
       }
     }
     this.update();
-    if (outcome.random && outcome.facts.length) this.showOutcome(outcome.facts);
+    if (outcome.rolled || (outcome.random && outcome.facts.length)) {
+      const step = this.session.steps.length;
+      this.showOutcomeRange(step, step, t("app:play.outcomeTitle"), false, side);
+    }
   }
 
   /** What the step just taken did that was not up to the player, as its player may read it: the
@@ -961,11 +971,93 @@ class PlayApp {
     return groupLog(logs).flatMap(e => notableLines(e, last.step_index));
   }
 
-  /** The outcome of a step of chance, until dismissed. */
-  private showOutcome(facts: LogLine[]) {
-    this.sheet(`<h2>${t("app:play.outcomeTitle")}</h2>
-      <div class="facts facts-big">${facts.map(l => `<div>${this.factHtml(l)}</div>`).join("")}</div>
-      <button class="btn btn-primary btn-big" data-close-sheet>${t("app:play.ok")}</button>`);
+  /** Live steps arrived from the relay while actively viewing the app: show (or extend) the modal. */
+  private onLiveMoves(info: LiveMovesEvent) {
+    if (!this.me || !this.shown || !this.session.start) return;
+    if (info.by === this.me && !info.resolvedHeadline) return;
+    if (document.visibilityState !== "visible") return;
+    if (this.sheetKind === "form") return;
+    const extending = this.sheetKind === "outcome" && this.outcomeRange !== null;
+    const from = extending ? Math.min(this.outcomeRange!.from, info.from) : info.from;
+    const to = Math.max(extending ? this.outcomeRange!.to : 0, info.to);
+    const titleHtml = info.resolvedHeadline
+      ? t("app:play.liveHeadlinesTitle")
+      : t("app:play.liveMoveTitle", { side: `<span class="${sideCls(info.by)}">${escapeHtml(sideName(info.by))}</span>` });
+    this.showOutcomeRange(from, to, titleHtml, true);
+  }
+
+  /** Modal summarizing steps `[from..to]` (1-based): play heading, visual dice, full board upshot,
+   *  random discards / card reveals, and context notes. */
+  private showOutcomeRange(from: number, to: number, titleHtml: string, showYourMove: boolean, logsSide?: Seat) {
+    if (!this.session.start || !this.full) return;
+    const logs = logsSide ? (redactState(this.full, logsSide).action_logs || []) : (this.shown?.action_logs || []);
+    const items = outcomeForSteps(this.engine, this.session.start, this.session.steps, logs, from, to);
+    if (!items.length) return;
+    const yourMoveBadge = showYourMove && this.canMove() && !this.over
+      ? `<span class="outcome-your-move">${t("app:online.yourMove")}</span>`
+      : "";
+    this.outcomeRange = { from, to };
+    this.sheet(`<div class="outcome-head"><h2>${titleHtml}</h2>${yourMoveBadge}</div>
+      <div class="outcome-items">${items.map(item => this.outcomeItemHtml(item)).join("")}</div>
+      <button class="btn btn-primary btn-big outcome-ok" data-close-sheet>${t("app:play.ok")}</button>`, "outcome");
+  }
+
+  private outcomeRollsHtml(rolls: RecentRoll[]): string {
+    if (!rolls.length) return "";
+    return `<div class="outcome-rolls">${rolls.map(r => {
+      const v = describeRoll(r);
+      return `<div class="roll-row ${v.ok ? "roll-ok" : "roll-fail"}" data-type="${escapeHtml(r.type)}">`
+        + `<div class="roll-head"><span class="roll-kind">${escapeHtml(v.kind)}</span>`
+        + (v.where ? `<span class="roll-where">${escapeHtml(v.where)}</span>` : "")
+        + `</div>`
+        + `<div class="roll-body">${v.dice}<span class="roll-result"><span class="roll-arrow">→</span>${v.result}</span></div>`
+        + `</div>`;
+    }).join("")}</div>`;
+  }
+
+  private outcomeNotesHtml(lines: LogLine[]): string {
+    return lines.length ? `<div class="outcome-notes">${lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : "";
+  }
+
+  private outcomePartHtml(p: OutcomePart): string {
+    const sCls = sideCls(p.player);
+    const head = sCls || p.label
+      ? `<div class="entry-part-head">
+          ${sCls ? `<span class="entry-side ${sCls}">${sideName(p.player)}</span>` : ""}
+          ${p.label ? `<span class="entry-part-label">${messageHtml(p.label)}</span>` : ""}</div>`
+      : "";
+    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"}" data-part-player="${escapeHtml(p.player)}">
+      ${head}
+      ${this.outcomeRollsHtml(p.rolls)}
+      ${this.upshotHtml(p.upshot)}
+      ${this.factsListHtml(p.facts)}
+      ${this.outcomeNotesHtml(p.notes)}
+    </div>`;
+  }
+
+  private outcomeItemHtml(item: OutcomeItem): string {
+    const e = item.entry;
+    const when = e.phase === "GAME_OVER" ? ""
+      : e.phase === "SETUP" ? t("app:play.setup")
+      : e.phase === "HEADLINE" ? `T${e.turn} ${t("app:play.headline")}`
+      : e.phase === "TURN_END" ? `T${e.turn}`
+      : `T${e.turn} AR${e.ar}`;
+    const showParts = item.parts.length > 1
+      || (item.parts.length === 1 && (item.parts[0].player !== e.player || (item.sliced && !!item.parts[0].label)));
+    const body = showParts
+      ? `<div class="entry-parts">${item.parts.map(p => this.outcomePartHtml(p)).join("")}</div>`
+        + this.factsListHtml(item.extraFacts)
+        + this.outcomeNotesHtml(item.notes)
+      : this.outcomeRollsHtml(item.rolls)
+        + this.upshotHtml(item.upshot)
+        + this.factsListHtml([...item.parts.flatMap(p => p.facts), ...item.extraFacts])
+        + this.outcomeNotesHtml([...item.parts.flatMap(p => p.notes), ...item.notes]);
+    return `<div class="entry outcome-item ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"}">
+      <div class="entry-head">${when ? `<span class="entry-when">${when}</span>` : ""}
+        ${sideCls(e.player) ? `<span class="entry-side ${sideCls(e.player)}">${sideName(e.player)}</span>` : ""}
+        <span class="entry-title">${messageHtml(e.title)}</span></div>
+      ${body}
+    </div>`;
   }
 
   /** A step in a few words, for its confirmation. */
@@ -1906,6 +1998,10 @@ class PlayApp {
       new ResizeObserver(() => this.syncViewportHeight()).observe(document.documentElement);
     }
     document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && this.sheetKind) {
+        this.closeSheet();
+        return;
+      }
       if (e.key !== "Enter" && e.key !== " ") return;
       const el = e.target as HTMLElement | null;
       if (el?.matches("[data-region][role='button']")) {
@@ -2041,13 +2137,21 @@ class PlayApp {
     });
   }
 
-  private sheet(html: string) {
+  private sheet(html: string, kind: "outcome" | "form" | "other" = "other") {
+    this.sheetKind = kind;
+    if (kind !== "outcome") this.outcomeRange = null;
     document.getElementById("play-sheet-body")!.innerHTML = html;
-    document.getElementById("play-sheet")!.classList.remove("hidden");
+    const sheet = document.getElementById("play-sheet")!;
+    sheet.classList.toggle("play-sheet-outcome", kind === "outcome");
+    sheet.classList.remove("hidden");
   }
 
   private closeSheet() {
-    document.getElementById("play-sheet")!.classList.add("hidden");
+    this.sheetKind = null;
+    this.outcomeRange = null;
+    const sheet = document.getElementById("play-sheet")!;
+    sheet.classList.add("hidden");
+    sheet.classList.remove("play-sheet-outcome");
   }
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2080,7 +2184,7 @@ class PlayApp {
         ${typeof navigator.share === "function" ? `<button class="btn btn-primary btn-big" data-share>${t("page:online.share")}</button>` : ""}
         <button class="btn btn-secondary btn-big" data-copy>${t("page:online.copy")}</button>
       </div>
-      <p class="play-dim">${t("page:online.inviteNote")}</p>`);
+      <p class="play-dim">${t("page:online.inviteNote")}</p>`, "form");
     document.querySelector("[data-share]")?.addEventListener("click", () => {
       navigator.share?.({ title: "Twilight Struggle", url: link }).catch(() => {});
     });
@@ -2104,7 +2208,7 @@ class PlayApp {
       <div class="play-row">
         <button class="btn btn-danger btn-big" data-resign-confirm>${t("app:play.resign")}</button>
         <button class="btn btn-secondary btn-big" data-close-sheet>${t("app:play.keepPlaying")}</button>
-      </div>`);
+      </div>`, "form");
   }
 
   private async resign() {

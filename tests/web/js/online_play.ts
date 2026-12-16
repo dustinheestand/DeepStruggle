@@ -10,7 +10,7 @@
 import { pathToFileURL } from "node:url";
 import { WasmEngine } from "../../../web/ui/src/engine/wasm_engine";
 import { GameSession } from "../../../web/ui/src/game/session";
-import { Connect, LinkHandlers, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
+import { Connect, LinkHandlers, LiveMovesEvent, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
 import { NextToMove, Seat, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
@@ -138,17 +138,19 @@ interface Page {
   session: GameSession;
   game: OnlineGame;
   starts: number;
+  liveEvents: LiveMovesEvent[];
 }
 
 async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Page> {
   const engine = await WasmEngine.load(base);
   const session = new GameSession(engine);
-  const p: Page = { side, engine, session, game: null as unknown as OnlineGame, starts: 0 };
+  const p: Page = { side, engine, session, game: null as unknown as OnlineGame, starts: 0, liveEvents: [] };
   p.game = new OnlineGame(relay.connect(secret), {
     steps: () => sessionSteps(session),
     start: (seed) => { p.starts++; startOnlineGame(session, seed); },
     apply: (steps) => applyWireSteps(session, steps),
     changed: () => {},
+    liveMoves: (ev) => { p.liveEvents.push(ev); },
     next: () => {
       const full = session.state();
       if (isSimultaneousHeadline(full)) {
@@ -203,7 +205,14 @@ const checks: Record<string, boolean> = {
     reconcile([[1, 2, 3, 9]], [[1, 2, 3, 4], [5, 6, 7, 8]]).kind === "rebuild",
   both_online_at_start: us.game.status === "online" && ussr.game.status === "online" && us.game.online.USSR && ussr.game.online.US,
   sides: us.game.side === "US" && ussr.game.side === "USSR",
+  no_live_moves_on_initial_sync: us.liveEvents.length === 0 && ussr.liveEvents.length === 0,
 };
+
+let liveMovesSyncSilent = true;
+let liveMovesOpponentOk = true;
+let liveMovesOpponentCount = 0;
+let liveMovesHeadlineOk = true;
+let liveMovesHeadlineCount = 0;
 
 let moves = 0;
 let ussrAway = false;
@@ -277,10 +286,23 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
     }
 
     const notifsBefore = relay.notifications.length;
+    const firstLiveBefore = first.liveEvents.length;
+    const secondLiveBefore = second.liveEvents.length;
     second.game.sendHeadline(at, secondStep);
     if (doOffline) second.game.start();
     relay.pump();
     if (relay.data.steps.length !== at + 2) throw new Error("simultaneous headline did not resolve as 2 steps");
+    if (!doOffline) {
+      const fEv = first.liveEvents.slice(firstLiveBefore);
+      const sEv = second.liveEvents.slice(secondLiveBefore);
+      if (fEv.length !== 1 || sEv.length !== 1 ||
+          !fEv[0].resolvedHeadline || !sEv[0].resolvedHeadline ||
+          fEv[0].from !== at + 1 || fEv[0].to !== at + 2 ||
+          sEv[0].from !== at + 1 || sEv[0].to !== at + 2) {
+        liveMovesHeadlineOk = false;
+      }
+      liveMovesHeadlineCount++;
+    }
     if (doOffline) offlineHeadlineOk = true;
     const afterDecider = decider(us.engine);
     if (afterDecider && afterDecider !== secondSide) {
@@ -311,7 +333,8 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
   if (moves === 30) { ussr.game.stop(); ussrAway = true; }
   if (ussrAway && side === "US") movedWhileAway++;
   if (ussrAway && side === "USSR") throw new Error("the USSR moved while away");
-  if (ussrAway && decider(us.engine) === "USSR") { ussrAway = false; ussr.game.start(); }
+  let ussrReconnecting = false;
+  if (ussrAway && decider(us.engine) === "USSR") { ussrAway = false; ussrReconnecting = true; ussr.game.start(); }
 
   // The US page loses its connection (its messages are lost) and keeps moving; then it comes back.
   if (moves >= 70 && side === "US" && movedOffline === 0 && !usOffline) {
@@ -319,12 +342,28 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
     usOffline = true;
   }
   if (usOffline && side === "US") movedOffline++;
+  let usReconnecting = false;
   if (usOffline && decider(us.engine) === "USSR") {
     usOffline = false;
+    usReconnecting = true;
     us.game.start();
   }
 
+  const pLiveBefore = p.liveEvents.length;
+  const otherLiveBefore = other.liveEvents.length;
   relay.pump();
+  if (ussrReconnecting && ussr.liveEvents.length !== (other === ussr ? otherLiveBefore : pLiveBefore)) {
+    liveMovesSyncSilent = false;
+  }
+  if (!ussrAway && !usOffline && !ussrReconnecting && !usReconnecting) {
+    const pNew = p.liveEvents.slice(pLiveBefore);
+    const otherNew = other.liveEvents.slice(otherLiveBefore);
+    if (pNew.length !== 0 || otherNew.length !== 1 || otherNew[0].by !== side || otherNew[0].resolvedHeadline ||
+        otherNew[0].from !== relay.data.steps.length || otherNew[0].to !== relay.data.steps.length) {
+      liveMovesOpponentOk = false;
+    }
+    liveMovesOpponentCount++;
+  }
   if (ussrAway || usOffline) {
     if (ussrAway && decider(us.engine) === "USSR" && !usOffline) throw new Error("waiting on an absent USSR");
     continue;
@@ -335,6 +374,7 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
   if (!corrupted && moves >= 110 && !us.engine.isTerminal()) {
     corrupted = true;
     const before = ussr.starts;
+    const liveBefore = ussr.liveEvents.length;
     ussr.session.undo(false);
     move(ussr);   // a different step at the same index (or the same one: then nothing is rebuilt)
     const differs = !sameSteps(sessionSteps(ussr.session), relay.data.steps);
@@ -342,6 +382,7 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
     ussr.game.start();
     relay.pump();
     rebuiltOnCorruption = !differs || ussr.starts === before + 1;
+    if (ussr.liveEvents.length !== liveBefore) liveMovesSyncSilent = false;
   }
 
   // Once: five steps taken back while the USSR page is away (its list still holds them), and the US
@@ -352,6 +393,7 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
     const n = relay.data.steps.length;
     const taken = relay.data.steps.slice(n - 5);
     const before = { US: us.starts, USSR: ussr.starts };
+    const liveBefore = { US: us.liveEvents.length, USSR: ussr.liveEvents.length };
     ussr.game.stop();
     staleRewindRefused = relay.rewind(n - 5, n + 1) !== null && relay.data.steps.length === n;
     const why = relay.rewind(n - 5, n);
@@ -360,6 +402,7 @@ for (let n = 0; n < 20000 && !us.engine.isTerminal(); n++) {
     ussr.game.start();
     relay.pump();
     rewindRebuilt = relay.data.steps.length === n - 5 && us.starts === before.US + 1 && ussr.starts === before.USSR + 1;
+    if (us.liveEvents.length !== liveBefore.US || ussr.liveEvents.length !== liveBefore.USSR) liveMovesSyncSilent = false;
     const copy = structuredClone(relay.data);
     oldPageRefused = applyMove(copy, { t: "move", at: n - 5, steps: taken.slice(0, 1) }, "US").kind === "bad" &&
       applyMove(copy, { t: "move", at: n - 5, steps: taken.slice(0, 1), rewinds: 0 }, "US").kind === "stale";
@@ -510,6 +553,9 @@ Object.assign(checks, {
   sim_headline_rewind_cleared: headlineRewindCleared,
   sim_headline_box4_gating: box4GatingOk,
   sim_headline_notified_after_reveal: simHeadlineNeedNotify && simHeadlineNotified,
+  live_moves_sync_silent: liveMovesSyncSilent,
+  live_moves_opponent: liveMovesOpponentOk && liveMovesOpponentCount > 10,
+  live_moves_headline: liveMovesHeadlineOk && liveMovesHeadlineCount >= 1,
   notify_early_reschedules: notifyEarlyReschedules,
   notify_offline_sends_at_5s: notifyOfflineSendsAt5s,
   notify_probe_focused_cancels: staleIgnored && focusedCancel,

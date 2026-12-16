@@ -29,6 +29,17 @@ export interface LinkHandlers {
 
 export type Connect = (h: LinkHandlers) => Link;
 
+/** Live steps appended from the relay while already synced (never fired for initial/reconnect sync). */
+export interface LiveMovesEvent {
+  /** 1-based inclusive range of newly applied steps in `steps()`. */
+  from: number;
+  to: number;
+  /** Which seat sent this batch (for simultaneous headlines, whichever seat completed the pair). */
+  by: Seat;
+  /** True when this batch resolved a simultaneous headline pair. */
+  resolvedHeadline: boolean;
+}
+
 /** What the page does for the online game. */
 export interface OnlineHost {
   /** The steps of the game on the board. */
@@ -39,6 +50,8 @@ export interface OnlineHost {
   apply(steps: WireStep[]): string | null;
   /** The board, the status or the presence changed. */
   changed(): void;
+  /** Live steps arrived and were applied while already synced (called right after `changed()`). */
+  liveMoves?(info: LiveMovesEvent): void;
   /** How many of `steps()` may be sent: the rest are the player's still to confirm (play.html keeps a
    *  move it can take back until it is sent). All of them when absent. */
   pushable?(): number;
@@ -319,7 +332,8 @@ export class OnlineGame {
     if (m.at > local.length) return this.resync();
     const overlap = Math.min(local.length - m.at, m.steps.length);
     if (!sameSteps(local.slice(m.at, m.at + overlap), m.steps.slice(0, overlap))) return this.resync();
-    const resolvedHeadline = (this.headline?.at === m.at || this.queuedHeadline?.at === m.at) && m.by === this.side;
+    const headlineResolved = this.headline?.at === m.at || this.queuedHeadline?.at === m.at;
+    const resolvedHeadline = headlineResolved && m.by === this.side;
     const rest = m.steps.slice(overlap);
     if (this.headline && this.headline.at < m.at + m.steps.length) this.headline = null;
     if (this.queuedHeadline && this.queuedHeadline.at < m.at + m.steps.length) this.queuedHeadline = null;
@@ -329,6 +343,14 @@ export class OnlineGame {
     }
     this.sent = Math.max(this.sent, m.at + m.steps.length);
     this.host.changed();
+    if (rest.length) {
+      this.host.liveMoves?.({
+        from: m.at + overlap + 1,
+        to: m.at + m.steps.length,
+        by: m.by,
+        resolvedHeadline: headlineResolved,
+      });
+    }
     // When our headline commit completed the pair, only now (after applying both cards) does the
     // page know who moves next: tell the relay so the other side gets pushed if it is their move.
     if (resolvedHeadline && rest.length > 0 && this.connected && this.link) {

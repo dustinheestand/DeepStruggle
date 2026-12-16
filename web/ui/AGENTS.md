@@ -695,9 +695,19 @@ web/ui/
      Asia's scoring line on the Asia tile and Asia region views is omitted once Southeast Asia
      Scoring (#38) is removed from the game (`isSeaScoringRemoved`), leaving the Southeast Asia
      country grouping and map tint for cards like Decolonization and Colonial Rear Guards.
-   - **What happened**: after a step of yours that rolled, revealed a card or discarded at random,
-     a sheet shows its `notableLines` until dismissed (`showOutcome`). A random discard counts as a
-     reveal for the take-back rule below.
+   - **What happened & live-move modal (`summary.ts outcomeForSteps`, `main.ts showOutcomeRange` /
+     `onLiveMoves`)**: a centered modal (`#play-sheet.play-sheet-outcome`, dismissed by OK, backdrop
+     tap, `✕`, or Escape) showing the play heading, visual SVG dice (`roll_tray.ts describeRoll`),
+     sliced per-player board upshots (region count shifts, country Influence deltas, VP, DEFCON --
+     including Turn End crossing DEFCON recovery), non-roll notable facts (random discards, Missile
+     Envy, card choices/reveals), and context notes (effects activated/cancelled, Space Race advance,
+     branch choices, event tracks, headline resolution order). Opens automatically after any step of
+     yours that rolled a die, revealed a card, or discarded at random, AND whenever live opponent
+     moves or simultaneous headline reveals arrive from the relay (`OnlineHost.liveMoves`, never on
+     initial or reconnect `sync`) while the page is actively visible (`visibilityState === "visible"`).
+     Further live batches arriving while the modal is already open extend its step range in place,
+     and open form/confirmation sheets (Notifications, Resign, Invite) are never clobbered. A random
+     discard counts as a reveal for the take-back rule below.
    - **Take-backs (the owner's rule)**: undo is free until new information is revealed, and the end
      of a move needs confirming. Online, steps stay on the page until sent
      (`OnlineHost.pushable`); *Undo* takes them back. A step that would roll a die or show a card
@@ -890,7 +900,7 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_game_stats.py` | `game/record.ts` and the stats Worker under node: two games played in the page's `GameSession` (a clean one, one with every mark), each side seated as `seatSides` seats it, re-drive in the Python engine to the submitted final position, the page's summary is Python's, the log is under 7 bytes a step, a stored record plays back as a reload does -- each step seated as played, also for a game that unseated would land elsewhere -- and the Worker keeps a game once, refuses another origin, a game without a login and the fourth an hour |
 | `test_i18n.py` | the language catalogs: every translation is of an English id with its parameters and the language's own plural forms, card/country/region names keyed by the rules' ids, every `data-i18n*` key in the two pages English and the markup reading as it |
 | `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`, `CHECK_FLAG` and `MISSILE_ENVY_*`), each in `EFFECT_INFO_MAP` with its words in `effects.json`, valid continent tags, and no non-NATO effect name starting with `"NATO"` |
-| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, and multi-player History entries split by player |
+| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, multi-player History entries split by player, and the die-roll / live-opponent-move / simultaneous-headline outcome modal |
 | `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
 
 The TypeScript under test in node (`tests/web/js/*.ts`) is bundled with the esbuild that ships

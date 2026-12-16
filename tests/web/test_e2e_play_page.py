@@ -345,3 +345,163 @@ def test_history_splits_multi_player_turn_by_player(play_phone: Any) -> None:
     assert "US" in us_text and "East European Unrest" in us_text and "Poland −2" in us_text, us_text
     assert "USSR" in ussr_text and "Ops: Influence" in ussr_text and "Poland +1" in ussr_text, ussr_text
     assert "Poland −1" not in top.inner_text(), top.inner_text()
+
+
+def test_die_roll_modal_shows_visual_dice_and_full_upshot(play_phone: Any) -> None:
+    """After a player's own die roll, play.html opens a centered modal with visual SVG dice and
+    the full board upshot (region counts, country Influence, DEFCON), without duplicating the roll
+    as plain text."""
+    red_scare = 31  # 4-Op neutral card: roll (1..6) + 4 = 5..10 always beats Iran defense 4.
+    iran = 25
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 1
+    save["action_round"] = 1
+    save["defcon"] = 5
+    save["phasing_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+    save["ctx_stack"][0]["resolving_card"] = 0
+    ussr_hand = int(ts.hand_of(ts.Player.USSR))
+    save["card_locations"][red_scare] = ussr_hand
+    save["us_influence"][iran] = 2
+    save["ussr_influence"][iran] = 0
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      const L = app.engine.layout;
+      app.act({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {red_scare}, secondary_id: 0, flags: 0 }});
+      app.act({{ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.OPS_COUP, secondary_id: 0, flags: 0 }});
+      app.act({{ decision_type: L.decision_types.POINT_NODE, primary_id: {iran}, secondary_id: 0, flags: 0 }});
+    }}""")
+
+    sheet = play_phone.locator("#play-sheet")
+    assert sheet.is_visible()
+    assert "play-sheet-outcome" in (sheet.get_attribute("class") or "").split()
+    text = sheet.inner_text()
+    assert "What happened" in text, text
+    assert "Red Scare/Purge" in text, text
+    assert "Middle East" in text, text
+    assert "Iran" in text, text
+    assert "DEFCON 5→4" in text, text
+    assert "🎲" not in text, f"Visual die card should replace plain text roll: {text}"
+    assert sheet.locator(".outcome-rolls .roll-row.roll-ok svg.die.die-ussr").count() == 1
+
+    play_phone.tap("[data-close-sheet]")
+    assert not sheet.is_visible()
+    assert "play-sheet-outcome" not in (sheet.get_attribute("class") or "").split()
+
+
+def test_live_opponent_move_and_headline_modals(play_phone: Any) -> None:
+    """When actively viewing play.html online, live opponent moves and simultaneous headline reveals
+    open (or extend) the outcome modal, skip when backgrounded, and never clobber form sheets."""
+    red_scare, eeu, destal = 31, 29, 33
+    iran = 25
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 1
+    save["action_round"] = 1
+    save["defcon"] = 5
+    save["phasing_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+    save["ctx_stack"][0]["resolving_card"] = 0
+    save["card_locations"][red_scare] = int(ts.hand_of(ts.Player.USSR))
+    save["us_influence"][iran] = 2
+    save["ussr_influence"][iran] = 0
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    # Seat the page as US online and deliver a live USSR coup in Iran in two incremental batches
+    # (first card + mode, then the coup click) to verify opening and extending in place.
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      app.practice = false;
+      app.online = {{
+        side: "US", seed: 7, status: "online",
+        online: {{ US: true, USSR: true }}, seen: {{ US: "here", USSR: "here" }},
+        abandoned: null, headline: null, push() {{}},
+      }};
+      app.update(false);
+      const L = app.engine.layout;
+      const from1 = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {red_scare}, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.OPS_COUP, secondary_id: 0, flags: 0 }}, 0);
+      const to1 = app.session.steps.length;
+      app.committed = to1;
+      app.update(false);
+      app.onLiveMoves({{ from: from1, to: to1, by: "USSR", resolvedHeadline: false }});
+    }}""")
+
+    sheet = play_phone.locator("#play-sheet")
+    assert sheet.is_visible()
+    first_text = sheet.inner_text()
+    assert "USSR moved" in first_text and "Red Scare/Purge" in first_text, first_text
+    assert "your move" not in first_text, first_text
+
+    # Second live batch arrives while the modal is still open: extends in place with the die roll,
+    # upshot, and "your move" badge.
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      const L = app.engine.layout;
+      const from2 = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.POINT_NODE, primary_id: {iran}, secondary_id: 0, flags: 0 }}, 4);
+      const to2 = app.session.steps.length;
+      app.committed = to2;
+      app.update(false);
+      app.onLiveMoves({{ from: from2, to: to2, by: "USSR", resolvedHeadline: false }});
+    }}""")
+
+    assert sheet.is_visible()
+    text = sheet.inner_text()
+    assert "USSR moved" in text, text
+    assert "your move" in text, text
+    assert "Iran" in text and "DEFCON 5→4" in text, text
+    assert sheet.locator(".outcome-rolls .roll-row svg.die.die-ussr").count() == 1
+
+    # Escape closes the modal cleanly.
+    play_phone.keyboard.press("Escape")
+    assert not sheet.is_visible()
+
+    # Open a form sheet (Resign confirmation): a live opponent move must not clobber it.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.askResign();
+      app.onLiveMoves({ from: 1, to: app.session.steps.length, by: "USSR", resolvedHeadline: false });
+    }""")
+    assert sheet.is_visible()
+    assert "Resign this game?" in sheet.inner_text()
+    play_phone.tap("[data-close-sheet]")
+    assert not sheet.is_visible()
+
+    # When backgrounded (visibilityState === "hidden"), live moves do not pop up the modal.
+    play_phone.evaluate("""() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      const app = window.__play;
+      app.onLiveMoves({ from: 1, to: app.session.steps.length, by: "USSR", resolvedHeadline: false });
+    }""")
+    assert not sheet.is_visible()
+
+    # Restore visibility and check simultaneous headline reveal modal (even when `by === me`).
+    hl_state = _turn10_headline_with_nine_cards()
+    hl_save = hl_state.to_save_dict()
+    hl_save["card_locations"][eeu] = int(ts.hand_of(ts.Player.US))
+    hl_save["card_locations"][destal] = int(ts.hand_of(ts.Player.USSR))
+    _load(play_phone, ts.state_from_save_dict(hl_save))
+    play_phone.evaluate(f"""() => {{
+      Object.defineProperty(document, "visibilityState", {{ configurable: true, get: () => "visible" }});
+      const app = window.__play;
+      const L = app.engine.layout;
+      const from = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {eeu}, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {destal}, secondary_id: 0, flags: 0 }}, 0);
+      const to = app.session.steps.length;
+      app.committed = to;
+      app.update(false);
+      app.onLiveMoves({{ from, to, by: "US", resolvedHeadline: true }});
+    }}""")
+    assert sheet.is_visible()
+    hl_text = sheet.inner_text()
+    assert "Headlines revealed" in hl_text, hl_text
+    assert "East European Unrest" in hl_text and "De-Stalinization" in hl_text, hl_text
+    assert "Resolution Order:" in hl_text, hl_text

@@ -10,12 +10,13 @@
  *   (game/view.ts redactLogs), grouped into plays (game/log_view.ts groupLog).
  * - Where each region's scoring card is, as the player may know it.
  */
-import { ActionLogItem, GameState, RegionScores } from "../types";
+import { ActionLogItem, GameState, RecentRoll, RegionScores } from "../types";
 import { WasmEngine } from "../engine/wasm_engine";
 import { ReplayStep } from "../replay_controls";
 import { LogEntry, groupLog } from "../game/log_view";
-import { LogLine, cardArg, cardsIn, param } from "../game/log";
-import { Message, message } from "../i18n";
+import { LogLine, cardArg, cardsIn, numParam, param } from "../game/log";
+import { rollWhen } from "../game/rolls";
+import { Message, message, renderEnglish } from "../i18n";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { SpaceBoxMetadata } from "../tracks_view";
 
@@ -406,6 +407,286 @@ export function notableLines(e: LogEntry, step?: number): LogLine[] {
   return notableLinesWithSteps(e)
     .filter(x => step === undefined || x.step === step)
     .map(x => x.line);
+}
+
+/** One player's contiguous actions inside a modal outcome slice. */
+export interface OutcomePart {
+  player: string;
+  label?: Message;
+  /** Visual dice rolled during these steps, in order. */
+  rolls: RecentRoll[];
+  upshot: Upshot;
+  /** Non-roll notable facts (random discards, Missile Envy, card choices/moves/reveals). */
+  facts: LogLine[];
+  /** Context lines not captured by upshot/rolls (effects activated/cancelled, Space Race advance,
+   *  branch choices, event tracks, headline resolution order). */
+  notes: LogLine[];
+  firstStep: number;
+  lastStep: number;
+}
+
+/** One play (or slice of a play) summarized for the "What happened" / live-move modal. */
+export interface OutcomeItem {
+  entry: LogEntry;
+  rolls: RecentRoll[];
+  upshot: Upshot;
+  parts: OutcomePart[];
+  /** Non-roll notable facts spanning multiple steps that could not be matched to one part. */
+  extraFacts: LogLine[];
+  /** Entry-level context lines (e.g. Turn End reshuffle/new era, or multi-step notes). */
+  notes: LogLine[];
+  /** True when only a slice of a multi-step play fell inside `[fromStep..toStep]`. */
+  sliced: boolean;
+}
+
+const OUTCOME_NOTE_KEYS = new Set([
+  "log:action.branch",
+  "log:change.inEffect",
+  "log:change.noLongerInEffect",
+  "log:change.space",
+  "log:headline.order",
+]);
+const TURN_END_NOTE_KEYS = new Set(["log:card.newEra", "log:card.reshuffled"]);
+
+function isOutcomeNote(l: LogLine, isEnd: boolean): boolean {
+  if (isEnd) return TURN_END_NOTE_KEYS.has(l.msg.key);
+  return OUTCOME_NOTE_KEYS.has(l.msg.key) || l.msg.key.startsWith("log:eventTrack.");
+}
+
+/** DEFCON `[from, to]` read directly from raw step details -- exact even when a step crosses into Turn End. */
+function defconFromItems(items: ActionLogItem[]): [number, number] | null {
+  let first: number | null = null;
+  let last: number | null = null;
+  for (const it of items) {
+    for (const d of it.details ?? []) {
+      if (d.msg.key !== "log:change.defcon") continue;
+      if (first === null) first = numParam(d.msg, "from");
+      last = numParam(d.msg, "to");
+    }
+  }
+  return first !== null && last !== null && first !== last ? [first, last] : null;
+}
+
+/**
+ * Summarize the steps `[fromStep..toStep]` (1-based, inclusive) for the "What happened" / live-move
+ * modal: play headings, visual dice (`RecentRoll`s), per-player sliced upshots (region counts,
+ * Influence, VP, DEFCON), non-roll notable facts, and context notes. `logs` must already be redacted
+ * for the viewer (`redactState`).
+ */
+export function outcomeForSteps(
+  engine: WasmEngine,
+  start: GameState,
+  steps: ReplayStep[],
+  logs: ActionLogItem[],
+  fromStep: number,
+  toStep: number,
+): OutcomeItem[] {
+  const lo = Math.max(1, fromStep);
+  const hi = Math.min(steps.length, toStep);
+  if (hi < lo) return [];
+  const inRange = (step: number | null | undefined): step is number =>
+    step !== null && step !== undefined && step >= lo && step <= hi;
+  const stateAfter = (n: number) => (n <= 0 ? start : steps[Math.min(n, steps.length) - 1].state_snapshot);
+
+  const rollsCache = new Map<number, RecentRoll[]>();
+  const rollsOf = (stepNum: number): RecentRoll[] => {
+    const cached = rollsCache.get(stepNum);
+    if (cached) return cached;
+    const st = steps[stepNum - 1];
+    if (!st) return [];
+    const raw = st.rolls ?? (st.state_snapshot?.die_roll && st.state_snapshot.die_roll.type !== "NONE" ? [st.state_snapshot.die_roll] : []);
+    if (!raw.length) {
+      rollsCache.set(stepNum, []);
+      return [];
+    }
+    const whenMessage = rollWhen(st.turn, st.phase, st.ar);
+    const when = renderEnglish(whenMessage);
+    const out = raw.map(r => ({ ...r, when, whenMessage }));
+    rollsCache.set(stepNum, out);
+    return out;
+  };
+
+  const entries = groupLog(logs);
+  const revealedTurns = new Set<number>();
+  const out: OutcomeItem[] = [];
+
+  entries.forEach((e, i) => {
+    if (e.player === "DEBUG") return;
+    const next = entries[i + 1];
+    const crosses = !!next && next.phase === "TURN_END";
+    const isEnd = e.phase === "TURN_END";
+    const isGameOver = e.phase === "GAME_OVER";
+    const isHeadlineReveal = e.title.key === "log:entry.headlines";
+
+    if (isGameOver) {
+      const step = logs[e.first]?.step_index ?? 0;
+      if (hi >= steps.length && step >= lo) {
+        out.push({
+          entry: e,
+          rolls: [],
+          upshot: { regions: [], countries: [], vp: 0, defcon: null },
+          parts: [],
+          extraFacts: [],
+          notes: [],
+          sliced: false,
+        });
+      }
+      return;
+    }
+
+    if (e.player === "SYSTEM" && !isEnd && !isHeadlineReveal) return;
+
+    const totalSteps = new Set<number>();
+    const matched: Array<{ k: number; item: ActionLogItem; step: number }> = [];
+    for (let k = e.first; k <= e.last; k++) {
+      const item = logs[k];
+      if (!item) continue;
+      const step = item.step_index ?? 0;
+      if (step > 0) totalSteps.add(step);
+      if (inRange(step)) matched.push({ k, item, step });
+    }
+    if (!matched.length) return;
+
+    if (isEnd) {
+      const items = matched.map(m => m.item);
+      const vp = items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
+      const defcon = defconFromItems(items);
+      const notes = e.lines.filter((l, idx) => (e.steps[idx] === null || inRange(e.steps[idx])) && isOutcomeNote(l, true));
+      out.push({
+        entry: e,
+        rolls: [],
+        upshot: { regions: [], countries: [], vp, defcon },
+        parts: [],
+        extraFacts: [],
+        notes,
+        sliced: false,
+      });
+      return;
+    }
+
+    if (isHeadlineReveal) revealedTurns.add(e.turn);
+    const maxEntryStep = totalSteps.size ? Math.max(...totalSteps) : 0;
+    const sliced = [...totalSteps].some(s => !inRange(s));
+    const anchor = logs[e.first];
+    const playedCard = e.phase === "ACTION_ROUND" ? (anchor?.cards?.[0] ?? 0) : 0;
+    const notable = notableLinesWithSteps(e);
+
+    const runs: RawRun[] = [];
+    for (const { k, item, step } of matched) {
+      const itemBefore = stateAfter(step - 1);
+      const itemAfter = stateAfter(step);
+      const resolving = item.resolving ?? 0;
+      let actor = item.player;
+      let autoEventCard = 0;
+      if (isHeadlineReveal && k === e.first) {
+        actor = "SYSTEM";
+      } else if (
+        e.phase === "ACTION_ROUND" &&
+        item.kind === "mode" &&
+        item.mode?.key === "log:mode.eventThenOps" &&
+        (item.player === "US" || item.player === "USSR")
+      ) {
+        const hasEffect = (item.vp_delta ?? 0) !== 0
+          || rollsOf(step).length > 0
+          || !isEmptyUpshot(upshot(engine, itemBefore, itemAfter, item.vp_delta ?? 0, true))
+          || notable.some(n => n.step === step)
+          || (item.details ?? []).some(d => d.msg.key === "log:change.effectActivated" || d.msg.key === "log:change.effectCancelled");
+        if (hasEffect) {
+          actor = otherSide(item.player);
+          autoEventCard = playedCard;
+        }
+      }
+
+      const cur = runs[runs.length - 1];
+      const headlineEventSwitch = !!cur && e.phase === "HEADLINE" && cur.actor !== "SYSTEM"
+        && resolving !== 0 && cur.resolving !== resolving;
+      if (!cur || cur.actor !== actor || headlineEventSwitch) {
+        runs.push({
+          actor, resolving, autoEventCard, items: [item], steps: new Set([step]),
+          firstStep: step, lastStep: step, before: itemBefore, after: itemAfter,
+        });
+      } else {
+        cur.items.push(item);
+        cur.steps.add(step);
+        cur.lastStep = Math.max(cur.lastStep, step);
+        cur.after = itemAfter;
+        if (resolving !== 0) cur.resolving = resolving;
+        if (autoEventCard) cur.autoEventCard = autoEventCard;
+      }
+    }
+
+    const assignedSteps = new Set<number>();
+    const parts: OutcomePart[] = [];
+    runs.forEach((run, idx) => {
+      const runSteps = [...run.steps].sort((a, b) => a - b);
+      const runRolls = runSteps.flatMap(s => rollsOf(s));
+      const runCrosses = crosses && run.lastStep === maxEntryStep;
+      const vp = run.items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
+      const partUpshot = upshot(engine, run.before, run.after, vp, !runCrosses);
+      if (runCrosses) partUpshot.defcon = defconFromItems(run.items);
+
+      const facts = notable
+        .filter(n => n.step !== null && run.steps.has(n.step) && !(n.line.mark === "🎲" && rollsOf(n.step).length > 0))
+        .map(n => n.line);
+      const hasSpaceRoll = runRolls.some(r => r.type === "SPACE_RACE");
+      const notes = e.lines.filter((l, j) => {
+        const s = e.steps[j];
+        if (s === null || !run.steps.has(s) || !isOutcomeNote(l, false)) return false;
+        if (hasSpaceRoll && l.msg.key === "log:change.space") return false;
+        return true;
+      });
+      const isPrelude = idx === 0 && runs.length > 1 && (
+        (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode"))
+        || (isHeadlineReveal && run.actor === "SYSTEM")
+      );
+      if (isPrelude && isEmptyUpshot(partUpshot) && runRolls.length === 0 && facts.length === 0 && notes.length === 0) return;
+      for (const s of run.steps) assignedSteps.add(s);
+      const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard);
+      parts.push({
+        player: run.actor,
+        ...(label ? { label } : {}),
+        rolls: runRolls,
+        upshot: partUpshot,
+        facts,
+        notes,
+        firstStep: run.firstStep,
+        lastStep: run.lastStep,
+      });
+    });
+
+    const allRolls = parts.flatMap(p => p.rolls);
+    const firstBefore = runs[0].before;
+    const lastAfter = runs[runs.length - 1].after;
+    const matchedItems = matched.map(m => m.item);
+    const entryCrosses = crosses && matched[matched.length - 1].step === maxEntryStep;
+    const totalVp = matchedItems.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
+    const entryUpshot = upshot(engine, firstBefore, lastAfter, totalVp, !entryCrosses);
+    if (entryCrosses) entryUpshot.defcon = defconFromItems(matchedItems);
+
+    const extraFacts = sliced ? [] : notable
+      .filter(n => (n.step === null || !assignedSteps.has(n.step)) && !(n.line.mark === "🎲" && allRolls.length > 0))
+      .map(n => n.line);
+    const hasAnySpaceRoll = allRolls.some(r => r.type === "SPACE_RACE");
+    const entryNotes = sliced ? [] : e.lines.filter((l, j) => {
+      if (e.steps[j] !== null || !isOutcomeNote(l, false)) return false;
+      if (hasAnySpaceRoll && l.msg.key === "log:change.space") return false;
+      return true;
+    });
+
+    out.push({
+      entry: e,
+      rolls: allRolls,
+      upshot: entryUpshot,
+      parts,
+      extraFacts,
+      notes: entryNotes,
+      sliced,
+    });
+  });
+
+  return out.filter(item =>
+    !(item.entry.phase === "HEADLINE" && item.entry.title.key !== "log:entry.headlines" && revealedTurns.has(item.entry.turn)),
+  );
 }
 
 /** The scoring card of each scoring slot, by the cards' names. */

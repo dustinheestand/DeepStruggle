@@ -13,7 +13,8 @@ import { startOnlineGame, nextTurnNote } from "../../../web/ui/src/game/online_s
 import { renderEnglish } from "../../../web/ui/src/i18n";
 import { lineEnglish } from "../../../web/ui/src/game/log";
 import {
-  REGIONS, SCORING_VALUES, countriesById, roundsIn, history, notableLines, regionCounts, revealed, sinceLastMove,
+  REGIONS, SCORING_VALUES, countriesById, roundsIn, history, notableLines, outcomeForSteps, regionCounts, revealed,
+  sinceLastMove,
 } from "../../../web/ui/src/play/summary";
 
 const engine = await WasmEngine.load(pathToFileURL(process.argv[2]).href);
@@ -352,6 +353,100 @@ const boycottAndCiaOk =
   ciaEntry.parts[0].player === "US" &&
   ciaEntry.parts[1].player === "USSR";
 
+// 5. Outcome modal summaries (`outcomeForSteps`): single-step die roll, sliced realignment,
+//    turn-end crossing DEFCON recovery, multi-player slicing, and simultaneous headline reveal.
+const SOC_GOV = 7;
+const IRAN = 25, LIBYA = 30;
+const coupSess = makeActionRoundSession(1, -1, [1, 2], [SOC_GOV, 3, 4], save => {
+  (save.us_influence as number[])[IRAN] = 2;
+  (save.ussr_influence as number[])[IRAN] = 0;
+  save.defcon = 5;
+});
+applyMust(coupSess, DT.SELECT_CARD, SOC_GOV);
+applyMust(coupSess, DT.SELECT_PLAY_MODE, RES.OPS_COUP);
+const coupRefused = coupSess.apply({ decision_type: DT.POINT_NODE, primary_id: IRAN, secondary_id: 0, flags: 0 }, 4);
+if (coupRefused) throw new Error(coupRefused);
+const coupStep = coupSess.steps.length;
+const coupOut = outcomeForSteps(
+  engine, coupSess.start!, coupSess.steps, redactState(coupSess.state(), "USSR").action_logs || [], coupStep, coupStep,
+);
+const coupIran = coupOut[0]?.upshot.countries.find(c => c.id === IRAN);
+const outcomeCoupOk =
+  coupOut.length === 1 &&
+  coupOut[0].rolls.length === 1 &&
+  coupOut[0].rolls[0].type === "COUP" &&
+  coupOut[0].rolls[0].success === true &&
+  coupIran?.us === -2 && coupIran?.ussr === 1 &&
+  coupOut[0].upshot.regions.some(r => r.name === "Middle East") &&
+  JSON.stringify(coupOut[0].upshot.defcon) === "[5,4]" &&
+  coupOut[0].parts.every(p => p.facts.every(l => l.mark !== "🎲"));
+
+// Multi-step realignment: 2nd roll slice shows only the 2nd country's roll & upshot.
+const realignSess = makeActionRoundSession(2, 1, [SOC_GOV, 1, 2], [3, 4], save => {
+  (save.ussr_influence as number[])[EGYPT] = 3;
+  (save.us_influence as number[])[EGYPT] = 1;
+  (save.ussr_influence as number[])[LIBYA] = 3;
+  (save.us_influence as number[])[LIBYA] = 1;
+  save.defcon = 5;
+});
+applyMust(realignSess, DT.SELECT_CARD, SOC_GOV);
+applyMust(realignSess, DT.SELECT_PLAY_MODE, RES.OPS_REALIGN);
+applyMust(realignSess, DT.POINT_NODE, EGYPT);
+const stepEgypt = realignSess.steps.length;
+applyMust(realignSess, DT.POINT_NODE, LIBYA);
+const stepLibya = realignSess.steps.length;
+const realignLogs = redactState(realignSess.state(), "US").action_logs || [];
+const libyaOnly = outcomeForSteps(engine, realignSess.start!, realignSess.steps, realignLogs, stepLibya, stepLibya);
+const bothRealign = outcomeForSteps(engine, realignSess.start!, realignSess.steps, realignLogs, stepEgypt, stepLibya);
+const outcomeRealignSliceOk =
+  libyaOnly.length === 1 &&
+  libyaOnly[0].rolls.length === 1 &&
+  libyaOnly[0].rolls[0].country_id === LIBYA &&
+  libyaOnly[0].upshot.countries.every(c => c.id === LIBYA) &&
+  bothRealign.length === 1 &&
+  bothRealign[0].rolls.length === 2;
+
+// Battleground coup on Turn 1 AR6 crossing into Turn End: recovers DEFCON 5->4 on play and 4->5 on Turn End.
+const RED_SCARE = 31;
+const turnEndCoupSess = makeActionRoundSession(1, 1, [RED_SCARE, 4], [8, 9], save => {
+  save.action_round = 6;
+  save.defcon = 5;
+  (save.ussr_influence as number[])[IRAN] = 2;
+  (save.us_influence as number[])[IRAN] = 0;
+});
+applyMust(turnEndCoupSess, DT.SELECT_CARD, RED_SCARE);
+applyMust(turnEndCoupSess, DT.SELECT_PLAY_MODE, RES.OPS_COUP);
+const teRefused = turnEndCoupSess.apply({ decision_type: DT.POINT_NODE, primary_id: IRAN, secondary_id: 0, flags: 0 }, 4);
+if (teRefused) throw new Error(teRefused);
+const teStep = turnEndCoupSess.steps.length;
+const teOut = outcomeForSteps(
+  engine, turnEndCoupSess.start!, turnEndCoupSess.steps, redactState(turnEndCoupSess.state(), "US").action_logs || [], teStep, teStep,
+);
+const outcomeTurnEndCrossOk =
+  teOut.length === 2 &&
+  teOut[0].entry.phase === "ACTION_ROUND" &&
+  teOut[0].rolls.length === 1 &&
+  JSON.stringify(teOut[0].upshot.defcon) === "[5,4]" &&
+  teOut[1].entry.phase === "TURN_END" &&
+  JSON.stringify(teOut[1].upshot.defcon) === "[4,5]";
+
+// Multi-player play slicing (EEU) & automatic opponent event (Sadat) & Headline reveal.
+const eeuUsPartOut = outcomeForSteps(engine, eeuSess.start!, eeuSess.steps, ussrLogsDone, 7, 9);
+const eeuUssrOpsOut = outcomeForSteps(engine, eeuSess.start!, eeuSess.steps, usLogsDone, 10, 13);
+const sadatOut = outcomeForSteps(engine, sadatSess.start!, sadatSess.steps, sadatUsLogs, 1, sadatSess.steps.length);
+const hlRevealOut = outcomeForSteps(engine, hlSess.start!, hlSess.steps, redactState(hlSess.state(), "US").action_logs || [], 1, 2);
+const outcomeMultiAndHlOk =
+  eeuUsPartOut.length === 1 && eeuUsPartOut[0].parts.length === 1 &&
+  eeuUsPartOut[0].parts[0].player === "US" && polandOf(eeuUsPartOut[0].parts[0].upshot.countries) === -2 &&
+  eeuUssrOpsOut.length === 1 && eeuUssrOpsOut[0].parts.length === 1 &&
+  eeuUssrOpsOut[0].parts[0].player === "USSR" && polandOf(eeuUssrOpsOut[0].parts[0].upshot.countries) === 1 &&
+  sadatOut.length === 1 && sadatOut[0].parts.length === 2 &&
+  egyptOf(sadatOut[0].parts[0].upshot.countries)?.ussr === -3 &&
+  egyptOf(sadatOut[0].parts[1].upshot.countries)?.ussr === 1 &&
+  hlRevealOut.length === 1 &&
+  renderEnglish(hlRevealOut[0].entry.title).startsWith("Headlines: ") &&
+  hlRevealOut[0].parts.some(p => p.notes.some(l => l.msg.key === "log:headline.order"));
+
 const checks = {
   entries: h.length > 20,
   regions_told: h.some(e => e.upshot.regions.length > 0),
@@ -371,6 +466,10 @@ const checks = {
   sadat_auto_event_split: sadatSplitOk,
   headline_split: headlineSplitOk,
   boycott_and_cia: boycottAndCiaOk,
+  outcome_coup: outcomeCoupOk,
+  outcome_realign_slice: outcomeRealignSliceOk,
+  outcome_turn_end_cross: outcomeTurnEndCrossOk,
+  outcome_multi_and_hl: outcomeMultiAndHlOk,
   reveals: reveals > 0,
   scoring_values: scoringValuesOk,
   rounds: roundsOk && roundsSeen > 0,
