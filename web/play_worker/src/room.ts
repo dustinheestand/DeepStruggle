@@ -18,6 +18,8 @@ export interface RoomData {
   /** The engine fingerprint of the page that made the room. */
   engine: string;
   created: string;
+  /** ISO timestamp of the last move, abandon, or rewind (absent on older rooms before the index). */
+  updated?: string;
   seats: Record<Seat, string>;
   steps: WireStep[];
   /** Each seat's phones to tell when it is that seat's move, with the seat's page to open. */
@@ -381,4 +383,58 @@ export function rewindRoom(d: RoomData, to: unknown, from: unknown): string | nu
   delete d.pendingNotify;
   d.rewinds = (d.rewinds ?? 0) + 1;
   return null;
+}
+
+/** One entry in the relay's recent-rooms index (returned by `GET /rooms` with `INDEX_TOKEN`). */
+export interface RoomIndexEntry {
+  room: string;
+  seed: number;
+  engine: string;
+  created: string;
+  updated: string;
+  steps: number;
+  rewinds: number;
+  abandoned?: Abandoned;
+  seats: Record<Seat, string>;
+}
+
+/** Most recent rooms kept in the singleton index Durable Object. */
+export const MAX_INDEX_ENTRIES = 200;
+
+/** Summary of `d` for the recent-rooms index. Older rooms without `updated` fall back to
+ *  `abandoned.at` or `created` so backfilling them on read never bumps them above newer games. */
+export function roomIndexEntry(d: RoomData): RoomIndexEntry {
+  return {
+    room: d.room,
+    seed: d.seed,
+    engine: d.engine,
+    created: d.created,
+    updated: d.updated ?? d.abandoned?.at ?? d.created,
+    steps: d.steps.length,
+    rewinds: d.rewinds ?? 0,
+    ...(d.abandoned ? { abandoned: d.abandoned } : {}),
+    seats: { US: d.seats.US, USSR: d.seats.USSR },
+  };
+}
+
+/** Insert or update `entry` in `list`, newest `updated` first, capped to `maxEntries`. */
+export function upsertRoomIndex(
+  list: readonly RoomIndexEntry[],
+  entry: RoomIndexEntry,
+  maxEntries = MAX_INDEX_ENTRIES,
+): RoomIndexEntry[] {
+  let prev: RoomIndexEntry | undefined;
+  const rest: RoomIndexEntry[] = [];
+  for (const item of list) {
+    if (item.room === entry.room) prev = item;
+    else rest.push(item);
+  }
+  const merged: RoomIndexEntry = prev && prev.updated > entry.updated
+    ? { ...entry, updated: prev.updated }
+    : { ...entry };
+  rest.push(merged);
+  rest.sort((a, b) =>
+    b.updated.localeCompare(a.updated) || b.created.localeCompare(a.created) || a.room.localeCompare(b.room)
+  );
+  return rest.slice(0, Math.max(1, maxEntries));
 }

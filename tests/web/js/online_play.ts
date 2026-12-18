@@ -18,9 +18,9 @@ import {
 } from "../../../web/ui/src/game/online_session";
 import { redactState } from "../../../web/ui/src/game/view";
 import {
-  NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, RoomData, applyHeadline, applyMove, handleNotifyProbeReply, headlineFor,
-  isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf, rewindRoom, schedulePendingNotify,
-  seatOf, snapshot, stepPendingNotifyAlarm, syncMessage,
+  NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove, handleNotifyProbeReply,
+  headlineFor, isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf, rewindRoom,
+  roomIndexEntry, schedulePendingNotify, seatOf, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
@@ -534,6 +534,47 @@ const badHereRejected =
   parseClientMessage(JSON.stringify({ t: "here", id: -1, here: true })) === null &&
   parseClientMessage(JSON.stringify({ t: "here", id: 1, here: "yes" })) === null;
 
+// ---- recent-rooms index (roomIndexEntry, upsertRoomIndex) -----------------------------------------
+const oldRoom: RoomData = {
+  room: "oldRoom0000000001", seed: 101, engine: "eng", created: "2026-11-28T04:00:00.000Z",
+  seats: { US: "us1", USSR: "ru1" }, steps: [[1, 2, 3, 4], [1, 2, 3, 5]],
+};
+const resignedOldRoom: RoomData = {
+  room: "resigned000000002", seed: 102, engine: "eng", created: "2026-12-01T00:00:00.000Z",
+  abandoned: { by: "US", at: "2026-12-02T12:00:00.000Z", forfeit: true },
+  seats: { US: "us2", USSR: "ru2" }, steps: [[1, 2, 3, 4]],
+};
+const activeRoom: RoomData = {
+  room: "active00000000003", seed: 103, engine: "eng", created: "2026-12-10T00:00:00.000Z",
+  updated: "2026-12-18T10:00:00.000Z", seats: { US: "us3", USSR: "ru3" }, steps: [[1, 2, 3, 4]], rewinds: 1,
+};
+let idxList: RoomIndexEntry[] = [];
+idxList = upsertRoomIndex(idxList, roomIndexEntry(oldRoom));
+idxList = upsertRoomIndex(idxList, roomIndexEntry(activeRoom));
+idxList = upsertRoomIndex(idxList, roomIndexEntry(resignedOldRoom));
+const indexOrderOk =
+  idxList.length === 3 &&
+  idxList[0].room === "active00000000003" && idxList[0].rewinds === 1 && idxList[0].seats.USSR === "ru3" &&
+  idxList[1].room === "resigned000000002" && idxList[1].updated === "2026-12-02T12:00:00.000Z" &&
+  idxList[2].room === "oldRoom0000000001" && idxList[2].updated === "2026-11-28T04:00:00.000Z" && idxList[2].steps === 2;
+// Backfill / update preserves newer `updated` timestamp and deduplicates by room.
+const staleUpdate: RoomIndexEntry = { ...roomIndexEntry(activeRoom), updated: "2026-12-10T00:00:00.000Z", steps: 9 };
+const idxAfterStale = upsertRoomIndex(idxList, staleUpdate);
+const indexPreservesNewerUpdated =
+  idxAfterStale.length === 3 &&
+  idxAfterStale[0].room === "active00000000003" &&
+  idxAfterStale[0].updated === "2026-12-18T10:00:00.000Z" &&
+  idxAfterStale[0].steps === 9;
+// Cap drops oldest entries.
+const idxCapped = upsertRoomIndex(idxList, roomIndexEntry({
+  room: "newest00000000004", seed: 104, engine: "eng", created: "2026-12-18T11:00:00.000Z",
+  updated: "2026-12-18T12:00:00.000Z", seats: { US: "us4", USSR: "ru4" }, steps: [],
+}), 2);
+const indexCapOk =
+  idxCapped.length === 2 &&
+  idxCapped[0].room === "newest00000000004" &&
+  idxCapped[1].room === "active00000000003";
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -567,5 +608,8 @@ Object.assign(checks, {
   notify_rewind_clears: rewindClearsNotify,
   notify_forfeit_sends: forfeitSends,
   notify_bad_here_rejected: badHereRejected,
+  index_order_and_backfill: indexOrderOk,
+  index_preserves_newer_updated: indexPreservesNewerUpdated,
+  index_cap_evicts_oldest: indexCapOk,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

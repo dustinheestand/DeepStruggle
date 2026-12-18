@@ -4,6 +4,8 @@
 Run from the repo root, with PYTHONPATH=.:build/release:
 
     review_game.py GAME [--side USSR|US] [--model m.pt] [--turns 1,2] [--model-games 24]
+    review_game.py --latest --side USSR|US
+    review_game.py --room <room-id> --side USSR|US
 
 GAME can be:
   - A two-player play.html / workbench online URL (?room=<room>&seat=<secret>[&invite=...]),
@@ -164,9 +166,48 @@ def network_path(label: str) -> Optional[str]:
 
 
 def prepare(a: argparse.Namespace) -> Dict[str, Any]:
-    """Turn a play.html URL, relay snapshot, record, or export into a verified replay with flat actions."""
+    """Turn a play.html URL, indexed room, relay snapshot, record, or export into a verified replay."""
     fp = fingerprint()
-    meta: Dict[str, Any] = {"source": str(a.game), "engine": fp, "online": bool(a.online)}
+    meta: Dict[str, Any] = {"source": str(a.game or a.room or ("--latest" if a.latest else "")), "engine": fp, "online": bool(a.online)}
+
+    if getattr(a, "latest", False) or getattr(a, "room", None):
+        try:
+            replay_path, doc, snap = fetch_online_game.fetch_indexed_and_rebuild(
+                room_id=getattr(a, "room", None),
+                relay=getattr(a, "relay", None),
+                token=getattr(a, "token", None),
+            )
+        except Exception as exc:
+            fail(str(exc))
+            raise AssertionError
+        a.online = True
+        md = doc["metadata"]
+        room = str(md["room"])
+        side = a.side
+        if side not in ("US", "USSR"):
+            fail(f"fetched room {room} from the relay index (has both seats); pass --side US or --side USSR.")
+        meta.update(
+            source=f"online:{room}",
+            id=f"online_{room}_{side}",
+            room=room,
+            online=True,
+            result=md.get("result"),
+            undos=int(snap.get("rewinds") or 0),
+            opponent=None,
+            opponent_search=None,
+            side=side,
+            integrity=f"fetched room {room} from the play relay index and re-ran all {len(doc['steps'])} steps cleanly",
+        )
+        rd = pathlib.Path("reviews") / meta["id"]
+        rd.mkdir(parents=True, exist_ok=True)
+        meta["replay"] = str(rd / "game.tslog.json")
+        json.dump(doc, open(meta["replay"], "w"))
+        print(f"online room {room} (seed {md['seed']}, saved {replay_path}) -> reviewing {side}", flush=True)
+        return meta
+
+    if not a.game:
+        fail("provide a game file/URL, or pass --latest / --room <room-id>")
+        raise AssertionError
 
     if fetch_online_game.is_online_url(a.game):
         try:
@@ -1048,10 +1089,13 @@ def play_model_games(meta: Dict[str, Any], a: argparse.Namespace, reviewer: Dict
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("game", help="play.html/relay URL, ts-game-*.json record, RoomSnapshot JSON, or .tslog.json replay")
+    ap.add_argument("game", nargs="?", help="play.html/relay URL, ts-game-*.json record, RoomSnapshot JSON, or .tslog.json replay")
+    ap.add_argument("--latest", action="store_true", help="fetch and review the latest non-empty online room from GET /rooms")
+    ap.add_argument("--room", help="fetch and review a specific online room ID from GET /rooms")
     ap.add_argument("--side", choices=["USSR", "US"])
     ap.add_argument("--online", action="store_true", help="a two-person online game (play.html): auto-detected for online URLs and online replays")
     ap.add_argument("--relay", help=f"play relay base URL for play.html links (default: TS_PLAY_ENDPOINT or {fetch_online_game.DEFAULT_PLAY_RELAY})")
+    ap.add_argument("--token", help=f"Bearer token for GET /rooms (default: TS_PLAY_INDEX_TOKEN or {fetch_online_game.DEFAULT_TOKEN_PATH})")
     ap.add_argument("--model", help="review with this checkpoint instead of the strongest rated model")
     ap.add_argument("--turns", help="only analyse these turns, e.g. 1,2 (the rest still appear, without analysis)")
     ap.add_argument("--final-worlds", type=int, default=512, help="worlds for comparing whole lines")

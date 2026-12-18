@@ -27,6 +27,12 @@ list and pushes each new step to both pages over a WebSocket.
   through normal `move` so the other side's card is revealed first.
 * `GET /rooms/<room>?seat=<secret>`: the game so far as JSON (seed, steps, `abandoned`), for a
   script or the phone page's list of games.
+* `GET /rooms?limit=20` (`Authorization: Bearer <INDEX_TOKEN>`): up to 200 most recently updated
+  rooms (newest first), with room id, seed, engine, timestamps, step count, `abandoned`, and both
+  `seats` secrets, kept in a reserved `__index__` Durable Object in `ROOMS`. Disabled (HTTP 404)
+  when the secret `INDEX_TOKEN` is unset; never sends CORS headers so browsers cannot read it.
+  Every room creation, move, headline reveal, abandon, rewind, and existing-room read/connect
+  upserts into the index (preserving older rooms' real timestamps on read-only backfill).
 * `POST /rooms/<room>/abandon?seat=<secret>` `{forfeit?}`: give the game up. The relay refuses
   further moves and tells both pages (`abandoned`); the steps stay. Abandoned, both lists drop it
   and no more pushes go out; resigned (`forfeit: true`), the other side has won, and its phones
@@ -99,6 +105,11 @@ npx wrangler deploy          # prints the Worker's URL: https://ts-play-relay.<s
 
 To keep strangers from making games, set a password: `npx wrangler secret put CREATE_PASSWORD`
 (locally, `CREATE_PASSWORD=...` in `.dev.vars`, which git ignores). Without it anyone may.
+
+To let local analysis scripts (such as `deepstruggle-review`'s `fetch_online_game.py --list` /
+`--latest`) find recent games without pasting room links, set a dedicated Bearer token:
+`npx wrangler secret put INDEX_TOKEN` and save the same token locally in `data/play_index_token`
+(git-ignored) or `TS_PLAY_INDEX_TOKEN`. Without `INDEX_TOKEN`, `GET /rooms` returns 404.
 
 For turn notifications, make a VAPID key pair (P-256): put its public key (uncompressed point,
 base64url) in `wrangler.toml` as `VAPID_PUBLIC`, and its private JWK in the secret:

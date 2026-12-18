@@ -33,21 +33,33 @@ PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/s
 - If you haven't built or verified the engine yet, pass `--info-only` first to read the room's `engine` fingerprint, `seed`, `side`, and step count without loading `ts_engine`.
 - You can also pass the URL directly to `review_game.py "<url>"`, or run `fetch_online_game.py` once (network) and then run `review_game.py` offline against `data/replays/ts_online_<room>.tslog.json` (which lets you review both `--side USSR` and `--side US` from one fetch).
 
-#### B. Otherwise, check local files first (before asking the user)
+#### B. Otherwise, check the play relay index and local files first (before asking the user)
 
-1. **`~/Downloads` (sandbox trap!):** run `ls -lt ~/Downloads` — **do not** use a shell glob like `ls ~/Downloads/ts*`, because inside a restricted sandbox zsh swallows the permission error and reports `no matches found` instead of `Operation not permitted`. If `ls -lt ~/Downloads` fails with `Operation not permitted`, retry outside the sandbox. Look for the newest matching file:
+1. **Two-player online games — play relay index (`GET /rooms`):**
+   If `data/play_index_token` (git-ignored) or `TS_PLAY_INDEX_TOKEN` is present, list recent rooms on `https://ts-play-relay.ts-play-relay-worker.workers.dev` directly (needs network access — retry outside the sandbox if blocked):
+
+   ```bash
+   PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --list
+   PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --latest
+   # or a specific room from --list:
+   PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --room <room-id>
+   ```
+
+   - `--latest` picks the most recently updated non-empty room, downloads its snapshot, verifies every step against the local engine, and saves `data/replays/ts_online_<room>.tslog.json`. (You can also run `review_game.py --latest --side USSR` directly.)
+   - Because an indexed room has both seats, pass `--side USSR` and/or `--side US` to `review_game.py` (or ask which side the user played if reviewing only one side).
+   - Rooms created before the index was deployed are backfilled automatically the first time either player opens `play.html` (*My games*).
+2. **`~/Downloads` (sandbox trap!):** run `ls -lt ~/Downloads` — **do not** use a shell glob like `ls ~/Downloads/ts*`, because inside a restricted sandbox zsh swallows the permission error and reports `no matches found` instead of `Operation not permitted`. If `ls -lt ~/Downloads` fails with `Operation not permitted`, retry outside the sandbox. Look for the newest matching file:
    - `ts_workbench_online_<room>_<side>.tslog.json` — two-player online **Download game** (offered once the game ends in `play.html` or the workbench; filename already gives `<room>` and `<side>`, and `review_game.py` auto-enables `--online`).
    - `ts-game-*.json` — **Download record** (preferred for games vs AI, from the game-over dialog or *Result* button: names `human_side`, opponent model/search, and any forced dice).
    - `ts_workbench_*.tslog.json` or `ts_replay*.tslog.json` — **Export Replay** (does not name which side the human played, so ask if unclear).
-2. **Inside the repo:** check `ls -lt data/replays/` (for `ts_online_*.tslog.json`, `ts_workbench_online_*.tslog.json`, `stats_*.tslog.json`) and `reviews/*/play_by_play.json` (in case the game was already downloaded or reviewed).
+3. **Inside the repo:** check `ls -lt data/replays/` (for `ts_online_*.tslog.json`, `ts_workbench_online_*.tslog.json`, `stats_*.tslog.json`) and `reviews/*/play_by_play.json` (in case the game was already downloaded or reviewed).
 
-#### C. If no link was given and no new local file exists — ask immediately
+#### C. If still not found — ask immediately
 
-**Do not try to list games from the play relay, query Cloudflare/`wrangler` for online rooms, or scrape deployed JS bundles.** `web/play_worker/` stores one Cloudflare Durable Object per room and exposes **no endpoint to list rooms** (`GET /rooms/<room>?seat=<secret>` requires both `room` and a seat secret). Recent room links exist **only** in the player's browser `localStorage` under key `ts.play.games` (`[{room, side, url, at}, ...]`, up to 20 rooms) on `https://dustinheestand.github.io/DeepStruggle/play.html` (and in any Discord or ntfy turn-notification links the player configured).
+**Do not try to scrape deployed JS bundles or query Cloudflare/`wrangler` for Durable Object IDs.** If `data/play_index_token` is not configured, or the game isn't in `--list` yet (e.g. finished before the index was deployed and `play.html` hasn't been reopened yet), recent room links live in the player's browser `localStorage` under key `ts.play.games` (`[{room, side, url, at}, ...]`, up to 20 rooms) on `https://dustinheestand.github.io/DeepStruggle/play.html` (and in any Discord or ntfy turn-notification links).
 
-- Only if you have live browser access to the **user's own logged-in browser profile** where they played on `dustinheestand.github.io` can you read `JSON.parse(localStorage.getItem("ts.play.games"))` from `play.html`. A fresh headless browser profile (or desktop Chrome if they played on their phone) will not have it.
-- Otherwise, tell the user straight away that the relay doesn't have a room list, and ask for one of:
-  - **Two-player online game:** paste their `play.html?room=...&seat=...` link (from `https://dustinheestand.github.io/DeepStruggle/play.html` or a Discord/ntfy turn notification — `seat` tells you which side they played automatically), **or** click **Download game** on the finished game (saves `ts_workbench_online_<room>_<side>.tslog.json` to `~/Downloads`).
+- Ask the user straight away for one of:
+  - **Two-player online game:** open `https://dustinheestand.github.io/DeepStruggle/play.html` (*My games*, which automatically backfills existing rooms into the relay index), **or** paste their `play.html?room=...&seat=...` link, **or** click **Download game** on the finished game (`ts_workbench_online_<room>_<side>.tslog.json`).
   - **Game vs AI:** click **Download record** (`ts-game-*.json`) in the game-over dialog or *Result* button. Warn players not to take back moves in the web UI before downloading, because that trims the saved game. *(Only if they clicked *Add to database* against a stats worker they own with `wrangler login`, AI games can also be pulled with `tools/game_stats.py fetch`.)*
 
 ### 2. Set up the repo
@@ -76,7 +88,8 @@ From the repo root, in the background:
 # Single-player record or export:
 PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/review_game.py <game-file> [--side USSR|US]
 
-# Two-player online game (pass play.html URL, ts_workbench_online_*.tslog.json, or data/replays/ts_online_<room>.tslog.json):
+# Two-player online game (latest from index, room ID, play.html URL, or downloaded replay):
+PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/review_game.py --latest --side USSR
 PYTHONPATH=.:build/release .venv/bin/python .agents/skills/deepstruggle-review/scripts/review_game.py "<play.html-url-or-replay>" [--side USSR|US]
 ```
 

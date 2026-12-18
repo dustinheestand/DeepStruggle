@@ -1301,10 +1301,13 @@ def _load_cards() -> Dict[int, Any]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Self-perceived luck audit for a Deep Struggle replay, play.html URL, or review JSON.")
-    ap.add_argument("target", help="play.html/relay URL, RoomSnapshot JSON, replay (.tslog.json), or existing play_by_play.json")
+    ap.add_argument("target", nargs="?", help="play.html/relay URL, RoomSnapshot JSON, replay (.tslog.json), or existing play_by_play.json")
+    ap.add_argument("--latest", action="store_true", help="audit the latest non-empty online room from GET /rooms")
+    ap.add_argument("--room", help="audit a specific online room ID from GET /rooms")
     ap.add_argument("--side", choices=["USSR", "US", "both"], default=None)
     ap.add_argument("--online", action="store_true", help="Two-person online game (auto-detected for online URLs and online replays)")
     ap.add_argument("--relay", help=f"Play relay base URL for play.html links (default: TS_PLAY_ENDPOINT or {fetch_online_game.DEFAULT_PLAY_RELAY})")
+    ap.add_argument("--token", help=f"Bearer token for GET /rooms (default: TS_PLAY_INDEX_TOKEN or {fetch_online_game.DEFAULT_TOKEN_PATH})")
     ap.add_argument("--model", help="Path to reviewer checkpoint .pt (inferred from play_by_play.json if omitted)")
     ap.add_argument("--worlds", type=int, default=DEFAULT_LUCK_WORLDS)
     ap.add_argument("--turns", help="Only audit these turns, e.g. 1,2")
@@ -1317,7 +1320,21 @@ def main() -> None:
     doc: Dict[str, Any]
     src: Optional[pathlib.Path] = None
 
-    if fetch_online_game.is_online_url(a.target):
+    if a.latest or a.room:
+        dest, doc, _ = fetch_online_game.fetch_indexed_and_rebuild(room_id=a.room, relay=a.relay, token=a.token)
+        replay_path = str(dest)
+        online = True
+        sides = ["USSR", "US"] if a.side in (None, "both") else [a.side]
+        if not a.model:
+            import review_game
+            model_path = review_game.strongest_model()["path"]
+        else:
+            model_path = a.model
+        play = DEFAULT_PLAY
+    elif not a.target:
+        ap.error("provide a target file/URL, or --latest / --room <id>")
+        return
+    elif fetch_online_game.is_online_url(a.target):
         dest, doc, _ = fetch_online_game.fetch_and_rebuild(a.target, relay=a.relay)
         replay_path = str(dest)
         online = True

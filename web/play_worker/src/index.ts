@@ -3,6 +3,7 @@
  * room's Durable Object, which keeps the game's steps and passes them between the two pages.
  *
  *   POST /rooms                      {engine, password} -> {room, seed, seats: {US, USSR}}
+ *   GET  /rooms?limit=20             (Authorization: Bearer <INDEX_TOKEN>) -> {rooms: RoomIndexEntry[]}
  *   GET  /rooms/<room>?seat=<secret>                   -> the game so far (RoomSnapshot)
  *   GET  /rooms/<room>/ws?seat=<secret>  (WebSocket)   -> the live game (online_protocol.ts)
  *   POST /rooms/<room>/push?seat=<secret> {subscription, url} -> tell this phone when it is the seat's move
@@ -25,9 +26,10 @@ import {
   SubscribeRequest, UnsubscribeRequest,
 } from "../../ui/src/game/online_protocol";
 import {
-  DiscordTarget, NtfyTarget, RoomData, addPushTarget, applyHeadline, applyMove, handleNotifyProbeReply, headlineFor,
-  notifyBody, onlineOf, parseClientMessage, presenceOf, removePushTarget, rewindRoom, schedulePendingNotify, seatOf,
-  setDiscordTarget, setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage,
+  DiscordTarget, MAX_INDEX_ENTRIES, NtfyTarget, RoomData, RoomIndexEntry, addPushTarget, applyHeadline, applyMove,
+  handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf, removePushTarget,
+  rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, setDiscordTarget, setNtfyTarget, snapshot,
+  stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "./room";
 import {
   DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, normalizeDiscordWebhook, sendDiscord, sendNtfy, sendPush,
@@ -47,6 +49,9 @@ export interface Env {
   /** The password for making rooms (a secret): unset, anyone may make one. Joining and playing a
    *  room need only its seat's link. */
   CREATE_PASSWORD?: string;
+  /** Optional Bearer token guarding `GET /rooms` (recent-rooms index with seat secrets for local
+   *  analysis scripts): unset, `GET /rooms` returns 404. */
+  INDEX_TOKEN?: string;
 }
 
 function ntfyOrigin(env: Env): string | null {
@@ -67,6 +72,8 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 }
 
 const ROOM_RE = /^[A-Za-z0-9_-]{16,32}$/;
+/** Reserved singleton Durable Object name inside ROOMS holding the recent-rooms index (does not match ROOM_RE). */
+const INDEX_DO_NAME = "__index__";
 
 function randomToken(bytes: number): string {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
@@ -138,6 +145,20 @@ export default {
       }
     }
 
+    if (url.pathname === "/rooms" && req.method === "GET") {
+      if (!env.INDEX_TOKEN) return json({ error: "room index is disabled" }, 404, null);
+      const auth = req.headers.get("Authorization") ?? "";
+      const mAuth = auth.match(/^Bearer\s+(.+)$/i);
+      const token = mAuth ? mAuth[1].trim() : "";
+      if (!token || !(await sameSecret(token, env.INDEX_TOKEN))) {
+        return json({ error: "unauthorized" }, 401, null);
+      }
+      const rawLimit = Number(url.searchParams.get("limit") ?? "20");
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_INDEX_ENTRIES, Math.floor(rawLimit))) : 20;
+      const rooms = await env.ROOMS.get(env.ROOMS.idFromName(INDEX_DO_NAME)).listIndex(limit);
+      return json({ rooms }, 200, null);
+    }
+
     if (url.pathname === "/rooms" && req.method === "POST") {
       if (!origin) return json({ error: "origin not allowed" }, 403, null);
       const body = await req.json().catch(() => null) as Partial<Record<keyof CreateRoomRequest, unknown>> | null;
@@ -151,7 +172,8 @@ export default {
       const room = randomToken(12);
       const seed = crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000;
       const seats = { US: randomToken(18), USSR: randomToken(18) };
-      const data: RoomData = { room, seed, engine, created: new Date().toISOString(), seats, steps: [] };
+      const now = new Date().toISOString();
+      const data: RoomData = { room, seed, engine, created: now, updated: now, seats, steps: [] };
       await env.ROOMS.get(env.ROOMS.idFromName(room)).init(data);
       const reply: CreateRoomResponse = { room, seed, seats };
       return json(reply, 200, origin);
@@ -292,6 +314,8 @@ interface Attachment {
 /** One game. Its sockets hibernate between moves, so an idle game costs nothing. */
 export class Room extends DurableObject<Env> {
   private data: RoomData | null | undefined = undefined;
+  /** Last index snapshot signature pushed from this DO instance, to avoid redundant index writes on reads. */
+  private indexedSig = "";
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -308,15 +332,46 @@ export class Room extends DurableObject<Env> {
     if (this.data) await this.ctx.storage.put("room", this.data);
   }
 
+  private async syncIndex(d: RoomData): Promise<void> {
+    const entry = roomIndexEntry(d);
+    const sig = `${entry.steps}:${entry.rewinds}:${entry.abandoned?.at ?? ""}:${entry.updated}`;
+    if (this.indexedSig === sig) return;
+    try {
+      await this.env.ROOMS.get(this.env.ROOMS.idFromName(INDEX_DO_NAME)).upsertIndex(entry);
+      this.indexedSig = sig;
+    } catch (e) {
+      console.warn("index upsert failed:", e);
+    }
+  }
+
+  private touchIndex(d: RoomData): void {
+    this.ctx.waitUntil(this.syncIndex(d));
+  }
+
+  /** Singleton index DO (`__index__`): upsert one room summary. */
+  async upsertIndex(entry: RoomIndexEntry): Promise<void> {
+    const cur = (await this.ctx.storage.get<RoomIndexEntry[]>("rooms_index")) ?? [];
+    await this.ctx.storage.put("rooms_index", upsertRoomIndex(cur, entry));
+  }
+
+  /** Singleton index DO (`__index__`): return up to `limit` most recently updated rooms. */
+  async listIndex(limit = 20): Promise<RoomIndexEntry[]> {
+    const cur = (await this.ctx.storage.get<RoomIndexEntry[]>("rooms_index")) ?? [];
+    const n = Math.max(1, Math.min(MAX_INDEX_ENTRIES, Math.floor(limit)));
+    return cur.slice(0, n);
+  }
+
   async init(d: RoomData): Promise<void> {
     if (await this.load()) throw new Error("room exists");
     this.data = d;
     await this.save();
+    await this.syncIndex(d);
   }
 
   async read(secret: string | null) {
     const d = await this.load();
     const side = d ? seatOf(d, secret) : null;
+    if (d && side) this.touchIndex(d);
     return d && side ? snapshot(d, side) : null;
   }
 
@@ -376,12 +431,15 @@ export class Room extends DurableObject<Env> {
       const hadPending = !!d.pendingNotify;
       delete d.pendingNotify;
       if (hadPending) this.clearProbeTags();
-      d.abandoned = { by: side, at: new Date().toISOString(), ...(forfeit ? { forfeit: true } : {}) };
+      const now = new Date().toISOString();
+      d.abandoned = { by: side, at: now, ...(forfeit ? { forfeit: true } : {}) };
+      d.updated = now;
       const winner = side === "US" ? "USSR" : "US";
       const dueAt = forfeit
         ? this.scheduleNotify(d, { side: winner, body: `${side} resigned -- ${winner} wins`, forfeit: true })
         : null;
       await this.save();
+      await this.syncIndex(d);
       this.broadcast({ t: "abandoned", ...d.abandoned });
       await this.syncAlarm(dueAt, hadPending);
     }
@@ -397,7 +455,9 @@ export class Room extends DurableObject<Env> {
     const why = rewindRoom(d, to, from);
     if (why) return why;
     if (hadPending) this.clearProbeTags();
+    d.updated = new Date().toISOString();
     await this.save();
+    await this.syncIndex(d);
     await this.syncAlarm(null, hadPending);
     const seen = this.seen();
     for (const s of this.sockets()) this.send(s.ws, syncMessage(d, s.a.side, seen));
@@ -543,6 +603,7 @@ export class Room extends DurableObject<Env> {
     server.send(JSON.stringify(syncMessage(d, side, this.seen())));
     if (probing) this.send(server, { t: "check", id: p.id });
     this.presence(undefined, server);
+    this.touchIndex(d);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -610,9 +671,11 @@ export class Room extends DurableObject<Env> {
           dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next), headline: true });
         }
       }
+      if (r.kind === "resolved") d.updated = new Date().toISOString();
       await this.save();
       if (r.kind === "resolved") {
         this.broadcast(r.message);
+        this.touchIndex(d);
       } else {
         for (const s of this.sockets()) {
           const h = headlineFor(d, s.a.side);
@@ -639,8 +702,10 @@ export class Room extends DurableObject<Env> {
       d.notifiedAt = d.steps.length;
       dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next) });
     }
+    d.updated = new Date().toISOString();
     await this.save();
     this.broadcast(r.message);
+    this.touchIndex(d);
     await this.syncAlarm(dueAt, hadPending);
   }
 
