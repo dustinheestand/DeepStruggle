@@ -3,10 +3,16 @@
 
 Run from the repo root, with PYTHONPATH=.:build/release:
 
-    review_game.py GAME.json [--side USSR|US] [--model m.pt] [--turns 1,2] [--model-games 24]
+    review_game.py GAME [--side USSR|US] [--model m.pt] [--turns 1,2] [--model-games 24]
 
-GAME.json is the workbench's *Download record* (ts-game-*.json, preferred) or *Export Replay*
-(ts_workbench_*.tslog.json). Writes reviews/<id>/play_by_play.html and play_by_play.json.
+GAME can be:
+  - A two-player play.html / workbench online URL (?room=<room>&seat=<secret>[&invite=...]),
+    a direct play-relay URL (/rooms/<room>?seat=<secret>), or a saved RoomSnapshot JSON;
+  - A two-player downloaded replay (ts_workbench_online_<room>_<side>.tslog.json);
+  - The workbench's *Download record* (ts-game-*.json, preferred for games vs AI); or
+  - An *Export Replay* (ts_workbench_*.tslog.json).
+
+Writes reviews/<id>/play_by_play.html and play_by_play.json.
 
 For every choice the human made: the board, the hand, what they did, what the strongest rated model's
 search would do, and for coups and realignments the win chance after each possible roll. A choice is
@@ -37,6 +43,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import fetch_online_game
 import luck_audit
 import model_games
 import ts_engine as ts
@@ -157,18 +164,79 @@ def network_path(label: str) -> Optional[str]:
 
 
 def prepare(a: argparse.Namespace) -> Dict[str, Any]:
-    """Turn a record or an export into a replay with flat actions, checked against what was played."""
+    """Turn a play.html URL, relay snapshot, record, or export into a verified replay with flat actions."""
+    fp = fingerprint()
+    meta: Dict[str, Any] = {"source": str(a.game), "engine": fp, "online": bool(a.online)}
+
+    if fetch_online_game.is_online_url(a.game):
+        try:
+            replay_path, doc, snap = fetch_online_game.fetch_and_rebuild(a.game, relay=getattr(a, "relay", None))
+        except Exception as exc:
+            fail(str(exc))
+            raise AssertionError
+        a.online = True
+        md = doc["metadata"]
+        room = str(md["room"])
+        side = a.side or md.get("seat_side")
+        if side not in ("US", "USSR"):
+            fail("couldn't tell which side to review from the online link. Pass --side US or --side USSR.")
+        meta.update(
+            id=f"online_{room}_{side}",
+            room=room,
+            online=True,
+            result=md.get("result"),
+            undos=int(snap.get("rewinds") or 0),
+            opponent=None,
+            opponent_search=None,
+            side=side,
+            integrity=f"fetched room {room} from the play relay and re-ran all {len(doc['steps'])} steps cleanly",
+        )
+        rd = pathlib.Path("reviews") / meta["id"]
+        rd.mkdir(parents=True, exist_ok=True)
+        meta["replay"] = str(rd / "game.tslog.json")
+        json.dump(doc, open(meta["replay"], "w"))
+        print(f"online room {room} (seed {md['seed']}, saved {replay_path}) -> reviewing {side}", flush=True)
+        return meta
+
     doc = json.load(open(a.game))
+    if fetch_online_game.is_room_snapshot(doc):
+        try:
+            replay_path, rebuilt = fetch_online_game.rebuild_snapshot(doc)
+        except Exception as exc:
+            fail(str(exc))
+            raise AssertionError
+        a.online = True
+        md = rebuilt["metadata"]
+        room = str(md["room"])
+        side = a.side or md.get("seat_side")
+        if side not in ("US", "USSR"):
+            fail("RoomSnapshot doesn't identify a side. Pass --side US or --side USSR.")
+        meta.update(
+            id=f"online_{room}_{side}",
+            room=room,
+            online=True,
+            result=md.get("result"),
+            undos=int(doc.get("rewinds") or 0),
+            opponent=None,
+            opponent_search=None,
+            side=side,
+            integrity=f"re-ran all {len(rebuilt['steps'])} wire steps from room {room} snapshot cleanly",
+        )
+        rd = pathlib.Path("reviews") / meta["id"]
+        rd.mkdir(parents=True, exist_ok=True)
+        meta["replay"] = str(rd / "game.tslog.json")
+        json.dump(rebuilt, open(meta["replay"], "w"))
+        print(f"online room {room} (seed {md['seed']}, saved {replay_path}) -> reviewing {side}", flush=True)
+        return meta
+
     is_record = "log" in doc
     if not is_record and "steps" not in doc:
-        fail(f"{a.game} is neither a record (ts-game-*.json) nor an Export Replay")
-    fp = fingerprint()
+        fail(f"{a.game} is neither a record (ts-game-*.json), a play.html snapshot, nor an Export Replay")
     game_fp = doc["build"]["engine_fingerprint"] if is_record else doc["metadata"].get("engine_fingerprint")
     if game_fp and game_fp != fp:
         want = doc["build"]["commit"] if is_record else game_fp
         fail(f"this checkout's engine differs from the game's, so the replay isn't trustworthy. "
              f"Run setup_env.sh <repo> {want} first.")
-    meta: Dict[str, Any] = {"source": str(a.game), "engine": fp}
     if is_record:
         s = doc["summary"]
         if s.get("loaded_position") or s.get("debug_overrides"):
@@ -196,12 +264,25 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
             meta["opponent_search"] = None
     else:
         md = doc["metadata"]
-        meta.update(id=hashlib.sha256(json.dumps(md, sort_keys=True).encode()).hexdigest()[:16], result=md.get("result"))
+        detected_online, inferred_side, room_id = fetch_online_game.detect_online_replay(a.game, doc)
+        if detected_online and not a.online:
+            a.online = True
+        meta["online"] = bool(a.online)
+        if room_id:
+            meta["room"] = room_id
         if md.get("start_position"):
             fail("this game started from a loaded position, so it can't be re-driven from its seed.")
-        if a.side not in ("US", "USSR"):
+        side = a.side or inferred_side
+        if side not in ("US", "USSR"):
             fail("an Export Replay doesn't say which side the human played. Ask, then pass --side.")
-        side = a.side
+        if room_id:
+            review_id = f"online_{room_id}_{side}"
+        else:
+            base_hash = hashlib.sha256(json.dumps(md, sort_keys=True).encode()).hexdigest()[:16]
+            review_id = f"{base_hash}_{side}"
+        meta.update(id=review_id, result=md.get("result"))
+        if detected_online:
+            print(f"detected two-player online replay{f' (room {room_id})' if room_id else ''}, online=True, side={side}", flush=True)
         rd = pathlib.Path("reviews") / meta["id"]
         rd.mkdir(parents=True, exist_ok=True)
         st = ts.GameState()
@@ -218,8 +299,9 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
             same = all(k not in got or k in ("legal_actions", "event_tracks") or json.loads(json.dumps(got[k])) == v
                        for k, v in s_["state_snapshot"].items())
             if not same or x["flat_action_idx"] < 0:
+                online_hint = " If this is a two-person online game (play.html), pass --online." if not a.online else ""
                 fail(f"re-running the export stopped matching at step {s_['step_index']}. A forced die is the usual "
-                     f"reason (an export doesn't record them). Use the Download record file instead.")
+                     f"reason (an export doesn't record them). Use the Download record file instead.{online_hint}")
         meta["replay"] = str(rd / "game.tslog.json")
         json.dump(doc, open(meta["replay"], "w"))
         meta["integrity"] = f"re-ran all {len(doc['steps'])} steps; every full state matched the export"
@@ -788,7 +870,13 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
     chunks = [dict(c) for c in data["chunks"]]
     out = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"]
     res = meta.get("result") or {}
-    result = f"{res.get('winner', '?')} won, turn {res.get('end_turn', res.get('turn', '?'))}: {res.get('reason', '')}" if isinstance(res, dict) else str(res)
+    if isinstance(res, dict):
+        w = str(res.get("winner", "?"))
+        turn_s = res.get("end_turn", res.get("turn", "?"))
+        reason_s = res.get("reason", "")
+        result = f"{w.title()}, turn {turn_s}: {reason_s}" if w in ("INCOMPLETE", "ABANDONED", "DRAW") else f"{w} won, turn {turn_s}: {reason_s}"
+    else:
+        result = str(res)
     out.append(f"<h1>{html.escape(intro[0]) if intro else f'Your game as {side}, turn by turn'}</h1><p class='mute'>{html.escape(result)}"
                + (f" · {meta['undos']} moves taken back, so only the line you finally played is here" if meta.get("undos") and not intro else "") + "</p>")
     if intro:
@@ -925,8 +1013,11 @@ def play_model_games(meta: Dict[str, Any], a: argparse.Namespace, reviewer: Dict
     else:
         path = network_path(meta["opponent"]) if meta.get("opponent") else None
         if path is None:
-            why = ("the game file doesn't name the opponent's network" if not meta.get("opponent")
-                   else f"{meta['opponent']} isn't on the leaderboard, so its weights can't be checked")
+            if not meta.get("opponent"):
+                why = ("this was a two-player game (no AI opponent)" if meta.get("online")
+                       else "the game file doesn't name the opponent's network")
+            else:
+                why = f"{meta['opponent']} isn't on the leaderboard, so its weights can't be checked"
             return dict(skipped=why + ". Pass --opponent to play them anyway.")
         opp, opp_label, opp_search = model_games.spec_from_workbench(path, meta.get("opponent_search")), meta["opponent"], meta.get("opponent_search")
     seed, real = load_actions(meta["replay"])
@@ -957,9 +1048,10 @@ def play_model_games(meta: Dict[str, Any], a: argparse.Namespace, reviewer: Dict
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("game")
+    ap.add_argument("game", help="play.html/relay URL, ts-game-*.json record, RoomSnapshot JSON, or .tslog.json replay")
     ap.add_argument("--side", choices=["USSR", "US"])
-    ap.add_argument("--online", action="store_true", help="a two-person online game (play.html): both sides played the people's rule bits")
+    ap.add_argument("--online", action="store_true", help="a two-person online game (play.html): auto-detected for online URLs and online replays")
+    ap.add_argument("--relay", help=f"play relay base URL for play.html links (default: TS_PLAY_ENDPOINT or {fetch_online_game.DEFAULT_PLAY_RELAY})")
     ap.add_argument("--model", help="review with this checkpoint instead of the strongest rated model")
     ap.add_argument("--turns", help="only analyse these turns, e.g. 1,2 (the rest still appear, without analysis)")
     ap.add_argument("--final-worlds", type=int, default=512, help="worlds for comparing whole lines")

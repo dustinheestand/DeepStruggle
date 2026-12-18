@@ -48,6 +48,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import fetch_online_game
 import ts_engine as ts
 from ai.eval.replay_critic import load_actions
 from ai.search.pimcts import acting_player
@@ -1299,10 +1300,11 @@ def _load_cards() -> Dict[int, Any]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Self-perceived luck audit for a Deep Struggle replay or review JSON.")
-    ap.add_argument("target", help="Replay (.tslog.json) or existing play_by_play.json")
+    ap = argparse.ArgumentParser(description="Self-perceived luck audit for a Deep Struggle replay, play.html URL, or review JSON.")
+    ap.add_argument("target", help="play.html/relay URL, RoomSnapshot JSON, replay (.tslog.json), or existing play_by_play.json")
     ap.add_argument("--side", choices=["USSR", "US", "both"], default=None)
-    ap.add_argument("--online", action="store_true", help="Two-person online game (OBS_FEATURES_PERSON_RULES)")
+    ap.add_argument("--online", action="store_true", help="Two-person online game (auto-detected for online URLs and online replays)")
+    ap.add_argument("--relay", help=f"Play relay base URL for play.html links (default: TS_PLAY_ENDPOINT or {fetch_online_game.DEFAULT_PLAY_RELAY})")
     ap.add_argument("--model", help="Path to reviewer checkpoint .pt (inferred from play_by_play.json if omitted)")
     ap.add_argument("--worlds", type=int, default=DEFAULT_LUCK_WORLDS)
     ap.add_argument("--turns", help="Only audit these turns, e.g. 1,2")
@@ -1311,32 +1313,74 @@ def main() -> None:
 
     cards = _load_cards()
     only = {int(x) for x in a.turns.split(",")} if a.turns else None
-    src = pathlib.Path(a.target)
-    doc = json.load(open(src))
+    online = bool(a.online)
+    doc: Dict[str, Any]
+    src: Optional[pathlib.Path] = None
 
-    if "data" in doc and "meta" in doc:
-        # Target is an existing play_by_play.json
-        replay_path = doc["meta"]["replay"]
-        sides = [doc["data"]["side"]] if a.side is None else (["USSR", "US"] if a.side == "both" else [a.side])
-        model_path = a.model or doc["reviewer"]["path"]
-        inference = doc["reviewer"].get("inference") or {}
-        play = inference if inference.get("kind") == "rollout" else DEFAULT_PLAY
-    else:
-        replay_path = str(src)
-        sides = ["USSR", "US"] if a.side in (None, "both") else [a.side]
+    if fetch_online_game.is_online_url(a.target):
+        dest, doc, _ = fetch_online_game.fetch_and_rebuild(a.target, relay=a.relay)
+        replay_path = str(dest)
+        online = True
+        seat_side = doc["metadata"].get("seat_side")
+        if a.side == "both" or (a.side is None and seat_side not in ("US", "USSR")):
+            sides = ["USSR", "US"]
+        else:
+            sides = [a.side or str(seat_side)]
         if not a.model:
             import review_game
             model_path = review_game.strongest_model()["path"]
         else:
             model_path = a.model
         play = DEFAULT_PLAY
+    else:
+        src = pathlib.Path(a.target)
+        doc = json.load(open(src))
+        if fetch_online_game.is_room_snapshot(doc):
+            dest, doc = fetch_online_game.rebuild_snapshot(doc)
+            replay_path = str(dest)
+            online = True
+            seat_side = doc["metadata"].get("seat_side")
+            if a.side == "both" or (a.side is None and seat_side not in ("US", "USSR")):
+                sides = ["USSR", "US"]
+            else:
+                sides = [a.side or str(seat_side)]
+            if not a.model:
+                import review_game
+                model_path = review_game.strongest_model()["path"]
+            else:
+                model_path = a.model
+            play = DEFAULT_PLAY
+        elif "data" in doc and "meta" in doc:
+            # Target is an existing play_by_play.json
+            replay_path = doc["meta"]["replay"]
+            online = bool(
+                online
+                or doc["meta"].get("online")
+                or "_online_" in str(doc["meta"].get("source", ""))
+                or "_online_" in str(doc["meta"].get("replay", ""))
+            )
+            sides = [doc["data"]["side"]] if a.side is None else (["USSR", "US"] if a.side == "both" else [a.side])
+            model_path = a.model or doc["reviewer"]["path"]
+            inference = doc["reviewer"].get("inference") or {}
+            play = inference if inference.get("kind") == "rollout" else DEFAULT_PLAY
+        else:
+            replay_path = str(src)
+            det_online, _, _ = fetch_online_game.detect_online_replay(replay_path, doc)
+            online = bool(online or det_online)
+            sides = ["USSR", "US"] if a.side in (None, "both") else [a.side]
+            if not a.model:
+                import review_game
+                model_path = review_game.strongest_model()["path"]
+            else:
+                model_path = a.model
+            play = DEFAULT_PLAY
 
     model = load_agent(model_path, device="cpu").model.eval()
     results: Dict[str, Any] = {}
     for s in sides:
-        results[s] = run_luck_audit(replay_path, s, model, cards, online=a.online, worlds=a.worlds, play=play, only_turns=only)
+        results[s] = run_luck_audit(replay_path, s, model, cards, online=online, worlds=a.worlds, play=play, only_turns=only)
 
-    if a.update_pbp and "data" in doc and "meta" in doc:
+    if a.update_pbp and src is not None and "data" in doc and "meta" in doc:
         import review_game
         side = doc["data"]["side"]
         doc["luck"] = results[side]
