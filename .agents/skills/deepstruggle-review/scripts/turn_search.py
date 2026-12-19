@@ -132,6 +132,9 @@ class TurnSearch:
             return n, "end"
         if is_chance(n) or n.ctx().decision_player == ts.Player.NONE:
             return n, "die"
+        if (s.current_phase == ts.Phase.HEADLINE and s.ctx().decision_type == ts.DecisionType.SELECT_CARD
+                and int(s.ctx().resolving_card) == 0):
+            return n, "reveal"      # committing a headline reveals the other side's card before any resolution
         if (n.turn, n.action_round, n.current_phase) != origin:
             return n, "round"       # the next round's card is another choice, compared in its own right
         if hidden_cards(n, self.human) != list(hidden):
@@ -154,14 +157,24 @@ class TurnSearch:
         origin = (start.turn, start.action_round, start.current_phase)
         hands = self.hands(start, self.final_worlds, seed)
         legal = self._legal(start)
+        prior_map: Dict[int, Tuple[float, int]] = {}
         if len(legal) == 1:
             firsts, pick = [int(legal[0])], int(legal[0])
+            prior_map[int(legal[0])] = (100.0, 1)
         else:
             self.play.reseed(seed)
             pick = int(self.play.choose([start.clone()])[0])
             firsts = [int(a) for a in self.play.last_stats[0]["candidates"]]
             if pick not in firsts:
                 firsts.insert(0, pick)
+            lg0, mk0, _ = self.play.last_forward
+            if lg0.shape[0] > 0:
+                lg_legal = np.flatnonzero(mk0[0])
+                vals = lg0[0, lg_legal].astype(np.float64)
+                probs = np.exp(vals - np.max(vals))
+                probs /= np.sum(probs)
+                for rank, idx in enumerate(np.argsort(-probs), 1):
+                    prior_map[int(lg_legal[idx])] = (float(probs[idx] * 100.0), int(rank))
         out: List[Line] = []
         # (state, actions, names, penult) for each line still inside the choice; all advance together.
         open_: List[Tuple[ts.GameState, List[int], List[str]]] = [(start, [], [])]
@@ -217,6 +230,9 @@ class TurnSearch:
                 seen[key] = ln
                 unique.append(ln)
         for ln in unique:
+            p_info = prior_map.get(int(ln.actions[0]))
+            if p_info is not None:
+                ln.extra["prior_pct"], ln.extra["prior_rank"] = p_info
             table = self.values(ln.penult, [ln.last], hands, seed)
             ln.per_world = table[0]
             ln.q = float(np.nanmean(table[0]))

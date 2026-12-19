@@ -55,7 +55,7 @@ from tools.lib import engine_behaviour, leaderboard
 from tools.lib.engine_fingerprint import fingerprint
 from tools.lib.game_step import drain_chance, step_checked
 from tools.lib.player_agent import load_agent
-from turn_search import DEFAULT_PLAY, Line, TurnSearch
+from turn_search import DEFAULT_PLAY, Line, TurnSearch, hidden_cards
 
 HF = "https://huggingface.co/mihaild/deepstruggle/resolve/main/"
 REGIONS = [("Europe", ts.Region.EUROPE), ("Asia", ts.Region.ASIA), ("Middle East", ts.Region.MIDDLE_EAST),
@@ -505,6 +505,7 @@ def evaluate(search: TurnSearch, start: ts.GameState, actions: List[int], cards:
         rows.append(dict(card=d["card"], card_id=d["card_id"], text=d["text"], targets=targets, win=(ln.q + 1) * 50,
                          lead=None if diff is None else float(np.nanmean(diff) * 50),
                          se=None if diff is None else float(np.nanstd(diff) / max(1, np.sqrt(np.sum(~np.isnan(diff)))) * 50),
+                         prior_pct=ln.extra.get("prior_pct"), prior_rank=ln.extra.get("prior_rank"),
                          is_human=ln.is_human, model=bool(ln.extra.get("model")), either=False, line=ln))
     # The model's own choice first: it's the reference, even where a candidate it passed over reads higher.
     rows = sorted(merge(rows), key=lambda r: (not r["model"], -r["win"]))
@@ -576,10 +577,13 @@ def play_by_play(meta: Dict[str, Any], a: argparse.Namespace, model: Any, cards:
         names: List[str] = []
         real = False
         rolled: List[str] = []
+        hidden0 = hidden_cards(st, me) if player == side else None
         while i < len(steps):
             rec = steps[i]
             if rec["player"] != player or rec["turn"] != turn or rec["ar"] != ar or str(st.current_phase).split(".")[-1] != phase:
                 break
+            is_hl_pick = (phase == "HEADLINE" and st.ctx().decision_type == ts.DecisionType.SELECT_CARD
+                          and int(st.ctx().resolving_card) == 0)
             real = real or int(np.asarray(ActionEncoder.get_legal_mask(st), dtype=np.uint8).sum()) >= 2
             names.append(ActionEncoder.get_action_name(st, rec["flat"]))
             actions.append(rec["flat"])
@@ -592,7 +596,8 @@ def play_by_play(meta: Dict[str, Any], a: argparse.Namespace, model: Any, cards:
             dt = die_text(st)
             if dt:
                 rolled.append(dt)
-            if n:           # a die or a settling: what comes next is a new choice with new information
+            if n or is_hl_pick or (hidden0 is not None and hidden_cards(st, me) != hidden0):
+                # A die, settling, headline commit, or hidden-card reveal starts a new choice with new info.
                 break
         after = public_view(st, side)
         chunk = dict(player=player, turn=turn, ar=ar, phase=phase, phasing=phasing, step=steps[i - 1]["step_index"],
@@ -666,9 +671,19 @@ def board_html(view: Dict[str, Any], side: str) -> str:
                    '<th>Influence (<span class="r">USSR</span>/<span class="u">US</span>, <b>bold</b> = battleground)</th></tr>' + "".join(rows) + "</table>")
 
 
+def _fmt_prior(r: Dict[str, Any]) -> str:
+    p = r.get("prior_pct")
+    rk = r.get("prior_rank")
+    if p is None:
+        return ""
+    pct = f"{p:.0f}%" if p >= 10 else (f"{p:.1f}%" if p >= 0.05 else "&lt;0.1%")
+    return f"{pct} <span class='mute small'>#{rk}</span>" if rk else pct
+
+
 def options_html(e: Dict[str, Any]) -> str:
     rows = []
     top = e["options"][0]["win"]
+    has_prior = any(r.get("prior_pct") is not None for r in e["options"])
     for r in e["options"]:
         cls = " ".join(x for x in ("you" if r["is_human"] else "", "best" if r["model"] else "") if x)
         name = html.escape(label(r["card"], r["text"]))
@@ -678,8 +693,10 @@ def options_html(e: Dict[str, Any]) -> str:
         tag = f' <span class="mute small">← {" and ".join(who)}</span>' if who else ""
         diff = "" if r["model"] else f"{r['win'] - top:+.1f}"
         sdiff = "" if r["model"] else f"{logit_diff(r['win'], top):+.1f}"
-        rows.append(f'<tr class="{cls}"><td>{name}{tag}</td><td class="n">{r["win"]:.1f}%</td><td class="n">{diff}</td><td class="n">{sdiff}</td></tr>')
-    return ('<table><tr><th>Line (the model\'s candidates, each finished its way, and yours)</th><th class="n">Win chance</th>'
+        prior_td = f'<td class="n">{_fmt_prior(r)}</td>' if has_prior else ""
+        rows.append(f'<tr class="{cls}"><td>{name}{tag}</td>{prior_td}<td class="n">{r["win"]:.1f}%</td><td class="n">{diff}</td><td class="n">{sdiff}</td></tr>')
+    prior_th = '<th class="n" title="Network policy probability and rank on the first move before rollouts">Prior</th>' if has_prior else ""
+    return (f'<table><tr><th>Line (the model\'s candidates, each finished its way, and yours)</th>{prior_th}<th class="n">Win chance</th>'
             '<th class="n">vs model</th><th class="n" title="Log-odds difference scaled by 25 so it matches percentage points near 50%">50%-eq</th></tr>'
             + "".join(rows) + "</table>")
 
@@ -993,7 +1010,8 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
     for i in range(len(chunks) - 1):
         a, b = chunks[i], chunks[i + 1]
         foe = "US" if side == "USSR" else "USSR"
-        if (a["player"] != side and b["player"] == side and a["phase"] == b["phase"] == "HEADLINE" and not a["action"]["text"]
+        if (a["player"] != side and b["player"] == side and a["phase"] == b["phase"] == "HEADLINE"
+                and not a["action"]["text"] and not b["action"]["text"]
                 and not (a["before"]["space"][side] >= 4 > a["before"]["space"][foe])):
             chunks[i], chunks[i + 1] = b, a
             if a.get("board_start"):
