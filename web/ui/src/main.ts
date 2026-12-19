@@ -93,6 +93,9 @@ export class TSApp {
   private urlAuto: AutoSide = "";
   /** The link named a view: the page then does not ask for the play mode. */
   private urlView = false;
+  /** The link names a replay (`?replay=`): it has decided how the page opens, whatever mode the page is in by the
+   *  time its start-up ends -- a replay left for the live game before then is still a replay link. */
+  private urlReplay = false;
   private autoPlayTimer: number | null = null;
   /**
    * How the model picks its move (#search-mode-select, `search=` in the URL): null is the policy's
@@ -152,8 +155,12 @@ export class TSApp {
     this.debugPanel = new DebugPanel((override: any) => this.sendDebugOverride(override));
 
     this.replayControls = new ReplayControls((replayState: GameState, stepIndex: number, allSteps: ReplayStep[]) => {
-      // A replay's snapshots are the full state: watching one is the developer's view.
-      if (this.view !== "DEV") this.setView("DEV");
+      // A replay's snapshots are the full state: watching one is the developer's view, so a player's
+      // view takes no replay step (the transport is always on screen). Switching it to the
+      // developer's view here once let a click on the transport show the model's hand, and the view
+      // stayed so back in the live game. Entering a replay from a player's view is the developer's
+      // explicit choice (a dropped replay file switches the view first).
+      if (opponentOf(this.view) !== null) return;
       this.setReplayMode(true);
       this.state = replayState;
       this.replaySteps = allSteps;
@@ -270,7 +277,7 @@ export class TSApp {
     if (!this.isReplayMode && this.urlModel !== "off") this.loadDefaultSearch(!src);
     // A fresh open with nothing decided by the link: ask how to play. A link that names a
     // position, a replay or a view has decided already.
-    if (!this.urlPosition && !this.isReplayMode && !this.urlView) this.askMode("open");
+    if (!this.urlPosition && !this.urlReplay && !this.urlView) this.askMode("open");
   }
 
   /**
@@ -442,7 +449,8 @@ export class TSApp {
 
   private parseQueryParams() {
     const params = new URLSearchParams(window.location.search);
-    if (params.has("replay")) {
+    this.urlReplay = params.has("replay");
+    if (this.urlReplay) {
       this.isReplayMode = true;
     }
     this.onlineRoom = params.get("room") || "";
@@ -994,7 +1002,7 @@ export class TSApp {
     this.analysisOff = !pick;
     this.liveAnalysis = undefined;
     if (!pick) {
-      this.model = null;
+      this.replaceModel(null);
       this.modelKey = "";
       this.modelSha = "";
       this.runner?.setModel(null, "");
@@ -1009,10 +1017,20 @@ export class TSApp {
       const engine = this.engine!;
       const m = await Model.fetch(pick.source, f => engine.obsSizeFor(f), engine.actionSize, pick.bytes,
                                   engine.baseActionSize);
-      // The file's own hash names the model in a game's record: a revision like `main` moves.
-      const sha = await sha256Hex(m.bytes).catch(() => "");
-      if (load !== this.modelLoads) return;   // another pick superseded this one
-      this.model = m;
+      // The file's own hash names the model in a game's record: a revision like `main` moves. Without
+      // crypto.subtle (plain http) it is computed in the page (game/sha256.ts), never recorded as "".
+      let sha: string;
+      try {
+        sha = await sha256Hex(m.bytes);
+      } catch (e) {
+        void m.release().catch(err => console.warn("workbench: an unhashed model was not released:", err));
+        throw e;
+      }
+      if (load !== this.modelLoads) {   // another pick superseded this one
+        void m.release().catch(e => console.warn("workbench: a superseded model was not released:", e));
+        return;
+      }
+      this.replaceModel(m);
       this.modelSha = sha;
       this.modelKey = `m${load}`;
       this.runner?.setModel(m, this.modelKey);
@@ -1029,7 +1047,7 @@ export class TSApp {
       });
     } catch (e) {
       if (load !== this.modelLoads) return;
-      this.model = null;
+      this.replaceModel(null);
       this.modelKey = "";
       this.modelSha = "";
       this.analysisPanel.setError(e instanceof Error ? e.message : String(e));
@@ -1037,6 +1055,16 @@ export class TSApp {
     if (this.seatSides()) return this.refresh();
     this.syncUrl();
     this.runAnalysis(this.version);
+  }
+
+  /**
+   * The model in use, replaced: the one it replaces is released (its onnxruntime session's memory), after any
+   * forward still using it -- a readout or an inline search for the old model then ends as a superseded one does.
+   */
+  private replaceModel(next: Model | null): void {
+    const old = this.model;
+    this.model = next;
+    if (old && old !== next) void old.release().catch(e => console.warn("workbench: the previous model was not released:", e));
   }
 
   /** Drop an .onnx anywhere to analyse with it, or a .tslog.json to watch it. */
@@ -1065,9 +1093,15 @@ export class TSApp {
     });
   }
 
+  /**
+   * The one place replay mode is entered or left. Leaving it stops the replay's playback: its
+   * interval's step callback would otherwise put the page back into replay mode and the
+   * developer's view on every tick -- after New Game as a player, the model's hand on screen.
+   */
   private setReplayMode(on: boolean) {
     this.isReplayMode = on;
     this.replayControls.watching = on;
+    if (!on) this.replayControls.stop();
     const replayBtn = document.getElementById("btn-toggle-replay");
     if (replayBtn) replayBtn.className = on ? "btn btn-warning btn-sm" : "btn btn-primary btn-sm";
     this.renderToolButtons();

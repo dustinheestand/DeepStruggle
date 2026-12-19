@@ -156,7 +156,7 @@
     ]
   },
   "E9": {
-    "description": "The E9 engine (owner, 2026-11-22): E8.1's rules with every engine finding of the 2026-11-22 audit fixed (research/log/audit_2026-11-22_verification.md, engine/AGENTS.md section 24) -- among them the Olympic Games sponsor after Grain Sales, Star Wars running a USSR war as the USSR's, We Will Bury You and Missile Envy settled only by their own plays, Five Year Plan placing a card after its Event, events not finding a card being played for its Ops, headline cards and Grain Sales' decline not lingering, an owed Event clearing the Ops' start-of-round snapshot (observation: the 'can place' slot), Flower Power on US-played USSR wars, UN Intervention barred from a headline Missile Envy, the eighth round optional to a trapped or forced player, Our Man in Tehran's cards hidden from the USSR, the first headline pick visible to its picker, and the held-scoring loss recorded where it happens. Games here are played under E9's rules. Anchor (owner, 2026-11-22): B6's soup, greedy, at 1500 -- the epoch's one main player; every other player is rated against it. Ratings here are not comparable with E8's scale. Greedy unless a player's id says otherwise.",
+    "description": "The E9 engine (owner, 2026-11-22): E8.1's rules with every engine finding of the 2026-11-22 audit fixed (research/log/audit_2026-11-22_verification.md, engine/AGENTS.md section 24) -- among them the Olympic Games sponsor after Grain Sales, Star Wars running a USSR war as the USSR's, We Will Bury You and Missile Envy settled only by their own plays, Five Year Plan placing a card after its Event, events not finding a card being played for its Ops, headline cards and Grain Sales' decline not lingering, an owed Event clearing the Ops' start-of-round snapshot (observation: the 'can place' slot), Flower Power on US-played USSR wars, UN Intervention barred from a headline Missile Envy, the eighth round optional to a trapped or forced player, Our Man in Tehran's cards hidden from the USSR, the first headline pick visible to its picker, and the held-scoring loss recorded where it happens. Games here are played under E9's rules. Anchor (owner, 2026-11-22): B6's soup, greedy, at 1500. Main players: the anchor and, since 2026-11-28 (owner), R185's 19,920-20,000M SWA, greedy; every other player is rated against them. Ratings here are not comparable with E8's scale. Greedy unless a player's id says otherwise.",
     "behaviour": {
       "version": 3,
       "runner": "3cf6c5b2abfa6e831e8239552da5f2ffc7ae63b5dd30c894968b179ab2eaee49",
@@ -167,7 +167,8 @@
     "anchor": "E8.1-A8-R132-S45@11160M+(S45,46,47)@11520..11600M",
     "anchor_elo": 1500.0,
     "main": [
-      "E8.1-A8-R132-S45@11160M+(S45,46,47)@11520..11600M"
+      "E8.1-A8-R132-S45@11160M+(S45,46,47)@11520..11600M",
+      "E9-A39-R169-S45@1600M+R170@10420M+R180@12700M+A40-R181@13540M+R185@19920..20000M"
     ],
     "also_accepts": [
       {
@@ -179,6 +180,26 @@
           "mcts": "37cbbc4a6f617b44b851a236fbdada91f8e9b2e73357bc52d5fc99706a195fc8"
         },
         "why": "Fix verification V-1 / V-2 (engine/AGENTS.md section 24, owner 2026-11-22): Missile Envy handed over by its own Event is no longer hidden from the recipient's hand by the pending Ops card it left behind -- Grain Sales can draw it, Terrorism, Five Year Plan, Blockade and Latin American Debt Crisis see it, and a headline that hands it over keeps it in the USSR hand with the forced Ops play. Runner, state and rollout move; only games reaching that Missile Envy path differ (rare: one human game in 300). Kept in E9 as a minor fix, like E8's entries; the four E9 records played before it are kept."
+      },
+      {
+        "behaviour": {
+          "version": 3,
+          "runner": "16ecc9a85c90468e6d9dcf33194bc9cda5c202c351b8e506be99f04a0e08151a",
+          "state": "b0daf859b3137555c7832cd14cd571822370f62a4fc705fd023a6adf31699c82",
+          "rollout": "4ecff555bb46276286a5220ac1a40e03a0781d6dae6b93f2cd8769ce0db813a3",
+          "mcts": "cbaa2a2a48518f226720a671fb5d6772b545d64c2dd335b2b1171e66ad4cc24a"
+        },
+        "why": "Two rules fixes (engine/AGENTS.md section 6, item 9; owner 2026-12-02): Missile Envy with nothing to take (the opponent's hand empty, or only scoring cards) still goes to the opponent, who owes it on their next action round -- it used to stay in the player's hand, playable as an Event every round; and the China Card is not offered when the scoring cards held need every action round left, where playing it lost the game at the turn's end. Every section moves, because the seeded random games reach both paths. In human play they are rare: of the 300 ts-replayer games only replay 154 differs (the US plays the China Card at turn 10 AR7 holding South America Scoring), and it is dropped from the corpus (tools/lib/corpus_paths.py DROPPED_REPLAYS, owner 2026-12-02). Kept in E9 as a minor fix (owner, 2026-12-02); the E9 records played before it are kept."
+      },
+      {
+        "behaviour": {
+          "version": 3,
+          "runner": "cec90609e3c7bf3ca56cb0cbb9dbba210ac4fbfeedf0f9a27bdb2dd431b9f7a0",
+          "state": "cdc57b668416a80e118b5fd01b91446b0253d97c9fbc4df409437c241cc27908",
+          "rollout": "dfc1f37c7d8ec265810e0b677819d201e1eec3014bf03485b80ba9ed0a354f6b",
+          "mcts": "cbaa2a2a48518f226720a671fb5d6772b545d64c2dd335b2b1171e66ad4cc24a"
+        },
+        "why": "Shortcuts deleted (engine/AGENTS.md section 22, owner 2026-12-14: \"Delete shortcuts\"): Blockade and Latin American Debt Crisis ask the US even with no 3-Ops card, and Missile Envy asks its giver even with one candidate, for every seat (always_ask_discard retired). With auto-advance the forced answer is the old automatic move, one micro-step longer, and the game is the same except two context slots the asked path leaves set while the taken card resolves -- card 49's ACTIVE_CARD slot 'suspended' and REMAINING_STEPS 1/7 at the following SELECT_OP_MODE -- which under the shortcut differed with whether the giver had a tie (a leak to the Missile Envy player, now closed). Seed-matched greedy self-play, 2,000 seeds each: the base network's SWA 30,320-30,400M parts in 295 games and R226's 38,320-38,400M in 285, every one first on one of those two slots; 3 and 6 results differ. Runner, state and rollout move. Kept in E9 as a minor fix (owner's standing rule); E9 records played before it are kept."
       }
     ]
   }

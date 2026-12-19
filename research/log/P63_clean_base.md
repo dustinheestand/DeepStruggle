@@ -1,0 +1,113 @@
+# P63: the clean base from scratch, `E9-A48-R219-S45` (from 2026-12-03)
+
+**Conclusion.** The clean recipe is as good as the old line and gets there sooner. At 20,000M it is 50.9% ± 0.8
+against R185 at 20,000M, 61.7% against B6's soup (R185: 61.8%) and 68.5% against J1's best (66.5%), level in both
+seats -- from scratch on one recipe and one schedule, with half the updates per game and no entropy bonus. It was
+ahead of the old line at every read but one, by 2 to 3 points like for like, and reached the old line's final
+level against the references at about 12,800M. Its curve is the old line's: about 68 Elo against the soup per
+doubling of steps, with no change of slope. This is the base point.
+
+Plan: [`../plans/P63_clean_base_from_scratch.md`](../plans/P63_clean_base_from_scratch.md). Run and reads by the
+running session.
+
+**The run.** Launched 2026-12-03 22:27 UTC, alone, a cold start. `launch_flags --diff` against R185 prints the
+twelve planned lines and nothing else: 1,024 games, batch 32,768, `ref_update_freq` 400,000; entropy bonus 0;
+zero-avoiding term 0.01; lr 3e-4 on the cosine schedule (to 1e-4 between 4,800M and 9,600M); `own_known`. About
+101-103k steps a second, 9.9 GB.
+
+**Its first 40M beside S2's:** per-update KL 0.0022 against 0.0025; clip fraction 11.3% against 12.5%; entropy
+1.38 against 1.47 at 20-40M; explained variance 0.75 against 0.73; the US's self-play win rate 0.452 against
+0.483. (The reported value loss is about twice S2's because the side-independent update sums the two sides'
+means.)
+
+## Reads
+
+SWA of the last 80M, greedy, 2,000 deals a side against the old line's SWA of the same window; the references
+1,000.
+
+| step | against the old line (as US / as USSR) | B6's soup: new / old | J1's best: new / old | the old line there |
+|:---|---:|---:|---:|:---|
+| 800M | 59.2% ± 0.8 (56.1 / 60.9) | 22.2% / 16.8% | 27.7% / 21.5% | S2 |
+| 1,600M | 56.2% ± 0.8 (53.5 / 57.2) | 30.6% / 24.7% | 36.4% / 32.1% | S2 |
+| 2,400M | 52.2% ± 0.8 (46.8 / 56.1) | 36.8% / 33.2% | 41.1% / 38.9% | T1 (the afterstate advantage since 1,600M) |
+| 4,000M | 47.8% ± 0.8 (41.5 / 52.8) | 40.1% / 40.6% | 45.0% / 46.0% | T1 |
+| 5,600M | 51.8% ± 0.8 (49.8 / 52.4) | 46.5% / 43.4% | 52.4% / 53.5% | T1 |
+| 8,000M | 56.5% ± 0.8 (55.1 / 56.7) | 54.5% / 47.5% | 62.1% / 56.0% | T1 (lr 3e-4; the new run's cosine is at 1.5e-4) |
+| 10,400M | 57.9% ± 0.8 (55.5 / 59.0) | 57.3% / 49.4% | 65.0% / 57.1% | T1, its last window before the rate cut (the new run at 1e-4 since 9,600M) |
+| 12,800M | 52.8% ± 0.8 (51.9 / 52.4) | 59.7% / 57.5% | 67.0% / 64.8% | R181 (after the old line's rate cut; both at lr 1e-4) |
+| 15,200M | 51.7% ± 0.8 (49.3 / 52.9) | 59.3% / 58.5% | 67.3% / 66.3% | R185 |
+| 17,600M | 51.9% ± 0.8 (51.2 / 51.7) | 62.0% / 61.2% | 67.7% / 66.0% | R185 |
+| **20,000M** | **50.9% ± 0.8** (50.0 / 50.4) | 61.7% / 61.8% | 68.5% / 66.5% | R185 (the base point; the run's planned end, 2026-12-07 18:40 UTC) |
+
+**At 17,600M** (against R185's own seat balance, US 49.9 / USSR 50.1: +1.3 as the US, +1.6 as the USSR) the new
+run is steadily about 2 points ahead head to head, and its score against the soup has moved again (59.3 to 62.0).
+**In Elo against the soup the run is on a logarithmic line** (owner's point): -218 at 800M, -142, -94, -70, -24,
++31, +51, +68, +65 at 15,200M and +85 at 17,600M -- about 68 a doubling of steps over the whole run, the same as
+the old line's 50 to 90; the flat step at 15,200M was one read below the line, not a ceiling.
+
+**At 15,200M the two lines are converging** (against R185's own seat balance, US 48.6 / USSR 51.4: +0.7 as the
+US, +1.5 as the USSR): the new run's scores against the references have not moved since 12,800M (59.7 to 59.3
+against the soup, 67.0 to 67.3 against J1) while the old line closed from 2.2 behind to about 1. The clean
+recipe reached this level some 5 billion steps sooner; so far it has not gone past it.
+
+**At 12,800M, like for like** (both at lr 1e-4; against R181's own seat balance, US 48.9 / USSR 51.1: +3.0 as
+the US, +1.3 as the USSR) the new run is 2 to 3 points ahead: the old line's cut closed most of the 8-point gap,
+as expected, and what is left is about what twice the data per update gave (P60's E5). Against the references it
+is at 59.7% and 67.0%, inside the band R185's late branches reached at 20,000M (60.5-63.4% and 66.5-69.7%): the
+old line's final level at about two thirds of its steps.
+
+**At 10,400M** (against T1's own seat balance, US 47.6 / USSR 52.4: +7.9 as the US, +6.6 as the USSR) the new run
+is about 8 points over the old line against both references, and about 4 points under R185's level at 20,000M
+(60.5-63.4% against the soup and 66.5-69.7% against J1 across R185's late branches) at half its steps. The old
+line's own cut comes next, so the lead against it is expected to narrow at 12,800M.
+
+**At 8,000M the lead has reopened**: against T1's own seat balance there (US 48.1 / USSR 51.9) +7.0 as the US
+and +4.8 as the USSR, and 7.0 points over the old line against B6's soup. Part of it is the schedule doing what
+it was written for: the new run's rate has come down from 3e-4 to 1.5e-4 while the old line stayed at 3e-4 until
+its cut at 10,420M, which gave it 4 to 5 points at once. The like-for-like reads are from 10,400M, against R180
+after that cut. For scale now: the new run's 54.5% against B6's soup at 8,000M is above the old line's 49.4% at
+10,400M.
+
+The run was restarted in place at 7,980M (the owner's go) with the per-snapshot evaluation every 80M instead of
+every 10M: that evaluation had been costing about 19% of wall-clock (85k steps a second real against 103k
+logged; about 99k after).
+
+**At 5,600M it is ahead again** (against T1's own seat balance there, US 48.6 / USSR 51.4: +1.2 as the US, +1.0
+as the USSR), 3.1 points over the old line against B6's soup. Its US seat recovered: sampled self-play US win
+rate 0.435 over 4,000-4,800M and 0.459 over 4,800-5,600M, greedy self-play US 40.2% at 4,000M and 46.9% here.
+The 4,000M read was a dip, not a trend; consecutive snapshots of one run differ by about a point and a quarter
+beyond the read's own error (P60's step-to-step series), and one read should not have been read as a direction.
+The cosine has begun (lr 2.8e-4 at 5,600M). Real progress is about 83k steps a second.
+
+**At 4,000M the old line has caught up and passed it narrowly** (2.2 points; the stop rule needs more than 3 at
+two consecutive reads). Against T1's own seat balance at that window (US 45.9 / USSR 54.1) the new run is -4.4
+as the US and -1.3 as the USSR; against itself it is US 40.2 / USSR 59.8. Its sampled self-play US win rate by
+800M window: 0.463 / 0.451 / 0.451 / 0.423 to 4,800M (T1: 0.462 / 0.462 / 0.458 / 0.470). Entropy 0.97 against
+T1's 1.12-1.13; per-update KL 0.00096, T1's. For scale: E5, twice the data on T1 from 2,400M, was 53.2% against
+T1 at this step, so the clean run stands about 5 points under where twice the data alone stood.
+
+**The seats, read against the old line's own balance** (owner's rule: a seat's rate is compared with the old
+line's rate in that seat against itself, not with 50%). T1's 2,320-2,400M SWA against itself, greedy, 2,000 deals
+a side: US 48.9% / USSR 51.1%. So at 2,400M the new run is -2.1 as the US (46.8 against 48.9) and +5.0 as the
+USSR (56.1 against 51.1). The new run against itself at that window: US 47.2% / USSR 52.8%. Later reads carry the
+old line's own balance beside them.
+
+At about 820M: per-update KL 0.0014, clip fraction 6.6%, entropy 1.02, explained variance 0.84, the US's
+self-play win rate 0.45.
+
+* What differs from S2 at this step is more than the five planned differences from R185: S2 had no afterstate
+  advantage (the line took it at 1,600M), no per-side update and none of the three observation repairs (both at
+  12,700M). The lead at 800M is all of them together from step 0.
+
+**At 20,000M** (against R185's own seat balance, US 49.9 / USSR 50.1: +0.1 as the US, +0.3 as the USSR; the new
+run against itself US 51.6 / USSR 48.4) the two lines are level: by the plan's bars, 48-52, the clean recipe is
+as good and cleaner. The head-to-head series: 59.2 / 56.2 / 52.2 / 47.8 / 51.8 / 56.5 / 57.9 / 52.8 / 51.7 / 51.9
+/ 50.9.
+
+**Past the base point.** The run continued to 22,400M as P64's control and was stopped there (2026-12-08 09:10
+UTC, owner). Its 22,320-22,400M SWA against R185's fixed 19,920-20,000M: 50.9% ± 0.8 (US 50.0 / USSR 50.5; its own
+seat balance US 48.5 / USSR 51.5), B6's soup 61.1%, J1's best 69.5%. Kept: the resume states at 20,000M, 20,800M,
+21,600M and 22,400M and the grid SWAs.
+
+**What it does not show.** One seed; five differences from R185's line at once (each read alone in P60 and P61);
+whether the line keeps its slope past 20,000M, which is the next doubling.

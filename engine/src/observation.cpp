@@ -1,3 +1,4 @@
+#include "ts/turn_record.hpp"
 #include "ts/observation.hpp"
 #include "ts/action_mask.hpp"
 #include "ts/canonical.hpp"
@@ -89,6 +90,13 @@ int16_t compute_net_realign_mod(const GameState& state, Player p, uint8_t countr
     return my_mod - opp_mod;
 }
 
+// Influence `mine` lacks to control a country of `stability` against `theirs`: the stability itself, or
+// the margin over the other side, whichever is more; 0 once controlled. Board slots 24 and 25 read it / 5,
+// capped at obs_features::BOARD_DEFICIT_CAP unless the model reads obs_features::UNCAPPED_DEFICIT.
+int influence_deficit(int stability, int mine, int theirs) noexcept {
+    return std::max({0, stability - mine, theirs + stability - mine});
+}
+
 // The observation written straight to its three blocks, wherever the caller keeps them.
 void extract_into(const GameState& state, Player perspective, float* board, float* cards,
                   float* globals) noexcept {
@@ -156,8 +164,11 @@ void extract_into(const GameState& state, Player perspective, float* board, floa
         board[offset + 6] = (ctrl == opp_player) ? 1.0f : 0.0f;
 
         // 1.0 if couping here would take DEFCON to 1 and lose the game outright: a coup in a
-        // battleground lowers DEFCON by 1, so at DEFCON 2 a legal one there is a nuclear loss.
-        board[offset + 7] = (state.defcon <= 2 && c_info.battleground && has(my_coup, i)) ? 1.0f : 0.0f;
+        // battleground lowers DEFCON by 1, so at DEFCON 2 a legal one there is a nuclear loss. The base
+        // ignores Nuclear Subs and the Cuban Missile Crisis, as every network trained before 2026-12-07 read it;
+        // the slot as the coup plays it (Operations::coup_loses_game) is obs_features::COUP_LOSS_SLOT.
+        board[offset + obs_features::BOARD_COUP_LOSES] =
+            (state.defcon <= 2 && c_info.battleground && has(my_coup, i)) ? 1.0f : 0.0f;
 
         bool can_my_place = false;
         bool can_opp_place = false;
@@ -183,17 +194,14 @@ void extract_into(const GameState& state, Player perspective, float* board, floa
 
         board[offset + 23] = static_cast<float>(state.ctx().node_count(i)) / 5.0f;
 
-        // Influence deficit to my control: how many Ops it would take to reach control.
-        const int my_def_stab = std::max(0, static_cast<int>(c_info.stability) - static_cast<int>(my_inf));
-        const int my_def_margin = std::max(0, static_cast<int>(opp_inf) + static_cast<int>(c_info.stability) - static_cast<int>(my_inf));
-        const int my_deficit = std::max(my_def_stab, my_def_margin);
-        board[offset + 24] = std::min(static_cast<float>(my_deficit) / 5.0f, 2.0f);
-
-        // Influence deficit to opponent control.
-        const int opp_def_stab = std::max(0, static_cast<int>(c_info.stability) - static_cast<int>(opp_inf));
-        const int opp_def_margin = std::max(0, static_cast<int>(my_inf) + static_cast<int>(c_info.stability) - static_cast<int>(opp_inf));
-        const int opp_deficit = std::max(opp_def_stab, opp_def_margin);
-        board[offset + 25] = std::min(static_cast<float>(opp_deficit) / 5.0f, 2.0f);
+        // Influence deficit to my control (how many Ops it would take to reach control), and to the opponent's.
+        const int stab = static_cast<int>(c_info.stability);
+        board[offset + obs_features::BOARD_MY_DEFICIT] = std::min(
+            static_cast<float>(influence_deficit(stab, static_cast<int>(my_inf), static_cast<int>(opp_inf))) / 5.0f,
+            obs_features::BOARD_DEFICIT_CAP);
+        board[offset + obs_features::BOARD_OPP_DEFICIT] = std::min(
+            static_cast<float>(influence_deficit(stab, static_cast<int>(opp_inf), static_cast<int>(my_inf))) / 5.0f,
+            obs_features::BOARD_DEFICIT_CAP);
     }
 
     // The card and global blocks are written sparsely, so they start from zero.
@@ -442,8 +450,9 @@ void extract_into(const GameState& state, Player perspective, float* board, floa
     // as it did when it could stop with points unspent, although CONFIRM_DONE is no longer
     // offered in it. Every checkpoint so far saw 1 there; the mask is what tells a model the stop
     // is gone. The engine's own flag is truthful -- it is only this slot that keeps the old value.
-    globals[ctx_slots::ALLOW_EARLY_STOP]   =
-        (ctx.allow_early_stop || ctx.is_ops_influence_play()) ? 1.0f : 0.0f;
+    // The frame's own flag, the same in every view (HONEST_CONTEXT's form, the mask's CONFIRM_DONE, is the decider's
+    // alone: allow_early_stop_slot).
+    globals[ctx_slots::ALLOW_EARLY_STOP]   = allow_early_stop_slot(state, false);
     // 255 means "no branch chosen", which is neither of these.
     globals[ctx_slots::TIMING_OPS_FIRST]   = (ctx.timing_branch == 0) ? 1.0f : 0.0f;
     globals[ctx_slots::TIMING_EVENT_FIRST] = (ctx.timing_branch == 1) ? 1.0f : 0.0f;
@@ -497,6 +506,20 @@ float ops_modifier(const GameState& state, Player p) noexcept {
 
 }  // namespace
 
+float allow_early_stop_slot(const GameState& state, bool honest_context) noexcept {
+    const auto& ctx = state.ctx();
+    if (!honest_context) return (ctx.allow_early_stop || ctx.is_ops_influence_play()) ? 1.0f : 0.0f;
+    if (ctx.decision_type == DecisionType::NONE) return 0.0f;
+    uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+    ActionMask::generate_flat_mask_212(state, mask);
+    return mask[flat_slots::CONFIRM_DONE] ? 1.0f : 0.0f;
+}
+
+bool reads_stop_slot(const GameState& state, Player perspective) noexcept {
+    const Player decider = state.ctx().decision_player;
+    return decider == Player::NONE || perspective == Player::NONE || perspective == decider;
+}
+
 size_t extract_observation_features(const GameState& state, Player perspective, uint32_t features,
                                     float* out) noexcept {
     // Straight into `out`: building it in an ObservationBufferV23 and copying it across cost a
@@ -522,6 +545,60 @@ size_t extract_observation_features(const GameState& state, Player perspective, 
         out[at + 1] = ops_modifier(state, perspective);
         out[at + 2] = ops_modifier(state, get_opponent(perspective));
         at += obs_features::OPS_BUDGET_WIDTH;
+    }
+    if (features & obs_features::LAST_PLAY) {
+        // P59: the opponent's last completed card play, seen from the perspective.
+        namespace of = obs_features;
+        float* b = out + at;
+        std::fill(b, b + of::LAST_PLAY_WIDTH, 0.0f);
+        const Player opp = get_opponent(perspective);
+        const LastPlayRecord& r = state.last_play[seat_index(opp)];
+        if (r.card != 0) {
+            for (size_t i = 0; i < 84; ++i) {
+                b[of::LAST_PLAY_OPP_DELTA + i] = static_cast<float>(r.own_delta[i]) / of::LAST_PLAY_DELTA_SCALE;
+                b[of::LAST_PLAY_MY_DELTA + i] = static_cast<float>(r.other_delta[i]) / of::LAST_PLAY_DELTA_SCALE;
+            }
+            const uint8_t use = static_cast<uint8_t>(r.use);
+            if (use >= static_cast<uint8_t>(PlayUse::EVENT) && use <= static_cast<uint8_t>(PlayUse::SPACE)) {
+                b[of::LAST_PLAY_USE + use - 1] = 1.0f;
+            }
+            const CardInfo& c = CardData::get_card(r.card);
+            b[of::LAST_PLAY_OPS] = static_cast<float>(c.ops) / of::LAST_PLAY_OPS_SCALE;
+            b[of::LAST_PLAY_WHOSE_EVENT] = c.side == perspective ? 1.0f : (c.side == opp ? -1.0f : 0.0f);
+            b[of::LAST_PLAY_THIS_TURN] = r.turn == state.turn ? 1.0f : 0.0f;
+        }
+        at += of::LAST_PLAY_WIDTH;
+    }
+    if (features & obs_features::TURN_RECORD) {
+        // P65: the turn's public micro-actions (GameState::turn_record), seen from the perspective.
+        namespace of = obs_features;
+        float* b = out + at;
+        std::fill(b, b + of::TURN_RECORD_WIDTH, 0.0f);
+        const TurnRecord& r = state.turn_record;
+        const Player opp = get_opponent(perspective);
+        const float sign = perspective == Player::US ? 1.0f : -1.0f;
+        for (uint8_t i = 0; i < r.count && i < of::TURN_RECORD_ROWS; ++i) {
+            const turn_record::Fields e = turn_record::decode(r.entries[i]);
+            float* row = b + static_cast<size_t>(i) * of::TURN_RECORD_FIELDS;
+            const bool mine_us = perspective == Player::US;
+            row[0] = 1.0f;
+            row[1] = e.who == perspective ? 1.0f : (e.who == opp ? -1.0f : 0.0f);
+            row[2] = static_cast<float>(static_cast<uint8_t>(e.decision_type));
+            row[3] = static_cast<float>(e.primary);
+            row[4] = static_cast<float>(e.secondary);
+            row[5] = static_cast<float>(e.flags);
+            row[6] = static_cast<float>(e.card);
+            row[7] = e.country < 84 ? static_cast<float>(e.country) : -1.0f;
+            row[8] = static_cast<float>(mine_us ? e.us_before : e.ussr_before) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[9] = static_cast<float>(mine_us ? e.ussr_before : e.us_before) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[10] = static_cast<float>(mine_us ? e.us_after : e.ussr_after) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[11] = static_cast<float>(mine_us ? e.ussr_after : e.us_after) / of::TURN_RECORD_INFLUENCE_SCALE;
+            row[12] = static_cast<float>(e.defcon) / 5.0f;
+            row[13] = sign * static_cast<float>(e.vp) / 20.0f;
+        }
+        b[of::TURN_RECORD_ROWS * of::TURN_RECORD_FIELDS] = static_cast<float>(r.count) / of::TURN_RECORD_ROWS;
+        b[of::TURN_RECORD_ROWS * of::TURN_RECORD_FIELDS + 1] = r.overflow ? 1.0f : 0.0f;
+        at += of::TURN_RECORD_WIDTH;
     }
     if (features & obs_features::PLACEMENT_LEGAL) {
         const auto& ctx = state.ctx();
@@ -553,6 +630,95 @@ size_t extract_observation_features(const GameState& state, Player perspective, 
                     float& slot = out[static_cast<size_t>(i) * V23_BOARD_FEATURES + obs_features::BOARD_MY_PLACEABLE];
                     if (slot > 0.0f && canonical::rank_in(state, order, i) < floor) slot = obs_features::BOARD_BLOCKED_BY_ORDER;
                 }
+            }
+        }
+    }
+    if (features & obs_features::UNCAPPED_DEFICIT) {
+        // Slots 24 and 25 as the base writes them, without the cap.
+        const bool us = perspective == Player::US;
+        for (uint8_t i = 0; i < 84; ++i) {
+            const int stab = static_cast<int>(MapData::get_country(i).stability);
+            const int mine = us ? state.countries[i].us_influence : state.countries[i].ussr_influence;
+            const int theirs = us ? state.countries[i].ussr_influence : state.countries[i].us_influence;
+            float* row = out + static_cast<size_t>(i) * V23_BOARD_FEATURES;
+            row[obs_features::BOARD_MY_DEFICIT] = static_cast<float>(influence_deficit(stab, mine, theirs)) / 5.0f;
+            row[obs_features::BOARD_OPP_DEFICIT] = static_cast<float>(influence_deficit(stab, theirs, mine)) / 5.0f;
+        }
+    }
+    if (features & obs_features::HONEST_CONTEXT) {
+        const auto& ctx = state.ctx();
+        float* g = out + 84 * V23_BOARD_FEATURES + 110 * card_slots::V23_FEATURES;
+        const DecisionType dt = ctx.decision_type;
+        // A frame spending Ops: begin_op_mode opened it, with a card's (or an event's) Ops and no Event resolving in
+        // it -- its target choices and its coup and realignment dice. Not the choices that pick the card, its use and
+        // its op mode, and not a Space Race roll, which also holds its card in pending_op_card.
+        const bool spending = ctx.pending_op_card != 0 && ctx.resolving_card == 0 &&
+                              (dt == DecisionType::POINT_NODE ||
+                               (dt == DecisionType::ROLL_DIE &&
+                                (ctx.pending_roll == RollType::COUP || ctx.pending_roll == RollType::REALIGNMENT)));
+        for (size_t k = 0; k < 3; ++k) g[ctx_slots::OP_MODE + k] = 0.0f;
+        const size_t om = static_cast<size_t>(ctx.op_mode);
+        if (spending && om < 3) g[ctx_slots::OP_MODE + om] = 1.0f;
+        // The Event owed after these Ops: fire_owed_event's own test, on the Ops' spender -- the decider, or at a coup
+        // or realignment die (decided by no one) the roller, who is the spender there.
+        const Player spender = ctx.decision_player != Player::NONE ? ctx.decision_player : ctx.roll_actor;
+        g[ctx_slots::TIMING_OPS_FIRST] =
+            (spending && spender != Player::NONE && !ctx.suppress_op_card_event &&
+             ctx.timing_branch == static_cast<uint8_t>(TimingBranch::OPS_FIRST) &&
+             CardData::is_opponent_card(ctx.pending_op_card, spender)) ? 1.0f : 0.0f;
+        // The decider's alone (owner, 2026-12-15): whether the mover may stop or pass can turn on its hidden hand, so
+        // every other view reads 0 here; obs_features::LEAKY_STOP puts the decider's value back in every view.
+        g[ctx_slots::ALLOW_EARLY_STOP] =
+            (features & obs_features::LEAKY_STOP) || reads_stop_slot(state, perspective)
+                ? allow_early_stop_slot(state, true) : 0.0f;
+    }
+    if (features & obs_features::RELATIVE_EFFECTS) {
+        float* g = out + 84 * V23_BOARD_FEATURES + 110 * card_slots::V23_FEATURES + obs_features::GLOBAL_EFFECT_BITS;
+        if (perspective == Player::USSR) {
+            for (const auto& [a, b] : obs_features::RELATIVE_EFFECT_PAIRS) std::swap(g[a], g[b]);
+        }
+        const bool us = perspective == Player::US;
+        g[obs_features::RELATIVE_ATTEMPT_1] =
+            state.has_flag(us ? effect_bits::SPACE_US_ATTEMPT_1 : effect_bits::SPACE_USSR_ATTEMPT_1) ? 1.0f : 0.0f;
+        g[obs_features::RELATIVE_ATTEMPT_2] =
+            state.has_flag(us ? effect_bits::SPACE_US_ATTEMPT_2 : effect_bits::SPACE_USSR_ATTEMPT_2) ? 1.0f : 0.0f;
+    }
+    if (features & obs_features::OWN_KNOWN) {
+        // P60 form A (owner, 2026-11-30): slot 2 on every card of mine whose holder is public. After the base's
+        // headline override, which wrote the rows below. A HEADLINE_COMMITTED card is always revealed: both headlines
+        // reach it together, once both are chosen (state_machine.cpp); before that a chosen card keeps its hand
+        // location, and so its known mark.
+        const Player opp = get_opponent(perspective);
+        const uint8_t shown = SpaceRace::revealed_headline(state, opp);    // mine, revealed to a box-4 opponent
+        const uint8_t my_headline = perspective == Player::US ? state.headline_us_card : state.headline_ussr_card;
+        float* cards = out + 84 * V23_BOARD_FEATURES;
+        for (uint8_t i = 1; i <= 110; ++i) {
+            const CardLocation loc = state.card_locations[i];
+            const bool public_mine =
+                i == card_ids::THE_CHINA_CARD
+                    ? state.china_card_holder == perspective
+                    : (in_hand_of(loc, perspective) && (known_to_opponent(loc) || (shown != 0 && i == shown))) ||
+                          (loc == CardLocation::HEADLINE_COMMITTED && my_headline == i);
+            if (public_mine) cards[static_cast<size_t>(i - 1) * card_slots::V23_FEATURES +
+                                  card_slots::KNOWN_OPPONENT_HAND] = 1.0f;
+        }
+    }
+    if (features & obs_features::COUP_LOSS_SLOT) {
+        // Slot 7 as the coup plays it (Operations::coup_loses_game), among the coups the perspective may make: at its
+        // own choice of a coup target, the targets that choice offers (ActionMask::coup_choice_targets, the mask's own
+        // generation -- an Event's coup or a region-locked free coup can offer fewer than can_coup); at any other
+        // decision, can_coup. Without such a choice, a Cuban Missile Crisis against the perspective, or the US under
+        // Nuclear Subs, that is the base's slot (a legal battleground coup at DEFCON <= 2), so only those states are
+        // rewritten.
+        uint8_t targets[84];
+        const bool choosing = state.ctx().decision_player == perspective &&
+                              ActionMask::coup_choice_targets(state, targets);
+        if (choosing || cuban_missile_crisis_against(state, perspective) ||
+            (perspective == Player::US && state.has_flag(effect_bits::NUCLEAR_SUBS_ACTIVE))) {
+            for (uint8_t i = 0; i < 84; ++i) {
+                const bool may = choosing ? targets[i] != 0 : Operations::can_coup(state, perspective, i);
+                out[static_cast<size_t>(i) * V23_BOARD_FEATURES + obs_features::BOARD_COUP_LOSES] =
+                    (may && Operations::coup_loses_game(state, perspective, i)) ? 1.0f : 0.0f;
             }
         }
     }

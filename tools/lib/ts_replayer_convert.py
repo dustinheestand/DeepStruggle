@@ -26,10 +26,11 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import ts_engine as ts
+from bindings.engine_ids import card_id as engine_card_id
 
 from tools.lib.ts_replayer_hands import _peeked_from_the_pile, solve_hands
 from tools.lib.ts_replayer_parse import (Entry, InfluenceLine, RE_PASSED_ROUND, Section,
@@ -288,6 +289,9 @@ class Conversion:
     invalid_board_resyncs: int = 0
     # Entries where a listed disagreement (_KNOWN_SCORE) replaced the engine's score.
     scores_forced: int = 0
+    # P59: countries where the card play an entry completed was made to end on the log's board -- a listed invalid play
+    # whose board the log puts back (_last_play_to_log). Zero wherever every entry's board checked.
+    last_play_corrections: int = 0
     # Entries where the log's own arithmetic is wrong (_LOG_MISCOUNTED) and the engine's score
     # stands. Every score the log states afterwards is compared against an offset number.
     log_miscounts: int = 0
@@ -405,8 +409,12 @@ def _revealed_under(e: Entry, marker: str) -> Optional[Tuple[str, int]]:
     return (m.group(1), cid) if cid else None
 
 
-_OP_MODE_NAMES = {0: "influence", 1: "coup", 2: "realignment"}
-_PLAY_MODE_NAMES = {0: "event", 1: "ops", 2: "space race", 3: "pass"}
+# Named from the engine's own enums, by the decoded action's primary id: a hand-kept table here once
+# used the retired PlayMode numbering and named a Space Race attempt "ops" and an influence play
+# "space race".
+_OP_MODE_NAMES = {int(m): m.name.lower() for m in ts.OpMode}
+_PLAY_MODE_NAMES = {int(m): m.name.lower().replace("ops_", "ops for ") for m in ts.Resolution
+                    if m != ts.Resolution.COUNT}
 
 
 def _name_options(state: ts.GameState, dt: "ts.DecisionType",
@@ -425,7 +433,7 @@ def _name_options(state: ts.GameState, dt: "ts.DecisionType",
         elif dt == ts.DecisionType.SELECT_OP_MODE:
             out.append(_OP_MODE_NAMES.get(primary, f"mode {primary}"))
         elif dt == ts.DecisionType.SELECT_PLAY_MODE:
-            out.append(_PLAY_MODE_NAMES.get(a - 110, f"play mode {a}"))
+            out.append(_PLAY_MODE_NAMES.get(primary, f"play mode {primary}"))
         else:
             out.append(f"{str(dt).split('.')[-1].lower()} {primary}")
     return out
@@ -588,15 +596,15 @@ def _cards_named_through_un_intervention(raws: List[Dict], turn: int,
     return added
 
 
-_FIVE_YEAR_PLAN = 5
-_TERRORISM = 92
-_UN_INTERVENTION = 32
-_GRAIN_SALES = 67
-_OUR_MAN_IN_TEHRAN = 108
-_MISSILE_ENVY = 49
-_STAR_WARS = 85
-_CHERNOBYL = 94
-_THE_CHINA_CARD = 6
+_FIVE_YEAR_PLAN = engine_card_id("Five Year Plan")
+_TERRORISM = engine_card_id("Terrorism")
+_UN_INTERVENTION = engine_card_id("UN Intervention")
+_GRAIN_SALES = engine_card_id("Grain Sales to Soviets")
+_OUR_MAN_IN_TEHRAN = engine_card_id("Our Man in Tehran")
+_MISSILE_ENVY = engine_card_id("Missile Envy")
+_STAR_WARS = engine_card_id("Star Wars")
+_CHERNOBYL = engine_card_id("Chernobyl")
+_THE_CHINA_CARD = engine_card_id("The China Card")
 _EAGLE_BEAR_LANDED_DISCARD = 250
 _OLYMPIC_GAMES = 20
 _HOW_I_LEARNED_TO_STOP_WORRYING = 46
@@ -830,6 +838,57 @@ def _reconcile_board(state: ts.GameState, countries: Dict) -> int:
         if int(cur.us_influence) != lus or int(cur.ussr_influence) != lussr:
             state.set_country(cid, lus, lussr)
             fixed += 1
+    return fixed
+
+
+_SIDES = (ts.Player.US, ts.Player.USSR)
+
+
+def _last_plays(state: ts.GameState) -> Dict[int, Dict[str, Any]]:
+    """Each side's last completed card play (P59, GameState::last_play), as the engine recorded it."""
+    return {int(p): dict(state.last_play_record(p)) for p in _SIDES}
+
+
+def _last_play_to_log(state: ts.GameState, countries: Dict, before: Dict[int, Dict[str, Any]]) -> int:
+    """The card play this entry completed, made to end on the log's board (P59).
+
+    The engine records each side's last completed play as the board's change across it, and the position each entry is
+    decided from is the log's: the entry starts on the log's previous board, and its play is checked against the log's
+    next one, so wherever the check passed the record is already the log's change across the play. The one place the
+    log's board is put back over a board the check did not pass is a listed invalid play (_INVALID_PLAYS), and there the
+    record must still be what the people saw: the correction the board takes is added to the play that just completed --
+    the entry's own, or a headline pair's second (the one that ended on that board). Returns how many countries were
+    corrected; done before `_reconcile_board` puts the board back.
+    """
+    after = _last_plays(state)
+    done = [p for p in _SIDES if after[int(p)] != before[int(p)]]
+    if not done:
+        return 0
+    owner = done[0]
+    if len(done) == 2:
+        first = state.headline_first_owner
+        owner = ts.Player.USSR if first == ts.Player.US else ts.Player.US
+    rec = after[int(owner)]
+    own, other = list(rec["own_delta"]), list(rec["other_delta"])
+    fixed = 0
+    for key, c in (countries or {}).items():
+        cid = country_id(key)
+        if cid is None:
+            continue
+        try:
+            lus, lussr = int(c["inflUS"]), int(c["inflUSSR"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        cur = state.get_country(cid)
+        dus, dussr = lus - int(cur.us_influence), lussr - int(cur.ussr_influence)
+        if dus == 0 and dussr == 0:
+            continue
+        mine, theirs = (dus, dussr) if owner == ts.Player.US else (dussr, dus)
+        own[cid] += mine
+        other[cid] += theirs
+        fixed += 1
+    if fixed:
+        state.set_last_play_record(owner, int(rec["card"]), int(rec["use"]), int(rec["turn"]), own, other)
     return fixed
 
 
@@ -3690,6 +3749,8 @@ def _convert_entries(state: ts.GameState, raws, hands, conv: Conversion,
         # _shuttle_japan_asia_miscount.
         shuttle_japan_asia = _shuttle_japan_asia_miscount(state, e)
         _CLEANUP_VP[0] = None
+        # P59: the plays completed so far, so that a play this entry completes can be made to end on the log's board.
+        plays_before = _last_plays(state)
         if prev_entry is not None:
             # Not on the first entry: that one carries the setup placements, and the engine's
             # own initialisation is the position they belong to.
@@ -3859,6 +3920,8 @@ def _convert_entries(state: ts.GameState, raws, hands, conv: Conversion,
         if e.score is not None and int(state.victory_points) != int(e.score):
             conv.vp_drift += 1
 
+        # P59: a play this entry completed ends on the log's board too, where the board is put back over the engine's.
+        conv.last_play_corrections += _last_play_to_log(state, raw.get("countries"), plays_before)
         conv.board_resyncs += _reconcile_board(state, raw.get("countries"))
         # Not the score, where this entry's own play carried the game past it. The Military
         # Operations comparison at a turn end is the one score change the log never narrates.

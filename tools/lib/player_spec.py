@@ -14,6 +14,7 @@ network is a typed spec with named fields, and a player's id spells it out:
     E7-A8-R1-S44@6800M~rollout(k=4,worlds=16,horizon=4,rule=z2,stop=earlier,leaf=own)
     E7-A8-R1-S44@6800M~rollout(k=4,...,leaf=own,leaf_net=<evaluator>)   two networks (P34)
     E7-A8-R1-S44@6800M~search(sims=128,determinize=true,node_filter=all,subsample=1,backend=cpp,fpu=0)
+    E9-A39-...~gumbel(sims=256,k=8,fpu=0.2,value=searcher)   a per-side network's tree: one side's critic
     HeuristicBot                                         a rule-based bot, no network
 
 A search spec's id names every field, defaults included, so it never depends on what a default is
@@ -49,6 +50,10 @@ class Gumbel:
     sims: int = 256
     k: int = 8
     fpu: float = 0.2
+    #: Whose critic values the tree's positions (BatchedMCTSConfig.value_side): "mover" (each node's mover's, the
+    #: search every Gumbel id before it meant) or "searcher" (the deciding side's critic for every node, read from
+    #: its side) -- the one a per-side network (A39 / A40) is searched with.
+    value: str = "mover"
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,10 @@ class Rollout:
     #: for the network's move and the challengers not trailing it; 0 = every candidate on every world, as
     #: every rollout id before it meant.
     race: int = 0
+    #: The headline card (P64, owner 2026-12-08): "root" -- the root's pick, as every rollout id before it meant --
+    #: or "sample" -- drawn from the network's own policy at temperature 1 (RolloutConfig.headline_sample), every
+    #: other decision the root's.
+    headline: str = "root"
 
 
 @dataclass(frozen=True)
@@ -102,6 +111,8 @@ class Search:
     subsample: float = 1.0
     backend: str = "cpp"
     fpu: float = 0.0
+    #: As Gumbel.value.
+    value: str = "mover"
 
 
 @dataclass(frozen=True)
@@ -121,6 +132,8 @@ BOTS: Final[Dict[str, Tuple[str, str]]] = {"heuristic": ("HeuristicBot", "heuris
                                            "random": ("RandomBot", "random")}
 _NODE_FILTERS: Final = ("all", "card")
 _BACKENDS: Final = ("cpp", "python")
+#: ai.search.batched_mcts.VALUE_SIDES, without importing it (torch-free here).
+_VALUE_SIDES: Final = ("mover", "searcher")
 #: ai.search.rollout_root's STOPS and LEAF_SIDES, without importing it (torch-free here).
 _STOPS: Final = ("boundaries", "turn", "later", "earlier", "predeal", "earlier_predeal")
 _LEAVES: Final = ("mover", "decider", "own")
@@ -128,8 +141,11 @@ _LEAVES: Final = ("mover", "decider", "own")
 #: written into an id or a stored spec only when they differ from it.
 LATE_FIELDS: Final[Dict[str, Dict[str, Union[str, int]]]] = {
     "rollout": {"stop": "boundaries", "leaf": "mover", "leaf_net": "", "chance": "shared", "belief": 0,
-                "aligned": False, "box4": False, "race": 0}}
+                "aligned": False, "box4": False, "race": 0, "headline": "root"},
+    "gumbel": {"value": "mover"},
+    "search": {"value": "mover"}}
 _CHANCES: Final = ("shared", "keyed", "keyed2", "keyedsym")
+_HEADLINES: Final = ("root", "sample")
 #: Characters a leaf_net name may not hold: the id grammar's own separators.
 _LEAF_NET_BAD: Final = frozenset("(),~:= ")
 #: ai.search.rollout_root.parse_rule's grammar, without importing it (torch-free here).
@@ -161,6 +177,8 @@ def _check(spec: Inference) -> None:
         raise PlayerSpecError(f"sims must be >= 1, got {spec.sims}")
     if isinstance(spec, (Gumbel, Rollout)) and spec.k < 1:
         raise PlayerSpecError(f"k must be >= 1, got {spec.k}")
+    if isinstance(spec, (Gumbel, Search)) and spec.value not in _VALUE_SIDES:
+        raise PlayerSpecError(f"value must be one of {_VALUE_SIDES}, got {spec.value!r}")
     if isinstance(spec, Rollout):
         if spec.worlds < 1:
             raise PlayerSpecError(f"worlds must be >= 1, got {spec.worlds}")
@@ -174,6 +192,8 @@ def _check(spec: Inference) -> None:
             raise PlayerSpecError(f"leaf must be one of {_LEAVES}, got {spec.leaf!r}")
         if spec.chance not in _CHANCES:
             raise PlayerSpecError(f"chance must be one of {_CHANCES}, got {spec.chance!r}")
+        if spec.headline not in _HEADLINES:
+            raise PlayerSpecError(f"headline must be one of {_HEADLINES}, got {spec.headline!r}")
         if spec.belief < 0:
             raise PlayerSpecError(f"belief must be >= 0 hands, got {spec.belief}")
         if spec.race and not 0 < spec.race < spec.worlds:
@@ -277,10 +297,10 @@ def workbench_search(spec: Inference) -> Optional[str]:
     (web/ui/src/analysis/rollout_spec.ts): "policy" for the greedy policy, the rollout root with every
     field spelled out -- the workbench's defaults for a field left out are not this module's -- and
     None for what it cannot run: a sampled policy, a Gumbel or PUCT search, a root whose leaves another
-    network reads."""
+    network reads, a root whose headline is sampled."""
     if isinstance(spec, Policy):
         return "policy" if spec.temperature <= GREEDY_TEMPERATURE else None
-    if not isinstance(spec, Rollout) or spec.leaf_net:
+    if not isinstance(spec, Rollout) or spec.leaf_net or spec.headline != "root":
         return None
     return (f"rollout:{spec.k}:{spec.worlds}:{spec.horizon}:{spec.rule}:{spec.stop}:{spec.leaf}"
             + (f":{spec.chance}" if spec.chance != "shared" else "") + (":aligned" if spec.aligned else "")
@@ -333,7 +353,8 @@ def load_spec(spec: Inference, checkpoint: Optional[str], leaf_checkpoint: Optio
     if isinstance(spec, Policy):
         return f"temp:{_fmt(spec.temperature)}:{checkpoint}"
     if isinstance(spec, Gumbel):
-        return f"gumbel:{checkpoint}:{spec.sims}:{spec.k}:{_fmt(spec.fpu)}"
+        return (f"gumbel:{checkpoint}:{spec.sims}:{spec.k}:{_fmt(spec.fpu)}"
+                + (f":all:1:{spec.value}" if spec.value != "mover" else ""))
     if isinstance(spec, Rollout):
         tail = (f":{spec.stop}" if spec.stop != "boundaries" else "") + (f":{spec.leaf}" if spec.leaf != "mover" else "")
         tail += f":{spec.chance}" if spec.chance != "shared" else ""
@@ -341,6 +362,7 @@ def load_spec(spec: Inference, checkpoint: Optional[str], leaf_checkpoint: Optio
         tail += ":box4" if spec.box4 else ""
         tail += f":belief{spec.belief}" if spec.belief else ""
         tail += f":race{spec.race}" if spec.race else ""
+        tail += ":hlsample" if spec.headline == "sample" else ""
         if spec.leaf_net:
             if not leaf_checkpoint:
                 raise PlayerSpecError(f"leaf_net={spec.leaf_net} needs its checkpoint file")
@@ -351,4 +373,5 @@ def load_spec(spec: Inference, checkpoint: Optional[str], leaf_checkpoint: Optio
             raise PlayerSpecError("a leaf checkpoint was given for a spec without leaf_net")
         return f"rollout:{checkpoint}:{spec.k}:{spec.worlds}:{spec.horizon}:{spec.rule}{tail}"
     return (f"search:{checkpoint}:{spec.sims}:{'determinize' if spec.determinize else 'none'}:"
-            f"{spec.node_filter}:{_fmt(spec.subsample)}:{spec.backend}:{_fmt(spec.fpu)}")
+            f"{spec.node_filter}:{_fmt(spec.subsample)}:{spec.backend}:{_fmt(spec.fpu)}"
+            + (f":{spec.value}" if spec.value != "mover" else ""))

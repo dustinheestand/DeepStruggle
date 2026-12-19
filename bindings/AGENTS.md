@@ -54,11 +54,24 @@ are cited from elsewhere; keep them.
     from `next_game_seed()` -- the env's own generator when it was built with `game_seed` (training passes
     `--seed-env`; `game_rng_state` / `set_game_rng_state` carry it through a resume), else the global numpy RNG,
     as every evaluation tool still uses.
+  - **Reward hooks around a step** (`TsVectorizedEnv.step`; 2026-11-27): a reward calculator with
+    `before_step(runner)` is called with the runner just before `step_flat_all`, while the cached observations still
+    hold the positions about to be played (the take-battleground exploiter, `ai/rewards/take_reward.py`, reads each
+    env's control there and again after the step); one with `episode_stats(env)` adds its per-game record to the
+    finished game's `completed_episodes` entry. Calculators without them are untouched. A calculator with
+    `per_side = True` (P57, 2026-11-27) is asked `compute_side_rewards(...)` instead of `compute_step_rewards`: (2, N),
+    each side's own reward; `info["side_rewards"]` carries it and the returned `rewards` are the mover's own.
   - **Holding a game** (`TsVectorizedEnv.step(actions, hold=)`, P40 Arm S's searched opponent): a held env is
     sent a card slot its mask refuses, which `StateMachine::step` rejects before touching the game (by the mask
     at a card choice, by the decision-type check elsewhere): the observation, RNG and mask are unchanged and only
     the display-only last-roll record is cleared, as every step clears it. A held env the engine accepts raises;
     its reward is 0, it is never done, and the step is not counted in its episode length. Python only.
+  - **Page-locked runner buffers** (`TsVectorizedEnv.host_pins`, 2026-12-11): the trainer page-locks the runner's
+    observation and mask buffers in place (`cudaHostRegister`, ai/training/host_copies.PinnedHostArrays) so its
+    copies of them are asynchronous. The views `get_observations()` / `get_action_masks()` hand out do not keep the
+    runner alive and its buffers move when the feature set changes, so the env releases the registration
+    (`release_host_pins()`) before `set_obs_features`, before `reset_all(base_seed)` replaces the runner, and in
+    `__del__`; the trainer registers the buffers again where they then are. Python only.
   - **Observation feature blocks** ([`engine/AGENTS.md`](../engine/AGENTS.md) §6a):
     `extract_observation_features(state, perspective, features)` — the base plus the requested
     `OBS_FEATURE_*` blocks; `features` has no default and unknown bits raise. `obs_size_for(features)`
@@ -87,11 +100,48 @@ are cited from elsewhere; keep them.
     record `us_obs_features` / `ussr_obs_features`, which `WarmupDataset` seats (absent: 0). The wasm
     build exports `ts_seat_obs_features`, `ts_seat_rules` and `ts_obs_features_rules`, the rules a
     person plays: `OBS_FEATURES_PERSON_RULES`, every rule bit but the canonical orders
-    (`OBS_FEATURE_OPP_EVENT_GATED`, and `OBS_FEATURE_OWN_EVENT_GATED` / `OBS_FEATURE_ALWAYS_ASK_DISCARD`,
-    a person's rules with no training name, [`engine/AGENTS.md`](../engine/AGENTS.md) §22).
+    (`OBS_FEATURE_OPP_EVENT_GATED`, and `OBS_FEATURE_OWN_EVENT_GATED`, a person's rule with no training name,
+    [`engine/AGENTS.md`](../engine/AGENTS.md) §22). `OBS_FEATURE_ALWAYS_ASK_DISCARD` (bit 10) is retired
+    (2026-12-14: every seat is asked its questions) and kept reserved: accepted by `seat_obs_features`, a no-op.
+    `OBS_FEATURE_UNCAPPED_DEFICIT` (bit 11), `OBS_FEATURE_HONEST_CONTEXT` (bit 12) and `OBS_FEATURE_RELATIVE_EFFECTS`
+    (bit 13, with `OBS_RELATIVE_EFFECT_PAIRS`, `OBS_RELATIVE_ATTEMPT_BITS`, `OBS_GLOBAL_EFFECT_BITS`), all 2026-11-26,
+    are observation bits of no width, not rules: base board slots 24-25 without their cap; the decision-context slots
+    80-82, 86, 87 as the state says; the effect bits in the observer's frame ([`engine/AGENTS.md`](../engine/AGENTS.md) §6a). The runner and the
+    wasm page observe each seat in its own model's set, so a model with it plays one without it; a training pool
+    still refuses an opponent whose observation bits differ from the learner's (`OpponentPool`).
+    `OBS_FEATURE_OWN_KNOWN` (bit 15, P60, owner 2026-11-30) is an observation bit of no width: card slot 2
+    (`KNOWN_OPPONENT_HAND`) also on the reader's own cards whose holder is public, so such a row carries both
+    ([`engine/AGENTS.md`](../engine/AGENTS.md) §26); `hypothesis_rows` / `place_hand` need nothing new, since the hands
+    they deal are the hidden cards.
+    `OBS_FEATURE_COUP_LOSS_SLOT` (bit 16, owner 2026-12-09) is an observation bit of no width: board slot 7 ("a coup
+    here loses the game") is `Operations::coup_loses_game` among the coups the mover may make now (at its own coup-target
+    choice only the targets it offers, `ActionMask::coup_choice_targets`) -- an unpaid Cuban Missile Crisis against the
+    mover marks every one, otherwise a DEFCON-lowering coup at DEFCON <= 2 (Nuclear Subs spares the US's); clear, the slot
+    every network before 2026-12-07 read ([`engine/AGENTS.md`](../engine/AGENTS.md) §28). The wasm page exports it by
+    name with the other bits and observes each model in its own recorded set.
+    **HONEST_CONTEXT's global 86 is the decider's alone** (owner, 2026-12-15; [`engine/AGENTS.md`](../engine/AGENTS.md)
+    §30): every path here that reads a side that is not deciding -- the runner's afterstate rows (`keep_afterstate`) and roll-outcome
+    faces, `RolloutBatch::fill_leaves` / `fill_leaves_codes` (the leaf side is the root mover), `BatchedSearch`'s
+    searcher rows, `hypothesis_rows` -- reads 0 there, through `extract_observation_features`, with no change of its
+    own (without HONEST_CONTEXT the slot is the frame's own flag, the same in every view, and unchanged).
+    `OBS_FEATURE_LEAKY_STOP` (bit 18, no width) is the OFF switch: the decider's value in every view, as before the
+    gate. `RolloutBatch.leaf_stop_counts()` -> `(leaves, non_decider, parts)` counts, over the rows valued as
+    leaves, those read from a side not deciding and those of them whose global 86 the decider reads as 1 -- the leaves
+    the switch changes, whichever way the batch is set (`RolloutRoot.leaf_stop` sums them; `tools/tournament.py`
+    prints and records them as `leaf_stop`).
+    `OBS_FEATURE_LAST_PLAY` (bit 14, P59, owner 2026-11-29) is a block of 176 floats, the opponent's last completed
+    card play ([`engine/AGENTS.md`](../engine/AGENTS.md) §6a, §25), with its offsets `OBS_LAST_PLAY_*` (inside the block)
+    and `OBS_LAST_PLAY_WIDTH`. `GameState.last_play_record(player)` reads a side's record (card, use as
+    `PLAY_USE_*`, turn, `own_delta` / `other_delta` over the 84 countries), `set_last_play_record(...)` writes one (for
+    a position not driven through its plays), `open_play_owner` names the play in progress. The save
+    (`to_save_json`) carries `last_play` / `open_play` once there is a play, and a save without them loads with none;
+    `to_dict()` carries `last_play.US/USSR` (card_id, use, turn, `changes` as `[country, own, other]`).
+    `VectorizedBatchRunner.get_opponent_targets_into(choices, hands)` writes, per env, whether its decision opens a
+    card play (`last_play::opens_card_play`) and the cards its decider's opponent holds -- P59's opponent heads' targets
+    (`ai/training/opponent_heads.py`), the true hand a training target only.
   - **For pages that mirror a game played elsewhere** (Twilight Struggle /ai, the analysis board): the wasm
     build also exports `ts_step_dice` (a click with both dice of an opposed roll forced), `ts_first_headline_json`
-    (a copy of the game stopped between the two headlines), `ts_card_location` / `ts_set_card_location` and
+    (a copy of the game stopped between the two headlines, its decision cleared to `NONE`: nobody decides there), `ts_card_location` / `ts_set_card_location` and
     `ts_set_rng` (put a real deal or draw on the board), and `ts_rollout_leaf_features` /
     `ts_rollout_leaf_feature_count` (Europe at each rollout leaf). `ts_step` accepts UN Intervention played on the
     card Grain Sales drew, the one action `StateMachine::step` takes for another decision type. The display
@@ -114,6 +164,13 @@ are cited from elsewhere; keep them.
     `batched_mcts.search_groups` is the one rule both trees follow. Also takes the model's
     `obs_features`, `merged_influence` and `fpu_reduction` (0 = the original rule).
     `tests/training/test_batched_search_cpp.py` holds the two trees to identical visits and states.
+    **Per-side critics** (`BatchedMCTSConfig.value_side="searcher"`, owner 2026-11-26): `set_searchers(sides)`,
+    after `reset` and before the first `select_leaves`, gives each tree the side (US 1 / USSR -1) every leaf is
+    valued from; after each `select_leaves(g)`, `searcher_rows(g, obs, masks, rows)` writes the pending leaves
+    another side moves at, observed from the searcher's side, and the driver hands `expand_and_backup` the
+    searcher's network's value for those rows. The priors stay each mover's. Not called: the tree as it always
+    was. The Python tree evaluates the same rows in the same order
+    (`tests/training/test_side_split_search.py`).
   - Hand-knowledge helpers over `CardLocation`: `in_hand_of()`, `known_to_opponent()`, `hand_of()`,
     `hand_holder()`, `revealed()`, `reveal_hand()` / `reveal_both_hands()`. Use them instead of
     comparing a location to a hand constant ([`engine/AGENTS.md`](../engine/AGENTS.md) §7).
@@ -127,14 +184,24 @@ are cited from elsewhere; keep them.
     `json.dumps(to_save_dict(), sort_keys=True, separators=(",", ":"))`), `state_from_save_json()`;
     `game_ending_reason(state)` (`tools/lib/game_ending.classify_game_ending_reason`
     delegates to it) and `selftest_digest(games)`, the whole-game digest the WebAssembly build must
-    reproduce.
+    reproduce. Of the DEFCON-1 endings, `DEFCON 1 (headline)` (owner, 2026-12-08) is an unprovoked one
+    lost in the headline (`action_round` 0) by the player whose own headline is Missile Envy -- the card
+    it takes fired at once, or its Ops couped at DEFCON 2: simple on purpose, it does not tell the two
+    apart. Read from the loser's `headline_us_card` / `headline_ussr_card`, not `headline_first_card` /
+    `headline_second_card`, which an Event that ends the game without a decision leaves cleared at stage 3
+    (`tests/engine_logic/test_missile_envy_headline_ending.py`). Only the label: the game, the rewards
+    (`ENDING_FAMILY` maps it to `defcon`) and the behaviour digest are unchanged, and
+    `ts_env.credits_defcon_blunder` credits exactly the `own decision` endings.
   - **Save format** `ts_save_v2`: `GameState.to_save_dict()` / `state_from_save_dict()`, named
     fields (unknown keys ignored, missing ones defaulted) so a save opens in another build. It
     restores the board, tracks, card locations, RNG, headline owners, die-roll record **and the
     decision state machine** (`ctx_stack`, `ctx_stack_depth`): without the stack (v1) a state saved
     mid-decision restored at a different decision — 91 of 97 positions on one seed — with every
-    visible field matching. `action_history` and `turn_aggregates` are deliberately not saved: no
-    rule or observation reads them. If one ever does, add it here.
+    visible field matching. The turn record (P65, engine/AGENTS.md section 29) is saved as `turn_record`
+    (each entry's 9 bytes and the overflow flag) once it holds anything; a save without it loads empty.
+    `GameState.turn_record()` decodes it (a tuple per entry), `turn_record_overflow` and
+    `ts.turn_record_overflow_drops()` report overflow, `OBS_FEATURE_TURN_RECORD` / `OBS_TURN_RECORD_WIDTH` /
+    `OBS_TURN_RECORD_FIELDS` / `TURN_RECORD_CAPACITY` name its block.
     Both loaders reject a supplied `ctx_stack_depth` unless it is an integer inside the six-entry
     stack. Missing depth still defaults; an invalid Wasm load leaves the live position intact.
 - [`state_json.hpp`](state_json.hpp) / [`state_json.cpp`](state_json.cpp): **the display state, the
@@ -151,7 +218,11 @@ are cited from elsewhere; keep them.
   an engine enum or table**, so `ts_action_layout_json` carries, besides the flat offsets, the
   DecisionType / Resolution / OpMode / Region names, the `ts::card_ids` the page words on its own,
   the rollout root's stop rules and leaf sides in enum order (`ts_rollout_reset` takes the index),
-  and the Space Race track (`SpaceRace::get_box_info`); and `ts_region_scores_json` scores any
+  and the Space Race track (`SpaceRace::get_box_info`), with `space_perks` (`SpaceRace::has_*` at every pair of
+  track positions, so the page re-derives no perk), `action_flags` (the MicroAction flags such as CONFIRM_DONE) and
+  `obs_features` (the feature bits by name); `ts_encode_flat` encodes a MicroAction with the engine's own
+  `encode_micro_action_212` (the page's trace once kept a copy that misplaced Summit's and How I Learned's DEFCON
+  choices and Chernobyl's region); and `ts_region_scores_json` scores any
   display state the page draws (its countries and flags; the flag names are read off the display
   writer itself) with `Scoring::evaluate_region` / `score_southeast_asia`: per region each side's
   status, the counts the scoring counted (Shuttle Diplomacy's left-out USSR country found by
@@ -225,9 +296,16 @@ are cited from elsewhere; keep them.
   with no outcome, makes `step_flat_all` raise after its parallel loop (never truncated). Compounds are ~0.6-0.9% of
   rolls (at most 41 outcome states measured); the exact walk costs ~0.3 us an env step more than the first walk with
   faces on the CPU (2.0 against 1.7 us of capture+faces, 2026-11-22). Without roll faces the first walk is unchanged.
+  **Outcome states are compared by their member bytes** (`kStateBytes`, up to the end of `rng_state`; 2026-12-11): the
+  dedup used to memcmp `sizeof(GameState)`, whose 24-byte tail padding assignment leaves as stack garbage, so equal
+  states merged or not by what ran before and the probabilities' float sums regrouped -- a 1-ulp difference between
+  identical training launches. A static_assert (a class derived from GameState placing its first member at the end of
+  rng_state) fails the build if a member is ever added after rng_state; `tests/bindings/test_chance_outcomes_padding.py`
+  pins call-order independence.
   `get_afterstates_with_faces_into(out)` gathers the rows and the outcomes in one parallel
   call into one (pinned) buffer. `ts.gae_per_player(...)` is the per-player GAE pass (plain and P56 node chains), each
-  env's backward scan in parallel. `gomp_parallel_for` hands indices out from a shared counter (dynamic schedule), so a
+  env's backward scan in parallel; `ts.vp_returns_per_player(...)` the auxiliary VP head's return along each side's own
+  chain under `--per-player-gae` (2026-11-24), the same shape of scan. `gomp_parallel_for` hands indices out from a shared counter (dynamic schedule), so a
   thread holding a few long walks no longer holds up the team; every body writes only its own index. `Config::leaf` chooses whose side a leaf's
   critic is read from: `kMover` (the default and the measured root: the root mover's at every leaf) or
   `kDecider` (the leaf's decider's, the side the critic is trained on, its value negated into the
@@ -239,6 +317,27 @@ are cited from elsewhere; keep them.
   network is on the GPU. Each builds the batches it builds alone, so the picks are bit for bit those of
   deciding in turn (`tests/training/test_rollout_root.py`); splitting one searcher's batch instead would
   not be, since a different batch size picks different GPU kernels (logits differ by ~3e-5).
+  **Coded rows** (native only, 2026-12-09): `fill_live_codes(book, codes, masks, chunk, side_slot)` and
+  `fill_leaves_codes(...)` write fill_live's / fill_leaves' rows into the caller's (pinned) buffers with each
+  observation float as its one-byte code in a `ts.ObsCodebook` (`playout_labels.hpp`; exact, a quarter of the
+  upload), and list them as a side-split network's batch is split (`RolloutBatch::list_live_by_side` /
+  `list_leaves_by_side`): each run of `chunk` rows of fill_live's order with its US rows first, then the USSR rows,
+  each part in order -- `LadderNet._routed`'s index_select order -- returning each chunk's US count, so the caller
+  splits on the host with no device sync; `side_slot` (I_AM_US) checks every row's observation against its listing
+  and raises on a disagreement. `step` / `set_leaf_values` then read their inputs in that listing; the rows and what
+  is done to them are fill_live's, so a batch plays bit for bit the same (`test_coded_rows_are_fill_lives_rows_
+  listed_by_side`). `ai/search/rollout_root._ExactPlies` drives the plies with them (the GPU default; `:eager` in a
+  spec for the plain forward): each side's network at the eager batch size, captured as a CUDA graph per exact size
+  from its second occurrence (at most 3,000 a network, for the most used sizes, and none below 2 GB of free device
+  memory: a graph holds ~0.6 MB) and checked against the eager forward at every capture. It pipelines a ply's chunks
+  with `list_live(chunk)` (the listing alone), `fill_listed_codes(book, codes, masks, lo, hi, chunk, us_rows,
+  side_slot)` (rows [lo, hi) of it; `fill_listed(obs, masks, lo, hi)` writes them as floats instead, for a chunk
+  whose values overflow the 256 a codebook holds -- the root starts a book every ply, which holds ~115 values on the
+  measured player), `step_range(logits, lo)` and `finish_step()`: chunk c is coded while chunk c - 1
+  is on the GPU, and stepped while chunk c + 1 is (`test_a_listing_filled_and_stepped_a_range_at_a_time_plays_the_
+  rows_fill_live_plays`). A fill keeps the masks it writes (`live_mask`) and `step` reads them instead of generating
+  each row's mask again; `race` and `decide` read a decision's own rows (`position_rows`: one contiguous run per
+  stage) instead of scanning the whole batch for each decision, which was quadratic in a tournament's batch.
   Python `leaf="mover"|"decider"|"own"`, the page's eighth argument (0 / 1 / 2). `Config::aligned`
   (Python `aligned=True`, the page's tenth argument, the spec's `:aligned`, the player id's
   `aligned=true`; off by default, so every measured player keeps its count) counts every candidate's
@@ -363,12 +462,11 @@ are cited from elsewhere; keep them.
   position, the engine's legal mask allows the move, and -- where the decision would not have been asked
   otherwise -- offers two moves or more: at every decision when the stream is auto-advanced
   (`auto_advanced`, the tournament's `auto_advance` through `new_games(auto_advance)`: a trapped discard
-  then shows the hand held another eligible card), and in any stream at Blockade's / Latin American Debt
-  Crisis's discard and Missile Envy's tie unless a seat plays `ALWAYS_ASK_DISCARD` (engine/AGENTS.md
-  §22). The real hand always is consistent; the information the engine gives by *not* asking (Blockade
-  resolved at once, Missile Envy exchanged at once, in a stream without `ALWAYS_ASK_DISCARD`) is not used --
-  a lost conditioning, not a wrong one. The sampler (belief.cpp `draw`) targets the uniform prior restricted
-  to consistent hands: rejection from the prior first (exact; its first round is the old uniform draw, so
+  then shows the hand held another eligible card). No question is asked only when the hand allows a choice:
+  Blockade's / Latin American Debt Crisis's discard and Missile Envy's exchange, asked so unless a seat
+  played `ALWAYS_ASK_DISCARD` until 2026-12-14, are asked whatever the hand since (engine/AGENTS.md §22), and
+  the sampler no longer weighs them as choices. The real hand always is consistent. The sampler (belief.cpp
+  `draw`) targets the uniform prior restricted to consistent hands: rejection from the prior first (exact; its first round is the old uniform draw, so
   beliefs where every prior hand was consistent are unchanged), and where that cannot fill the particles a
   stratified proposal -- count vectors over scoring / 1 / 2 / 3 / 4+ effective Ops at the most rejecting
   decision, each weighed by its prior mass times its tried consistent fraction plus a floor, so every hand
@@ -417,8 +515,12 @@ are cited from elsewhere; keep them.
     `ply` (game length in [`ai/game_length.py`](../ai/game_length.py)'s numeration, 1 = the USSR's
     turn-1 headline, 154 = all ten turns; prefer it to `turn`) and `ending_reason` (one of
     `ENDING_REASON_KEYS`: `20vp`, `europe_control`, `final_scoring`, `defcon1_self`,
-    `defcon1_provoked`, `held_scoring`, `wargames`). The same values are per-env in
+    `defcon1_provoked`, `defcon1_headline`, `held_scoring`, `wargames`). The same values are per-env in
     `info["terminal_turns"]` / `["terminal_plies"]` / `["ending_reasons"]`.
+  - **`step_flat_all` releases the GIL** while the envs step (2026-12-14, for the trainer's `--overlap-rollout`, whose
+    update thread runs Python beside the rollout): the step is pure C++ -- the actions are converted before and the
+    results after -- so nothing changes for a single-threaded caller; one runner must still be stepped by one thread at
+    a time, and its numpy views (observations, masks) are read only between steps by that thread.
   - **The runner's cached observation and mask**: `step_flat_all` rebuilds each env it steps,
     `reset_game` the env it resets, and `set_state` nothing — whoever calls it must refresh.
     `TsVectorizedEnv` refreshes only after `_apply_start_position` actually injects a start position
@@ -476,5 +578,35 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/bindings    # pyt
   the Cuban Missile Crisis stands against the acting side, and its probe keys the dice stream before each roll under
   keyed chance (S-7).
 * `ts.gae_per_player` takes each side's bootstrap separately (`last_v_us`, `last_v_ussr`) and the afterstate node's
-  later-roll terms (`extra`, `ntgt`; training audit T-1 / T-4).
+  later-roll terms (`extra`, `ntgt`; training audit T-1 / T-4). P57 (2026-11-27): `side_rewards` (2, T, N), each side's
+  own reward per step joined to its own open transition in place of the zero-sum `rewards` x mover ((0, 0, 0): none),
+  and `moment_boot` (2, N), the sides whose bootstrap is a captured moment of their own last decision -- its value
+  holds that decision's step reward and every later one, which the scan then does not add again ((0, 0): none; with a
+  terminal-only reward it changes nothing, bit for bit).
+* `ts.vp_returns_per_player(players, cuts, dones, vps, last_vp_us, last_vp_ussr, ret)` (2026-11-24): the VP head's
+  return per side (`RolloutBuffer._vp_returns_per_player`), so under `--per-player-gae` no side's VP target reads
+  the other side's VP estimate.
+* P64 3c part 2 (`--explore-cut`, owner 2026-12-08): both kernels take an optional trailing `cut_boot` (2, T, N)
+  float32 (None by default: exactly the scan without it, bit for bit). At a row where it is finite -- the row whose
+  move ends a turn that does not end the game -- both sides' chains are cut as at a done (the row's own reward kept;
+  a done at the same row wins) and each continues from its own `cut_boot` value instead of from nothing: the plain
+  and node chains' carried state in `gae_per_player`, the next VP return in `vp_returns_per_player`. Arithmetic only,
+  no game rule; not part of the WebAssembly build. Reference loops: `tests/training/test_afterstate_advantage.py`
+  (`_gae_numpy`) and `tests/training/test_per_player_vp_return.py` (`_reference`).
 * `GameState.headline_first_owner` / `headline_second_owner` are exposed read-only; `EffectBits.HELD_SCORING_LOSS`.
+
+## Engine tables Python reads instead of copying (review fixes, 2026-12-07)
+
+* `space_box_info(box)`: the Space Race track as the engine plays it (Ops needed, highest successful roll, VP first
+  and second). `tests/bindings/test_rules_spec_matches_engine.py` holds `rules/rules.json`'s track to it, and
+  `rules/cards.json` / `rules/map.json` (which the page bundles) to `CardData` / `MapData`.
+* `OBS_BOARD_FEATURES`, `OBS_CARD_FEATURES`, `OBS_GLOBAL_OFFSET`, `OBS_GLOBAL_CONTEXT`, `OBS_CARD_MY_HAND`,
+  `OBS_CARD_ACTIVE`: the base layout's blocks and named slots, so no module writes `84 * 26 + 110 * 14`. The global
+  slots the engine writes as literals (turn, action round, phasing, phase, decision type, control) are pinned against
+  real observations by `tests/bindings/test_obs_slot_constants.py`.
+* `ACTION_FLAG_CONFIRM_DONE`: the MicroAction flag the bots set to close a node (`bot/base_bot.CONFIRM_DONE_FLAG`).
+* `bindings/engine_ids.py`: `card_id(name)` / `country_id(name)` (raising on an unknown name, where the engine's own
+  lookups answer card 0 or country 255) and `REGION_SCORING_CARD`, the one Python table of scoring cards by region.
+  A module that names a specific card or country uses these, never a bare id.
+* `ai.training.warmup_dataset_loader.replay_games`: the one loop that replays `(seed, actions)` games, seating each
+  side with the feature set its record names; `strict=True` raises on a desynchronised game.

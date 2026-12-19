@@ -107,19 +107,35 @@ graph TD
 ├── ai/
 │   ├── models/                 # ladder_net.py (LadderNet, --arch ladder: the current lineage);
 │   │                           # coldwar_net_v2.py (V2 + ColdWarNetMLP), coldwar_net.py (V1),
-│   │                           # kept so older checkpoints load; grow.py (in-place widening);
+│   │                           # kept so older checkpoints load; grow.py (in-place widening of
+│   │                           # the projections and the fusion trunk, --resume-widen, each
+│   │                           # side's network alike; the token / sphere / macro growers);
 │   │                           # head_registry.py (the one list of policy / value heads that muP,
-│   │                           # head L2, the head reset, head norms and grow all read)
+│   │                           # head L2, the head reset, head norms and grow all read, and the
+│   │                           # side copies of --ladder-side-heads / --ladder-side-nets: a USSR
+│   │                           # copy under ussr_heads. / ussr_net., rows routed by I_AM_US)
 │   ├── training/               # train.py (CLI behind tools/train.py), nash_pg.py, rollout_buffer.py,
+│   │                           # rollout_store.py (--rollouts-per-update K > 1: K rollouts' rows on the
+│   │                           # host, read back a chunk at a time by ChunkLoader),
+│   │                           # temperature_pairs.py (P64 --temperature-pairs: per-game (US, USSR)
+│   │                           # sampling temperatures; the value heads told the pair; 3c's
+│   │                           # --explore-windows, each turn's explorer, and the headline detector),
 │   │                           # opponent_pool.py, behavioral_cloning.py, warmup_dataset_loader.py,
 │   │                           # human_corpus_dataset.py, search_workers.py, start_pool.py,
 │   │                           # restart_pool.py (P48b: restarts from the run's own positions),
 │   │                           # afterstate_critic.py (the critic after a decision / around its rolls;
 │   │                           # under --per-player-gae it captures every decision's walk, each side's
-│   │                           # own last moment being its end-of-rollout bootstrap), training_rng.py
+│   │                           # own last moment being its end-of-rollout bootstrap, v_win and v_vp
+│   │                           # alike), training_rng.py
 │   │                           # (preserves_training_rng: evaluations and the start-pool harvest leave
-│   │                           # the rollout's random streams alone), ...
-│   ├── rewards/                # reward_calculator.py: perspective-aligned zero-sum reward schemes
+│   │                           # the rollout's random streams alone), side_split.py (a side-split
+│   │                           # network's compiled update and rollout CUDA graphs split the batch by
+│   │                           # side outside the fixed-shape region: one copy per row, not both), ...
+│   ├── rewards/                # reward_calculator.py: perspective-aligned zero-sum reward schemes;
+│   │                           # the exploiters' region_reward.py (one region, or every one: P57's
+│   │                           # scoring-VP reward), take_reward.py; a `per_side` reward pays each side
+│   │                           # its own, which --per-player-gae takes densely, each side's rewards on
+│   │                           # its own chain (rollout_buffer._gae_per_player_both)
 │   ├── search/                 # rollout_root.py, gumbel_root.py, batched_mcts.py, dmcts.py,
 │   │                           # pimcts.py, heuristic_mcts.py
 │   └── eval/                   # probe suite: calibration, ablations, behaviour, human-corpus agreement, ...
@@ -229,12 +245,88 @@ How to launch: `CLAUDE.md` ("Running training ..."): derive the flags from a hea
 is in env steps (there is no wall-clock flag, since steps/sec depends on the policy), and both arms
 must share `--train-steps` **and** `--pool-every-steps`, which sets how fast the opponent pool grows.
 `--snapshot-every-steps` is reporting only: evaluation restores the RNG streams it draws from.
+`--snapshot-eval-every-steps N` evaluates only at the first snapshot at or past each multiple of N
+(`tools/README.md`); snapshots, resume states and the pool keep their own intervals.
 Training pools reject members whose observation feature bits differ from the learner's, including
 equal-width feature sets and newly added league members. One exception (owner, 2026-11-17): fixed
 `--opponent-checkpoints` with no self pool that differ from the learner in *rule* bits only
 (`ts.OBS_FEATURES_RULES`: no width, no observation content), with `--opponent-lock-side` and
 `--opponent-frac 1.0` -- the opponent's seat plays its own rules, as in a tournament (an E8
-network exploited by an E8.1 learner).
+network exploited by an E8.1 learner). Under `--per-player-gae --update-learner-rows-only` it may differ in
+*observation* bits too (2026-11-28, the J1 / B6 exploiters of R185: 0x4 / 0xc against 0x380c): the runner builds every
+row in the set of the seat it is read for, so each network reads its own view, and those two flags guarantee no
+learner target reads the learner's critic at the opponent's rows (`OpponentPool.opponent_own_view`; NashPGTrainer
+refuses it otherwise, and `seat_env` re-reads the first step's rows after the env is re-seated).
+**Games at pairs of temperatures** (P64, `--temperature-pairs`, 2026-12-07): each game draws a (US, USSR) pair of
+sampling temperatures by share when it starts (torch's CPU stream) and keeps it; a row stores its decider's temperature
+and the log-probability at it, and the update reads each row's policy and pi_ref at that temperature (surrogate, KL
+stop, KL to pi_ref) while the zero-avoiding term, the entropy bonus and the logit terms stay at temperature 1. The
+critic is told the pair: LadderNet's `ValueTempInputs` adds (1 - own, 1 - opponent's) temperature to the win and VP
+heads' first layers through zero-initialised weights; callers give a row's inputs as two columns after the observation
+(`with_value_inputs`, stripped to a contiguous copy before the trunk), and a row without them is read at the network's
+recorded play pair (`value_temp.play`, the run's sharp pair -- each seat's lowest temperature). Not an observation bit
+and not the engine. A resume grows the inputs onto a state without them (same logits and values); "1.0,1.0:1" is
+today's training bit for bit (`tests/training/test_temperature_pairs.py`). `--zero-avoid-temp1-only` (2026-12-08) puts
+the zero-avoiding term on the rows sampled at temperature exactly 1 only, its mean over them (each side's): R220 had it
+on every row, and on rows sampled at 0.3 it lifted rare moves the surrogate almost never saw, so the logits flattened.
+**Exploring windows** (P64 change 3c, `--explore-windows`, 2026-12-08): every move sampled at 0.3, except that each
+turn draws its explorer (nobody / US / USSR, a third each) whose moves that turn sample at 1; headline card choices at 1
+for both seats (`--explore-headline t1`, found from the observation and mask by `headline_choice_rows`, held to the
+rollout root's `is_headline_choice`). Built on the pairs' plumbing: the three draws are three pairs, redrawn at each
+turn's pre-deal park (the turn boundary; it needs `--predeal-value-coef`) instead of once a game, so a row's value
+inputs say who explores this turn (the pre-deal row the next turn's) and the play pair is nobody's. With
+`--policy-temp1-only` the policy terms (surrogate, KL to pi_ref, the KL stop's measurement, zero-avoid, entropy bonus)
+read only the rows sampled at 1, each side's mean over its own, the advantages normalised over them; the critic every
+row (`tests/training/test_explore_windows.py`). `--explore-cut` (part 2, owner 2026-12-08) cuts every return at each turn
+boundary that does not end the game -- the row of the move ending the turn, where the pre-deal park is filed -- and
+continues each side's chain from its pre-deal win / VP value at nobody's inputs (0.7, 0.7), read by the rollout
+network in a few batches after the rollout's last step (one host copy a rollout, not a forward a step: 2026-12-09),
+whatever the next turn's draw: `ts.gae_per_player` / `ts.vp_returns_per_player`'s `cut_boot`, and the afterstate rows'
+targets (`next_decision_targets`' `cut_boot`); the pre-deal rows keep the next turn's first return, itself cut at that
+turn's end (`tests/training/test_explore_cut.py`).
+**One iteration is one update.** By default it collects one rollout (`--num-envs` x `--buffer-size` steps) and
+updates on it. `--rollouts-per-update K` (P61, 2026-12-01) collects K consecutive rollouts from the same games under the
+frozen networks first -- each GAE'd exactly as a single rollout, its rows then copied to the host
+(`ai/training/rollout_store.py`; the last one's observations stay in the device buffer) -- normalises the advantages
+over all K rollouts' rows, and takes K = 1's number of optimiser steps, each on K x `--batch-size` rows accumulated
+over K chunks with every mean, filter threshold and KL-stop decision taken over the whole K-chunk minibatch (`StepDen`
+in `nash_pg.py`; `tests/training/test_rollouts_per_update.py` holds the accumulated gradient to the one-minibatch
+gradient). Everything counted in iterations then counts updates (metrics rows, the fixed-probe entropy interval, the
+reference-refresh check); everything counted in env steps (`--ref-update-freq`, snapshots, SWA windows, the resume
+grid, the pool cadence, the lr schedule) is unchanged, so a run scales `--ref-update-freq` by K itself to keep the
+reference at the same number of optimiser steps.
+**The rollout's fast host copies** (2026-12-11, the trainer profile's A1 / A3 / A4; `ai/training/host_copies.py`):
+on CUDA the rollout copies the runner's page-locked observation / mask buffers asynchronously (the next step's copy
+issued right after `env.step`, guarded by a CUDA event waited on before the next `env.step`), stages the small per-step
+arrays in one copy and reads back once a step; a resumed run's Adam steps go back on the host (`steps_to_host`, A5).
+Every stored row and every update is the plain path's bit for bit, and `--no-fast-host-copies` gives the plain path,
+which is the old code. **It runs only for allow-listed configurations** (`ai/training/fast_host_allowlist.py`): each
+rollout feature at the value it was checked at (the base recipe's) and no trainer attribute the list has not reviewed,
+so a new feature takes the plain path until someone checks it against the rule there (nothing between one step's
+`env.step` and the next may rewrite the runner's buffers or read on the host what the fast path reads elsewhere) and
+adds it deliberately. **`tests/training/test_host_copies.py` is part of the acceptance of any change to the rollout or
+the runner**: most of it needs a GPU, so the routine suite (CUDA hidden) skips it -- run it on the GPU, one pytest at a
+time. **Dropped (owner, 2026-12-11): one-byte observation codes for the trainer (A2).** With A1 the observation copy is
+already off the critical path: removing the step observations' transfer altogether saved at most 0.016-0.036 s a
+rollout (contended A/B, rollout 0.872 -> 0.856 s mean, 0.897 -> 0.860 s median), while coding them cost 0.31 ms a
+step (~0.04 s an iteration) of CPU on the critical path. The runner code getters and their bit-for-bit tests are parked,
+unmerged, on branch `train-speed-a2` @ 7c28cf2 -- do not rebuild it for speed.
+**The overlapped rollout** (B1, `--overlap-rollout`, owner 2026-12-14; `ai/training/overlap.py`): rollout k+1 is
+collected on the main thread -- by the actor, a frozen copy of the learner's weights from before update k, on its own
+high-priority CUDA stream, sampling from its own generator -- while update k runs on one persistent worker thread on
+the rollout collected during update k-1, so every update trains on data exactly one update stale (the PPO ratio against
+the stored behaviour log-probabilities; values, GAE and the afterstate / pre-deal targets from that rollout's critic).
+What the update reads from the rollout -- the buffer (copied for it), the afterstate and pre-deal rows -- and the
+`active_net` the rollout acts with are `PhaseScoped` trainer attributes, which a thread may hold its own value of; every
+other option is on an allow-list at the base recipe's value (`overlap.SAFE` and the fast host path's `REVIEWED`
+attributes) and anything else is refused. No CUDA graph is captured while both run (`graphed_forward.forbid_captures`):
+**the first attempt's intermittent "capture/reset" failures** (branch `wip/overlap-rollout`, 104d464) came from its
+second rollout buffer capturing its GAE graph (`RolloutBuffer._gae_backward_graphed`, default "global" capture mode) in
+the rollout thread while the update ran, where any sync or `cudaMalloc` of the update thread breaks the capture. The
+threaded run equals its two phases run one after the other in either order, and its rollouts equal the pre-update
+learner's own collection, bit for bit (`tests/training/test_overlap_rollout.py`; on the GPU
+`tests/training/test_overlap_rollout_gpu.py` and `tools/scripts/overlap_soak.py`, run alone). `step_flat_all` releases
+the GIL for it. Off: today's iteration bit for bit.
 Every `training_metrics.jsonl` metric is mirrored to `<run-dir>/tb` for TensorBoard
 (`.venv/bin/python -m tensorboard.main --logdir <run-dir>/tb`; `--no-tensorboard` to skip).
 How to run and rate an arm, and how to record it: `research/method/running_experiments.md`,
@@ -363,7 +455,15 @@ Numbered as in `CLAUDE.md`.
     from templates (`research/findings/training/e4_architecture_discontinuity.md`).
 
 Also the owner's: **never change the observation without asking** (`CLAUDE.md` "Architecture",
-`engine/AGENTS.md` §6a).
+`engine/AGENTS.md` §6a, which lists every `obs_features` bit; bit 16 `coup_loss_slot` (2026-12-09, a default
+of new runs) reads board slot 7 as the coup plays it -- Nuclear Subs and the Cuban Missile Crisis included,
+`engine/AGENTS.md` §28; since 2026-12-15 `honest_context`'s global 86, "may the mover stop or pass", is the decider's
+alone in every network's view, and bit 18 `leaky_stop` only reproduces the earlier view, `engine/AGENTS.md` §30). And: **a per-side network's two sides are two independent models** (owner, 2026-11-26):
+no searcher reads one side's critic for the other side's decisions. Each side's moves come from its own network
+(every row is observed from its decider's side); the rollout root reads leaves with the mover's critic
+(`leaf=mover` / `own`; `leaf=decider` is refused), a tree search values every node with the searching side's
+critic (`value_side="searcher"`, player ids `value=searcher`; `value=mover` is refused), and one side's network
+alone is refused by every searcher (`tools/lib/side_nets.refuse_side_only`). `tools/README.md` §2b.
 
 ### Test data that is not in the repository
 

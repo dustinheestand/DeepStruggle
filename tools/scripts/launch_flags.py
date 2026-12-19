@@ -76,7 +76,20 @@ def _split_rules(flags: dict) -> dict:
 #: Both were removed on 2026-11-22 (blunder_aware is no longer a --reward-scheme choice; --no-blunder-window and
 #: --no-held-scoring-blunder are accepted with no effect, and the trainer records them at today's values), so the
 #: baseline stays what every earlier run is read against.
-_CODE_BASELINE = {"reward_scheme": "blunder_aware", "no_blunder_window": False}
+#: --side-independent-update (owner, 2026-11-26) has no CLI default of its own (None): the trainer takes it on for a new
+#: --ladder-side-nets run and off for any other, records it only when on, and every run before it ran the pooled update
+#: -- so a run's code names it only when it was on, and a relaunch names it only where the run differs from what an
+#: unnamed launch would do (`launch_settings`).
+#: uncapped_deficit, honest_context and relative_effects joined the default --obs-features on 2026-11-26 (owner) in E9,
+#: with no new epoch: every run before read the base slots, so the observation half of the default (rule bits apart) is
+#: read as E8's headline_reveal and a run reading any of the three names it in its A code (_EPOCH_DEFAULTS still gives
+#: [] before E8). coup_loss_slot joined it on 2026-12-09 (owner) the same way: the baseline is unchanged, so every
+#: earlier run keeps its code and a run reading the bit names it in its A code.
+#: The engine's gate on honest_context's global 86 (2026-12-15) is no flag: every run, old and new, records the same
+#: names and reads the gated view from that build on, so nothing here moves; only a run continued in the earlier view
+#: names leaky_stop, which then shows as a difference (and, in no A code, as a mismatch to run_codes).
+_CODE_BASELINE = {"reward_scheme": "blunder_aware", "no_blunder_window": False, "side_independent_update": False,
+                  "obs_features": ["headline_reveal"]}
 
 
 def _defaults() -> dict:
@@ -96,6 +109,7 @@ def _metadata(run_dir: str) -> dict:
 _RENAMED = {
     "ent_coef": ("entropy_coef", lambda v: v),
     "cuda_graphs": ("no_cuda_graphs", lambda v: not v),
+    "fast_host_copies": ("no_fast_host_copies", lambda v: not v),
     "aux_own_coef": ("aux_ownership", lambda v: v),
     "aux_vp_coef": ("aux_vp_margin", lambda v: v),
     "aux_card_coef": ("aux_card_events", lambda v: v),
@@ -125,14 +139,18 @@ _LADDER = {
     "sphere_carry_norm": "ladder_sphere_carry_norm",
     "logit_cap_leak": "ladder_logit_cap_leak", "logit_cap_leak_up": "ladder_logit_cap_leak_up",
     "region_attn_dim": "ladder_region_attn_dim", "region_attn_heads": "ladder_region_attn_heads",
+    "side_heads": "ladder_side_heads", "side_nets": "ladder_side_nets",
 }
 #: `ladder_config` keys that are not a `--ladder-*` flag, so they are not mapped: the network's
 #: fixed attention width, markers derived from other flags (the aux coefficients, --obs-features,
 #: each recorded at the top level), and copies of top-level flags of the same name. Any key in
 #: neither this set nor `_LADDER` is a setting the diff cannot see, and fails the command.
 _LADDER_NOT_FLAGS = frozenset({
-    "num_attn_heads", "aux_heads", "card_aux", "opp_legal_aux", "obs_features", "prior_gain",
+    "num_attn_heads", "aux_heads", "card_aux", "opp_legal_aux", "opp_card_aux", "opp_hand_aux", "obs_features",
+    "prior_gain",
     "per_entity_heads", "identity_dim", "drop_static", "categorical_value", "macro_influence",
+    # P64: the value heads' temperature inputs, built from --temperature-pairs (recorded at the top level)
+    "value_temp_inputs",
 })
 
 
@@ -145,6 +163,8 @@ UNCHECKED_BY_DESIGN = frozenset({
     "post_tournament_models", "post_tournament_games", "bc_epochs", "distill_dataset",
     "distill_epochs", "distill_lr", "warmup_dataset", "run_name", "description",
     "curriculum_switch_fraction", "new_directory",
+    # how often a snapshot is evaluated (2026-12-05): reporting, recorded from then on; unset is every snapshot
+    "snapshot_eval_every_steps",
     # --mode value-fit's inputs: ai/training/value_fit.py records them in its own metadata.json
     "value_dataset", "value_reinit", "value_arch", "value_epochs", "value_lr", "value_batch",
     "value_sibling_groups", "value_sibling_coef", "value_vp_coef", "value_aux_coef", "value_eval_every",
@@ -153,7 +173,8 @@ UNCHECKED_BY_DESIGN = frozenset({
     # --mode policy-fit's inputs: ai/training/policy_fit.py records them in its own metadata.json
     "policy_dataset", "policy_worlds", "policy_reinit", "policy_arch", "policy_epochs", "policy_lr",
     "policy_batch", "policy_eval_every", "policy_patience", "policy_train_fraction", "policy_head_only",
-    "policy_kl_anchor", "policy_target", "policy_reinit_heads",
+    "policy_kl_anchor", "policy_target", "policy_reinit_heads", "policy_grow_tokens", "policy_grow_region_attn",
+    "policy_grow_card_head",
     # --mode online-distill's inputs (P39 arm 2): ai/training/online_distill.py records them in its own metadata.json
     "distill_teacher", "distill_positions", "distill_play_temperature", "distill_value_coef", "distill_rollout_len",
     "distill_epochs_per_rollout", "distill_holdout", "distill_eval_every", "distill_patience", "distill_lr_final_frac",
@@ -175,6 +196,27 @@ _BEFORE_RECORDED = {
     # P24: no league before it existed
     "league_pool_size": lambda meta: 4,
     "adv_norm_learner_only": lambda meta: False,
+    # recorded only when on (2026-11-26): a run without it updated its two side networks together
+    "side_independent_update": lambda meta: False,
+    # 2026-11-30: every run before --win-value-loss fitted the win head by its squared error
+    "win_value_loss": lambda meta: "mse",
+    # 2026-11-30: every run before --adv-filter-scope took the advantage filter's threshold over both seats' rows
+    "adv_filter_scope": lambda meta: "pooled",
+    # P61 (2026-12-01): every run before --rollouts-per-update collected one rollout per update
+    "rollouts_per_update": lambda meta: 1,
+    # P64 (2026-12-07): no temperature pairs before --temperature-pairs existed (None, filled in by _BEFORE_RECORDED_NONE)
+    "temperature_pairs": lambda meta: None,
+    # P64 (2026-12-08): the zero-avoiding term on every learner row before --zero-avoid-temp1-only (R220 included)
+    "zero_avoid_temp1_only": lambda meta: False,
+    # P64 3c (2026-12-08): no exploring windows and the policy terms on every row before --explore-windows and
+    # --policy-temp1-only (the windows' three settings then inert at today's defaults)
+    "explore_windows": lambda meta: False,
+    "explore_temps": lambda meta: [0.3, 1.0],
+    "explore_shares": lambda meta: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+    "explore_headline": lambda meta: "t1",
+    "policy_temp1_only": lambda meta: False,
+    # P64 3c part 2 (2026-12-08): no turn-boundary return cut before --explore-cut
+    "explore_cut": lambda meta: False,
     # no setup entropy floor before it existed (2026-09-27)
     "setup_entropy_floor": lambda meta: 0.0,
     "setup_entropy_lr": lambda meta: 0.01,
@@ -240,6 +282,10 @@ _BEFORE_RECORDED = {
 }
 
 
+#: Settings of _BEFORE_RECORDED whose value before they were recorded is None (off), filled in all the same.
+_BEFORE_RECORDED_NONE = frozenset({"temperature_pairs"})
+
+
 #: Defaults that changed at an engine epoch: {dest: (the first epoch with today's default, the default
 #: every earlier run was launched under)}. A run is compared against its own epoch's default, so an
 #: old run that took the default then is not read as departing from the default now -- and its A and
@@ -282,7 +328,7 @@ def recorded(run_dir: str, split: bool = True) -> dict:
     meta, dflt = _metadata(run_dir), _defaults()
     out = {}
     for k, known in _BEFORE_RECORDED.items():
-        if k not in meta and known(meta) is not None:
+        if k not in meta and (known(meta) is not None or k in _BEFORE_RECORDED_NONE):
             out[k] = known(meta)
     for k, v in meta.items():
         if k in _NOT_FLAGS:
@@ -416,7 +462,12 @@ def launch_settings(run_dir: str) -> Dict[str, Any]:
     """{dest: value} today's `train.py` must be given, beyond its own defaults, to relaunch the run as its metadata
     records it (settings outside an RL run's training, `UNCHECKED_BY_DESIGN`, and no-effect retired flags excluded)."""
     dflt, acts = parser_defaults(), _actions(build_parser())
-    return {k: v for k, v in recorded(run_dir, split=False).items()
+    rec = recorded(run_dir, split=False)
+    # What an unnamed --side-independent-update resolves to for a new launch of this run's shape (generic_trainer.
+    # resolve_side_independent_update): on for --ladder-side-nets, so an A39 run that ran without it relaunches with
+    # --no-side-independent-update.
+    dflt["side_independent_update"] = bool(rec.get("ladder_side_nets", False))
+    return {k: v for k, v in rec.items()
             if k in dflt and k not in UNCHECKED_BY_DESIGN | _RETIRED_NO_EFFECT
             and not _equivalent(v, dflt[k], acts.get(k, []))}
 

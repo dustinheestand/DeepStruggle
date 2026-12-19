@@ -11,7 +11,7 @@ import { GameSession } from "../../../web/ui/src/game/session";
 import { MoveHow, Submission, buildSubmission, decodeLog } from "../../../web/ui/src/game/record";
 import { D1Database, D1Statement, handle, invalid } from "../../../web/stats_worker/src/handler";
 import { SEATS, sideRules } from "../../../web/ui/src/game/seats";
-import { replayToPosition, withModelBits } from "../../../web/ui/src/game/resume";
+import { personRuleCandidates, replayToPosition, withModelBits } from "../../../web/ui/src/game/resume";
 
 const engine = await WasmEngine.load(pathToFileURL(process.argv[2]).href);
 const BUILD = { commit: "0123456789abcdef0123456789abcdef01234567", dirty: false, engine_fingerprint: engine.fingerprint };
@@ -116,8 +116,10 @@ const resumed = {
 };
 
 // A reload of a game whose seats matter: the model's side plays opp_event_gated, the person's side
-// the person rules. Played back unseated -- what replayRecord did before it seated each step -- the
-// game is refused or lands elsewhere; seated from its record, it is the game that was played.
+// the person rules. Played back with the seats the wrong way round, the game is refused or lands elsewhere;
+// seated from its record, it is the game that was played. (Played back unseated -- what replayRecord did before
+// it seated each step -- it no longer need be: since 2026-12-14 every seat is asked what always_ask_discard asked,
+// and the person rules left only take options away, which an unseated replay still allows.)
 function seatedGame(seed: number, person = engine.currentRules): { save: string; record: ReturnType<GameSession["record"]> } {
   const s = new GameSession(engine);
   const pick = chooser(seed);
@@ -129,10 +131,11 @@ function seatedGame(seed: number, person = engine.currentRules): { save: string;
   }
   return { save: engine.saveJson(), record: s.record() };
 }
-function unseatedReplayDiffers(rec: ReturnType<GameSession["record"]>, save: string): boolean {
+function swappedReplayDiffers(rec: ReturnType<GameSession["record"]>, save: string): boolean {
   const s = new GameSession(engine);
   s.newGame(rec.seed);
   for (const st of rec.steps) {
+    for (const [side, player] of SEATS) engine.seat(player, sideRules(side, "USSR", MODEL_C.obs_features, engine.currentRules));
     if (s.apply(st.action, st.tag.forcedDie, { source: st.tag.source, analysis: st.tag.analysis })) return true;
   }
   return engine.saveJson() !== save;
@@ -146,7 +149,7 @@ const fetched = async (_info: unknown, _sha: string) => ({ sha256: SHA_C, featur
 const otherFile = async (_info: unknown, _sha: string) => ({ sha256: "f".repeat(64), features: MODEL_C.obs_features });
 for (let seed = 1; seed <= 40; seed++) {
   const { save, record } = seatedGame(seed);
-  if (!unseatedReplayDiffers(record, save)) continue;
+  if (!swappedReplayDiffers(record, save)) continue;
   const back = new GameSession(engine);
   back.replayRecord(record, null, false);
   const same = engine.saveJson() === save;
@@ -167,8 +170,10 @@ for (let seed = 1; seed <= 40; seed++) {
   break;
 }
 // A game stored on an earlier deploy, whose person side played opp_event_gated only: the record does not
-// say which deploy, so the reload tries the person rules the site has had, newest first.
-for (let seed = 1; seed <= 40; seed++) {
+// say which deploy, so the reload tries the person rules the site has had, newest first. (Only own_event_gated now
+// separates the two -- a person's own Event that would do nothing -- so a game showing it is rarer than when
+// always_ask_discard also did: more seeds.)
+for (let seed = 1; seed <= 400; seed++) {
   const { save, record } = seatedGame(seed, 1 << 3);
   const now = new GameSession(engine);
   let differs = true;
@@ -207,15 +212,22 @@ const db: D1Database = {
     return st;
   },
 };
-const env = { DB: db, ALLOWED_ORIGINS: "https://mihaild.github.io,http://localhost:5173", RATE_PER_HOUR: "3" };
-async function post(body: unknown, origin = "https://mihaild.github.io") {
+const env = { DB: db, ALLOWED_ORIGINS: "https://mihaild.github.io,http://localhost:5173", RATE_PER_HOUR: "3",
+              IP_SALT: "test-salt" };
+async function post(body: unknown, origin = "https://mihaild.github.io", using: typeof env = env) {
   const res = await handle(new Request("https://stats.example/games", {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify(body),
-  }), env);
+  }), using);
   return { status: res.status, body: await res.json().catch(() => null), cors: res.headers.get("Access-Control-Allow-Origin") };
 }
 const noLogin = { ...clean, playdek: { login: "", rating: 1650 } };
+// A Worker deployed without its IP_SALT secret stores nothing (it would keep an unsalted address hash).
+const unsalted = { ...env, IP_SALT: "" };
+const rowsBeforeUnsalted = rows.size;
+const noSalt = await post({ ...clean, id: "d0000000-0000-0000-0000-000000000000" }, "https://mihaild.github.io", unsalted);
+const noSaltStoredNothing = rows.size === rowsBeforeUnsalted;
 const responses = {
+  no_salt: noSalt,
   first: await post(clean),
   again: await post(clean),
   other_origin: await post({ ...messy, id: "f0000000-0000-0000-0000-000000000000" }, "https://evil.example"),
@@ -230,5 +242,6 @@ const stored = rows.get(clean.id)!;
 console.log(JSON.stringify({
   fingerprint: engine.fingerprint, clean, messy, resumed, seated_resume: seatedResume, roundtrip,
   invalid_clean: invalid(clean), invalid_no_login: invalid(noLogin),
-  responses, stored_body_is_submission: stored[19] === JSON.stringify(clean),
+  responses, stored_body_is_submission: stored[19] === JSON.stringify(clean), no_salt_stored_nothing: noSaltStoredNothing,
+  person_rules: personRuleCandidates(engine.currentRules),
 }));

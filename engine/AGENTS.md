@@ -49,6 +49,7 @@ engine/
 │   ├── invariant.hpp           // invariant_failed(): abort naming what broke
 │   ├── action_mask.hpp         // per-decision masks and the flat mask (220 slots; the _212 names are historical)
 │   ├── state_machine.hpp       // turn / action-round lifecycle, headline resolution
+│   ├── last_play.hpp           // each side's last completed card play: open / note / close (§25)
 │   ├── observation.hpp         // observation extractor (ObservationBufferV23, the one layout)
 │   ├── serialization.hpp       // binary snapshot and JSON serialization
 │   ├── engine.hpp              // ts::Engine public interface
@@ -208,6 +209,24 @@ from it the same way, with `ASAN_OPTIONS=detect_leaks=0`.
    offered. The behaviour digest did not move (E8). The replayer's hand cap (`_seed_missile_envy_hand`,
    `_cap_draw_deck`) values cards the same way, through `ts.Operations.get_effective_ops`. Pinned by
    `Card49_MissileEnvy_Giver*` / `_TakerModifiers*` / `_VietnamRevolts*` in `tests/test_cards_mid.cpp`.
+   **Missile Envy with nothing to take is still handed over** (owner, 2026-12-02): when the opponent's
+   hand is empty or holds only scoring cards, the player gets nothing, but the card goes to the opponent,
+   who owes it on their next action round as usual. `trigger_missile_envy` used to return without the
+   hand-over, leaving the card in the player's own hand -- where `keeps_own_card_location` (any hand, so
+   that a pending tie choice keeps it) kept it, playable as an Event again every round. Pinned by
+   `MissileEnvyWithNothingToTakeIsStillHandedOver` in `tests/test_bugs_regression.cpp`.
+   **Owed Missile Envy may not be headlined** (owner, 2026-12-03): the force binds action rounds only,
+   but while a player owes Missile Envy (`forced_card_player`, the card still in their hand -- the
+   page's `MISSILE_ENVY_US/USSR` flag) the headline's `SELECT_CARD` leaves Missile Envy out, since it is
+   owed for Operations and a headline plays it as its Event. The case is a Missile Envy played on the
+   last action round: the recipient holds it through the next turn's headline and plays it on AR1.
+   Pinned in `ForcedPlayBindsOnlyMissileEnvyAndOnlyInAnActionRound`.
+   **The China Card is not offered when it strands a scoring card** (owner, 2026-12-02): when the scoring
+   cards held are as many as the action rounds left, this one included (`scoring_cards_need_every_round` in
+   `action_mask.cpp`, the same count that makes held scoring outrank the Missile Envy force and a trap's
+   discard), the China Card is left out of `SELECT_CARD`. It was offered unconditionally, and played on the
+   last round with a scoring card in hand it lost the game at the turn's end. Pinned by
+   `ChinaCardIsNotOfferedWhenItStrandsAScoringCard`.
 10. **A card in play is not in hand**: an Ops card stays in its owner's hand until the play finishes,
    so Grain Sales, Five Year Plan, Terrorism and Missile Envy skip whatever `resolving_card` names.
 11. **Cancelling Cuban Missile Crisis is a choice, at two moments**: at the head of the payer's own
@@ -264,6 +283,14 @@ and is mirrored in `ai/models/ladder_net.OBS_FEATURE_WIDTHS` (a test compares th
 | bit | name | width | contents |
 |:---|:---|---:|:---|
 | 1<<1 | `OPS_BUDGET` | 3 | at SELECT_PLAY_MODE, `Operations::grant_ops_for_card(pending_op_card, decider)/5`, else 0; my per-card Ops modifier; the opponent's (Containment/Brezhnev +1, Red Scare/Purge −1, summed) |
+| 1<<11 | `UNCAPPED_DEFICIT` | 0 | **no block: edits base board slots 24 and 25** (owner, 2026-11-26): the influence each side lacks to control the country, / 5 (`influence_deficit`), written without the base's cap of 2.0 (`BOARD_DEFICIT_CAP`, 10 points). Under the cap a margin past 10 froze the slot while slot 0 (my influence / 10) kept rising, and every network's placement probability climbed back to ~1 at 40-80 influence (runaway stacking). Clear, the base bit for bit (`ObservationFeatures.*` in `tests/test_observation_features.cpp`). In the default `--obs-features` of every new run since 2026-11-26; a trained state is branched into it with `--resume-add-features uncapped_deficit` |
+| 1<<12 | `HONEST_CONTEXT` | 0 | **no block: edits base globals 80-82, 86, 87** (owner, 2026-11-26). OP_MODE (80-82) is the op mode's one-hot only in a frame spending Ops (`pending_op_card` set, no `resolving_card`, at a POINT_NODE or a coup/realignment die), 0 before the mode is chosen (SELECT_CARD, SELECT_PLAY_MODE, SELECT_OP_MODE) and in an Event's own placements; TIMING_OPS_FIRST (87) is 1 only there and only while `fire_owed_event`'s test holds (ops first on an opponent's card, not suppressed; the spender is the decider, or the roller at a die) -- the base reads `DecisionContext`'s default 0 as "ops first" on every fresh frame; ALLOW_EARLY_STOP (86) is the flat mask's CONFIRM_DONE (the base keeps a compatibility 1 in every influence Ops play), in the decider's view only since 2026-12-15 (section 30: 0 in the other view unless `LEAKY_STOP`). The engine's `DecisionContext` is unchanged. Tests: `ObservationFeatures.HonestContextSaysWhatTheStateSays` tracks every choice of 60 random games and checks the three at every decision type |
+| 1<<13 | `RELATIVE_EFFECTS` | 0 | **no block: edits base globals 12-56** (owner, 2026-11-26): the effect bits in the observer's frame. The mirrored pairs `RELATIVE_EFFECT_PAIRS` (US's bit, USSR's): Containment / Brezhnev (6, 18), Red Scare/Purge (7, 8), CMC (11, 12), Quagmire / Bear Trap (14, 15), Death Squads (22, 23) read mine in the US's slot, so a USSR observer's are swapped; slots 12+43 / 12+44 read the observer's own first / second space attempt (the base shows the US's, and the USSR's 45/46 never). A US observer's view is unchanged. `--resume-add-features relative_effects` permutes an A39 state's USSR network's global input columns to match (`ai/training/feature_branch.py`) |
+| 1<<14 | `LAST_PLAY` | 176 | **the opponent's last completed card play** (owner, 2026-11-29, P59; opt-in, not a default): for the perspective D with opponent O, read from `GameState::last_play[seat_index(O)]` (section 25): 84 floats, the change of O's Influence in each country during that play / 4, signed, uncapped; 84, the change of D's Influence during it, the same way; 5, how the card was used, one-hot (`PlayUse` EVENT, INFLUENCE, COUP, REALIGN, SPACE; an opponent's card played for Ops counts as its Ops mode, either order); the card's printed Ops / 4; whose Event it carries from D's side (+1 D's, -1 O's, 0 neutral); 1 if the play was made this turn. All zero before O's first play; a play in progress is not shown (the record holds the one before). Offsets `LAST_PLAY_*`. LadderNet joins the per-country parts to each country's row (26 -> 28 slots) and the 8 to the global group (`ai/models/ladder_net.py`, `_split_input`); `--resume-add-features last_play` widens a trained state by zero columns. Tests: `LastPlay.*` (`tests/test_last_play.cpp`) |
+| 1<<15 | `OWN_KNOWN` | 0 | **no block: edits base card slot 2** (`KNOWN_OPPONENT_HAND`; owner, 2026-11-30, P60 form A; opt-in, not a default): slot 2 reads "a hand card whose holder is public" on both sides, so a side sees which of its own cards the opponent knows. Mine and known carries `MY_HAND` and slot 2, mine and hidden `MY_HAND` alone, the opponent's and known slot 2 alone (as in the base). Section 26 |
+| 1<<16 | `COUP_LOSS_SLOT` | 0 | **no block: edits base board slot 7** (`BOARD_COUP_LOSES`, "a coup here loses the game"; owner, 2026-12-09): 1 exactly where a coup the perspective may make now would end the game in its loss as the coup plays it, `Operations::coup_loses_game` (at its own choice of a coup target only the targets that choice offers, `ActionMask::coup_choice_targets`; else `can_coup`) -- every country it can coup under a Cuban Missile Crisis it cannot pay off, otherwise a coup that lowers DEFCON (`coup_lowers_defcon`: Nuclear Subs spares the US's) at DEFCON <= 2. Clear, the slot every network before 2026-12-07 read: 1 for every battleground the mover can coup at DEFCON <= 2. In the default `--obs-features` of every new run since 2026-12-09; `--resume-add-features coup_loss_slot` branches a trained state into it. Section 28 |
+| 1<<17 | `TURN_RECORD` | 2690 | **the turn record** (owner, 2026-12-14, P65 "Level 1"; opt-in, not a default, no training name yet; **the layout is a proposal for the owner**): `GameState::turn_record` (section 29) from the perspective D, 192 rows of 14 floats, then 2. A row per entry: present; who (+1 D, -1 the opponent, 0 nobody); the decision type, primary, secondary, flags and card being resolved as raw integers (identities an encoder embeds, unscaled); the country (raw, -1 none); D's influence there before, the opponent's before, D's after, the opponent's after (/ 10); DEFCON after / 5; VP after from D's side / 20. Rows past the count are 0; then the count / 192 and the overflow flag. Clear, nothing is appended. `ai/models/ladder_net.py` knows only its width; no network reads it yet |
+| 1<<18 | `LEAKY_STOP` | 0 | **an OFF switch** (owner, 2026-12-15; section 30): since then `HONEST_CONTEXT`'s global 86 (ALLOW_EARLY_STOP, the mask's CONFIRM_DONE) is the decider's alone and reads 0 in every other view, since whether the mover may stop or pass can turn on its hidden hand. Set, global 86 is the decider's value in every view, as every engine before then wrote it: only to reproduce that view (comparisons, old records). Training name `leaky_stop`, never a default |
 | 1<<2 | `HEADLINE_REVEAL` | 0 | **no block: edits the base's card rows** (owner, 2026-10-20). While the side holding Man in Earth Orbit alone chooses its headline, the opponent's -- chosen first and revealed (`SpaceRace::revealed_headline`) -- shows as `KNOWN_OPPONENT_HAND` with `ACTIVE_CARD` = `ACTIVE_NEXT`, as the second headline does while the first resolves; the base layout leaves it hidden. The one bit that changes base slots, so a model reads it only if trained with it and every other model's view is unchanged. A new network reads it by default since E8 (`tools/train.py --obs-features`) |
 
 **The extractor computes each country's control once** (2026-10-06) and reads it everywhere —
@@ -680,7 +707,8 @@ has one action sequence. The helpers are `ts/canonical.hpp`.
   400M. `PLACEMENT_ORDER` (bit 8, 2026-11-08) keeps slot 19 as access and marks only the countries the run's order
   blocks now as 0.5 (0 no access, 1 access), while a floor is in force and not released. Both edit a base slot at no
   width, so only a model trained with the bit reads them so.
-* **A person plays none of them** (`obs_features::PERSON_RULES` for the page's current rules: ENG-9's bit and §22's).
+* **A person plays none of them** (`obs_features::PERSON_RULES` for the page's current rules: ENG-9's bit and §22's
+  `OWN_EVENT_GATED`).
 
 Tests: `CanonicalPlacement.*` in `engine/tests/test_canonical_placement.cpp` -- every setup board reached
 by exactly one sequence, exhaustively, for both orders; and on Ops plays and covered event runs from 120
@@ -689,9 +717,9 @@ orders. `tests/bindings/test_canonical_placement.py`.
 
 ## 22. A person's rules: events that would do nothing, and discards that tell (owner 2026-11-11)
 
-Two **rule bits** of no width, in `obs_features::RULES` and `PERSON_RULES` (a person plays them; no
-training name, so no network does). Unseated, both are the rule from before them, and the behaviour
-digest is unchanged (E8's, as on `main`).
+A **rule bit** of no width, in `obs_features::RULES` and `PERSON_RULES` (a person plays it; no training
+name, so no network does), and a retired one whose rule every seat now plays. Unseated, `OWN_EVENT_GATED`
+is the rule from before it.
 
 * **`OWN_EVENT_GATED`** (bit 9): a seat's own or neutral card offers its Event only where
   `CardHandlers::event_has_effect` says something would happen. That already covered Our Man in Tehran and
@@ -699,20 +727,35 @@ digest is unchanged (E8's, as on `main`).
   **Wargames** (only at DEFCON 2), whose Events are nothing but their "If ...". Played anyway (a headline),
   such a card did not occur, so a starred one is discarded rather than removed (`relocate_played_card`).
   Without the bit both cases return true, as before: offered, nothing happens, removed.
-* **`ALWAYS_ASK_DISCARD`** (bit 10): Blockade and Latin American Debt Crisis ask the US even when it holds no
-  card of 3+ effective Ops; its one legal answer is then CONFIRM_DONE. Resolving at once told the USSR the
-  US hand held no such card, which at a table nobody learns. Read on **either** seat
-  (`either_seat_plays_rule`): it guards the USSR's ignorance as much as it asks the US, so a person on either
-  side of a game against a network gets it. The same bit asks **Missile Envy**'s giver even when only one
-  non-scoring card has the highest Ops (2026-11-18): exchanging at once told the Missile Envy player there was
-  no tie. The giver gets the `SELECT_CARD` a tie gets, its one legal answer that card (no "done"). With
-  auto-advance the game is the same as without the bit (the forced answer is taken), one micro-step longer.
+* **Discards that tell: always asked** (bit 10, `ALWAYS_ASK_DISCARD`, retired 2026-12-14). Blockade and Latin
+  American Debt Crisis ask the US whether to discard a card of 3+ effective Ops even when it holds none; its one
+  legal answer is then CONFIRM_DONE (West Germany cleared; the USSR's doubling). Resolving at once told the USSR
+  the US hand held no such card, which at a table nobody learns. Missile Envy's giver is asked even when only one
+  non-scoring card has the highest Ops: the `SELECT_CARD` a tie gets, its one legal answer that card (no "done");
+  exchanging at once told the Missile Envy player there was no tie. From 2026-11-11 (Missile Envy 2026-11-18) this
+  was a rule bit a person played, read on either seat; since 2026-12-14 (owner: "Delete shortcuts") the automatic
+  branches are gone and every seat is asked (`trigger_blockade`, `trigger_latin_debt_crisis`,
+  `trigger_missile_envy`; the answers are `CardHandlers::handle_event_step`'s). With auto-advance the game is the
+  same as on the old automatic path, one forced micro-step longer, except two context slots the asked path leaves
+  set, which the observation reads while the taken card resolves: Missile Envy's question frame stays under the
+  taken card's Event (card 49's ACTIVE_CARD slot "suspended", observation.cpp's chain), and `remaining_steps` 1
+  survives into the `SELECT_OP_MODE` of an opponent's card taken for its Ops (global REMAINING_STEPS 1/7). Under the
+  automatic path those slots differed with whether the giver had a tie, so they told the Missile Envy player what
+  the question now hides; asked always, they are uniform. The bit stays reserved and is never reused: it is outside
+  `RULES` and `PERSON_RULES`, still accepted by `seat_obs_features` (in `ALL`) as a no-op so records of builds that
+  seated it replay, and read by nothing. Records of builds that did not ask are answered by the replay
+  (`tools/lib/game_stats.py` `_unasked_answer`); the belief sampler no longer reads "asked, so the hand allowed a
+  choice" off these questions (bindings/AGENTS.md).
 
 The page also has a display-only hook here: `StateMachine::pause_between_headlines` (thread-local, off
 except inside the wasm `ts_first_headline_json`) stops a copy of the game between the two headlines, so the
-first headline's VP can be shown alone.
+first headline's VP can be shown alone. The paused copy stands on no decision: the pause leaves the first
+headline's last frame in place, so `ts_first_headline_json` sets it to `DecisionType::NONE` before building the
+display state -- which builds the legal masks, and on a spent `POINT_NODE` reported a false "POINT_NODE with no
+legal target" anomaly with the whole state (2026-12-02).
 
-Tests: `OwnEventGated*`, `AlwaysAskDiscard*` (Blockade, Latin American Debt Crisis, Missile Envy) in `engine/tests/test_bugs_regression.cpp`.
+Tests: `OwnEventGated*`, `BlockadeAsksWithNothingToDiscard`, `LatinAmericanDebtCrisisAsksWithNothingToDiscard`,
+`MissileEnvyAsksWithOneCandidate` in `engine/tests/test_bugs_regression.cpp`.
 
 ## 23. Star Wars may not take UN Intervention in a headline (2026-11-18)
 
@@ -793,6 +836,232 @@ the whole human corpus, the observation golden (regenerated for E-16), the WebAs
   base resumed on it. The VP
   track itself still ends at +/-20.
 * **The ending is classified from what the engine recorded** (`state_json::ending_reason`, audit T-10): CMC
-  suicide, DEFCON 1 (own decision / opponent's -- unchanged), `held scoring card` (`HELD_SCORING_LOSS`, a new
+  suicide, DEFCON 1 (own decision / opponent's -- unchanged; since 2026-12-08 also `headline`, a headlined Missile
+  Envy's player, `bindings/AGENTS.md`), `held scoring card` (`HELD_SCORING_LOSS`, a new
   reason), Europe Control, `wargames` (`effect_bits::WARGAMES_END`, bit 51, set by Wargames' end), `final scoring`
   (turn > 10, whatever the score -- it clamps to +/-20 and was called "20 VP"), else `20 VP`.
+
+## 25. Each side's last card play -- a record for the observation (P59, owner 2026-11-29)
+
+`GameState` carries, per side, its **last completed card play** (`last_play[seat_index(p)]`, a `LastPlayRecord`) and
+the play in progress (`open_play`, an `OpenPlay`). It exists for the `LAST_PLAY` observation block (section 6a) and
+lives in the state so the observation stays a function of the state: a copy, a determinized world, a search leaf, a
+save and the page all carry it. **No rule reads it**: the behaviour digest is unchanged (E9's, `leaderboard/epochs.json`,
+no `also_accepts` entry), and every observation without bit 14 is bit for bit what it was.
+
+* **A card play** is one side's action round from its card choice to the round's end -- every Event inside it, the
+  other side's answers it asked for, NORAD's placement at its end -- or that side's own headline. A Cuban Missile
+  Crisis payoff offered at the head of a round comes before the card choice and is in no play; a pass and an empty
+  hand's skipped round are no play (the record keeps the play before).
+* **The record** (`include/ts/last_play.hpp`): `own_delta[84]` / `other_delta[84]`, the change of the player's own and
+  the other side's Influence in each country across the play (`int16_t`, exact: a removal of a stack of 200 fits),
+  the card, its `PlayUse` and the turn. Written when the play completes; zero before a side's first play.
+* **The hooks** (`src/state_machine.cpp`): `last_play::begin` at the round's card choice (`SELECT_CARD` on the base
+  frame by the phasing side, no play open) and at each headline's resolution (the first when both are committed, the
+  second at `headline_stage` 2 -- recorded even when Defectors cancelled its card, as a play that did nothing, through
+  `OpenPlay::next_headline_card`); `last_play::note_use` at the play mode (EVENT for an own or neutral card, SPACE, the
+  Ops mode; an opponent's card played event first is `PENDING_OPS` until its `SELECT_OP_MODE` on the base frame names
+  the mode -- read as EVENT if its Ops were declined); `last_play::close` where `advance_after_action_round` ends the
+  round (after NORAD) and where each headline ends. A scoring card is EVENT, a trap's discard NONE. A play the game
+  ends inside never completes.
+* **Size**: `last_play` 680 bytes, `open_play` 174 (its start board is a copy of `countries`); the state went from
+  1,664 to 2,496 bytes, 1,600 under the 4 KB limit.
+* **Saves** (`bindings/state_json.cpp`): `last_play` (two records) and `open_play`, written once there is a play, so
+  a save before any play is unchanged; a save without them loads with none. The display state names each side's play
+  (`last_play.US/USSR`: card, use, turn, and `changes` as `[country, own, other]`).
+* **The human-log converter** drives every entry from the log's previous board and checks it against the next, so a
+  completed play's record is the log's change across its entry; where a listed invalid play's board is put back from
+  the log, the record is put back with it (`tools/lib/ts_replayer_convert._last_play_to_log`).
+* Tests: `LastPlay.*` in `tests/test_last_play.cpp` (every action round's record against the board's change across
+  it, headline pairs against the headline's change, Comecon / Truman Doctrine headlines one by one, Five Year Plan's
+  Event inside an Event, an opponent's card event first taking its Ops mode, a Space Race play that changes nothing,
+  the block against the record, the observation unchanged without the bit), `tests/bindings/test_last_play.py`
+  (copies, saves, the runner), `tests/replayer/test_replay_last_play.py`.
+
+## 26. Which of my cards the opponent knows -- `OWN_KNOWN` (P60 form A, owner 2026-11-30)
+
+The base view marks only the opponent's known cards (`KNOWN_OPPONENT_HAND`, card slot 2); every card in my own hand is
+`MY_HAND` whether its location is `HAND_<me>_UNKNOWN` or `HAND_<me>_KNOWN`, so a side cannot see that the other knows
+it holds, say, Defectors ([`P60`](../research/plans/P60_early_branch_screen.md), *What follows*). Under
+`obs_features::OWN_KNOWN` (bit 15, training name `own_known`, no width) slot 2 also goes on **every card of mine whose
+holder is public**, written in `extract_observation_features` after the base (and so after its headline override):
+
+* a hand card at `HAND_<me>_KNOWN` (`known_to_opponent`);
+* the China card when I hold it (`china_card_holder`; its holder is always public, so the row is a constant both-set);
+* my headline once both are revealed: both cards reach `HEADLINE_COMMITTED` together, only when both are chosen
+  (`state_machine.cpp`), so a committed card is always revealed. Nothing new in the state is needed: before the
+  commit a chosen card keeps its hand location, and so its known mark, while the other side picks;
+* my headline chosen and revealed to an opponent holding Man in Earth Orbit (`SpaceRace::revealed_headline(state,
+  opponent)`), which is public by the rules though this side makes no decision before the reveal.
+
+Such a row carries `MY_HAND` and `KNOWN_OPPONENT_HAND` together; mine and hidden stays `MY_HAND` alone; the opponent's
+rows are the base's. Nothing else moves, and clear the observation is the base bit for bit (no digest, golden or rule
+changes: no rule reads observations). The belief tracker's hypothesised cards are exactly the hidden ones (`place_hand`
+puts them in `HAND_*_UNKNOWN`), so its device rebuild (`ai/search/belief.py`, `_hypothesis_obs`) stays
+`ts.hypothesis_rows` exactly. Probes that decode a card's location by argmax or rewrite it one-hot
+(`tools/scripts/trunk_state_probe.py`, `card_country_interaction_probe.py`) read `MY_HAND` first. A trained network can
+be branched into it (`--resume-add-features own_known`, weights unchanged), though the plan is a from-scratch arm.
+Tests: `ObservationFeatures.OwnKnown*` (`tests/test_observation_features.cpp`: each case, the headline, and every
+position of 20 random games against the rule), `tests/training/test_belief.py`, `tests/web/test_wasm_engine.py`.
+
+## 27. One statement of two rules the observation and the mask also read (review fixes, owner 2026-12-07)
+
+* **Which coups lower DEFCON** is `Operations::coup_lowers_defcon` (a battleground, unless Nuclear Subs spares a
+  US coup). `execute_coup` applies it, and board slot 7 ("a coup here takes DEFCON to 1") reads it, through
+  `Operations::coup_loses_game`, under `obs_features::COUP_LOSS_SLOT` (section 28). The slot used its own copy without Nuclear Subs, so under Nuclear
+  Subs at DEFCON 2 the US was told its battleground coups lost the game on exactly the turns they were safe. This
+  change was first made to the base slot in place, which changed the observation of every existing checkpoint at
+  the same width; on 2026-12-09 the owner moved it into a bit (section 28), and the base slot is the old one again.
+* **How many action rounds a side gets this turn** is `StateMachine::action_rounds_this_turn` (6 in turns 1-3, 7
+  after, 8 from turn 4 for North Sea Oil's US or a Space Station's holder). The turn's sequencing
+  (`advance_after_action_round`) and the held-scoring-card mask (`action_rounds_left`) each had a copy; a new
+  source of an eighth round now has one place to go. Behaviour unchanged.
+
+## 28. Board slot 7 as the coup plays it -- `COUP_LOSS_SLOT` (owner 2026-12-09)
+
+Board slot 7 (`obs_features::BOARD_COUP_LOSES`) is 1 where a coup by the observer would end the game in its loss. The
+base writes it as every network trained before 2026-12-07 read it: 1 for every battleground the observer can coup
+(`Operations::coupable_countries`, i.e. `can_coup`) at DEFCON <= 2, Nuclear Subs and the Cuban Missile Crisis ignored.
+Under `obs_features::COUP_LOSS_SLOT` (bit 16, training name `coup_loss_slot`, no width) the slot is
+`Operations::coup_loses_game`, the coup's own outcome as `execute_coup` plays it, among the coups the observer may make:
+
+* a country it may not coup now reads 0 (owner, 2026-12-09: never "you can't coup here, but if you could, it would
+  lose you the game"). At its own choice of a coup target that is what the choice offers,
+  `ActionMask::coup_choice_targets` -- an Ops coup's targets (`can_coup`, a region-locked free coup -- Junta, Tear Down
+  This Wall -- kept to its region) or an Event's own coup's (Che, Ortega Elected in Nicaragua:
+  `CardHandlers::get_event_action_mask`); the mask's coup-target generation is the same code (`ops_coup_targets` in
+  `src/action_mask.cpp`). At any other decision, the opponent's included, it is `can_coup`;
+* a Cuban Missile Crisis is in force against it (`cuban_missile_crisis_against`: CMC_ACTIVE_US for a USSR coup,
+  CMC_ACTIVE_USSR for a US one) and it cannot pay it off (`can_pay_off_cuban_missile_crisis`: 2 USSR Influence in Cuba;
+  2 US Influence in West Germany or else Turkey): 1, every coup target, Nuclear Subs or not (CMC_SUICIDE_LOSS);
+* otherwise 1 where DEFCON is at 2 or below and the coup lowers it (`coup_lowers_defcon`: a battleground, unless
+  Nuclear Subs spares a US coup). A crisis it can pay is paid by the coup automatically (never a decision, or the US's
+  choice of country, which pays either way), which then lowers DEFCON as usual.
+
+Free coups from Events go through `execute_coup` too, so the statement holds at an Event's coup decision. A coup that
+ends the game by VP (Yuri and Samantha) is deliberately out (owner: too exotic, with We Will Bury You and Flower Power
+interacting).
+`execute_coup` reads the same two crisis helpers (`include/ts/game_state.hpp`), so the rule and the slot are one
+statement. The rewrite runs only where it can differ from the base -- a crisis against the observer, or the US under
+Nuclear Subs; elsewhere the base slot is already the rule. A coup that ends the game some other way (Yuri and
+Samantha's VP to the USSR's 20) is not named; the random-games test counts such coups (none in its games).
+
+Why a bit (owner, 2026-12-09: "we should never run model on observations it was not trained on"): commit a3ca5c9
+(2026-12-07) made the base slot read Nuclear Subs in place, a content change at the same width that no check sees.
+Every existing network then misread the slot whenever Nuclear Subs was in force at DEFCON 2 with the US to move: in
+greedy self-play of `E9-A48-R219-S45`'s 19,920-20,000M SWA from seeds 640000+, 395 games parted from the earlier build
+at that slot alone. With the bit clear the observation is the earlier build's bit for bit, so every existing
+checkpoint, the batch runner, the searchers and the page (each model observed in its own recorded set) read what they
+were trained on. It is in the default `--obs-features` of every new run since 2026-12-09 (an A code names it, so
+earlier runs keep their codes), a trained state can be branched into it (`--resume-add-features coup_loss_slot`,
+weights unchanged), and an evaluation can add it to a network's view (`tools/lib/player_agent.py`,
+`obsbits:+coup_loss_slot:<spec>`, a network or a rollout root). No rule, mask, game or digest reads it.
+Tests: `ObservationFeatures.CoupLossSlot*` (`tests/test_observation_features.cpp`: Nuclear Subs; the unpaid crisis on
+either side, with Nuclear Subs, and a paid one with and without it; Che's and Ortega's coup choices, nothing marked
+outside their targets and the fatal ones inside; every position of 16 random games, as played and in three variants --
+Nuclear Subs at DEFCON 2, both crises as the board stands, both crises payable with Nuclear Subs -- and every
+coup-target choice of 400 random games, both sides, against the coup made on a copy among the targets the decision's
+mask offers), `tests/bindings/test_observation_coup_loses.py`,
+`tests/web/test_wasm_engine.py`, `tests/training/test_obs_bits_wrapper.py`.
+
+## 29. The turn record -- the turn's public micro-actions (P65 "Level 1", owner 2026-12-14)
+
+`GameState::turn_record` (`include/ts/game_state.hpp`, written by `include/ts/turn_record.hpp`) holds the current
+turn's **public** engine micro-actions in order, each with raw local facts. It replaces the action-history ring and
+the turn aggregates, which nothing read. **No rule reads it**: games, masks and every observation without bit 17 are
+unchanged, and the behaviour digest is the same.
+
+* **One writer**: `StateMachine::step`, right after `step_impl` succeeds (`record_step` in `state_machine.cpp`).
+  Every path that applies an action ends there -- `Engine::step` / `step_flat` (both views; a composed or macro
+  action is its E4 steps), `auto_advance_step` (chance, forced targets, single-legal), `CachedState::step` (the
+  search trees), the rollout batch, the runner, the page -- so a forced step is written exactly as a chosen one.
+  Cleared at the top of `start_turn`, so the headline is the turn's first; the setup is not recorded.
+* **What**: each step's micro-action as applied (decision type, primary, secondary, flags), who acted, and the card
+  being resolved (the frame's `resolving_card`, else its `pending_op_card`). The **headline**: nothing at the first
+  choice; at the second ("Both headlines selected") both cards, the first chooser's then the second's -- never a card
+  before it is revealed (Man in Earth Orbit's early sight is `HEADLINE_REVEAL`'s, not the record's). A **die**
+  (`ROLL_DIE`): the realized dice in the forced form that replays it -- the acting side's die then the opponent's (a
+  realignment's: `last_roll` holds the US die first, so a USSR roll is swapped), the Summit's US then USSR die, the
+  Olympic Games' sponsor's raw die then the opponent's; who = the roller. **Handler draws** with no decision of their
+  own -- Five Year Plan's discard (who: the USSR), Terrorism's (the side discarding), Grain Sales' draw (the US) -- are
+  staged by the handler (`turn_record::stage_draw`) and written after the step's own entry as the `SELECT_CARD` a
+  choice of that card would be, the drawing card as the card resolved. **Not written**: the turn's cleanup (a "die"
+  that rolls nothing), a step that ends the turn (the Eagle/Bear Landed discard: the record is cleared inside it).
+* **Facts** (raw, no judgement): for an entry that points at a country -- a `POINT_NODE` on 0..83, or the die of a
+  coup, a realignment or a war (its `roll_target`, where the result is) -- both sides' influence there before and after
+  the step; DEFCON and VP after the step on every entry. "After" is the end of the step: in about 1.3% of
+  country-pointing steps the step went on into automatic effects (the last Ops point firing an owed Event, NORAD).
+* **Packing** (owner: 9 bytes, the headroom kept): `TurnRecordEntry`, 9 bytes -- byte 0 the decision type (bits
+  0-2), who (3-4) and the flags 0x20/0x40/0x80 in place; bytes 1-8 a 64-bit field: primary (8 bits), secondary (3,
+  capped at 7: the engine reads it only on a die, 0..6), the card being resolved (7), the four influences (7 bits each,
+  **capped at `turn_record::INFLUENCE_CAP` = 127**), the country (7, 127 none), DEFCON (3), VP (6, signed, the engine's
+  -20..20), 2 unused (`turn_record::encode` / `decode`). The engine holds up to 255 per side and country; the largest
+  seen in 9,286 games is 42. **The cap is never met silently**: `ts_fuzz` exits on an influence at or past it, and
+  `tests/engine_logic/test_turn_record.py` asserts it on every step of its games. 192 entries and a 2-byte header:
+  1,730 bytes; `sizeof(GameState)` is 3,904 (192 bytes under 4 KB; 2,184 without the record).
+* **Overflow**: a full record (192) stops recording for the turn, sets `overflow` (the observation's last float), and
+  counts the drop (`turn_record::overflow_drops`, `ts.turn_record_overflow_drops()`); never a failure. Measured turns
+  peak at 108 public micro-actions (research/plans/P65's sizing).
+* **Carried** by the save (`state_json` `turn_record`: each entry's 9 bytes and the flag, only when non-empty; a save
+  without it loads empty), so the page and saved positions have it; the human-log converter fills it by driving its
+  decisions (its board repairs between entries are setters and write nothing).
+
+Tests: `tests/engine_logic/test_turn_record.py` (the record against the decision stream of 150 random games stepped
+one micro-action at a time, dice and draws included; the headline only at the reveal; a failed coup and a realignment
+that moved nothing on their dice; overflow; the save round trip; the block), `tests/replayer/test_turn_record_converted.py`.
+
+## 30. Global 86 is the decider's alone -- the gate and its OFF switch `LEAKY_STOP` (owner 2026-12-15)
+
+Under `HONEST_CONTEXT` global 86 (`ctx_slots::ALLOW_EARLY_STOP`) is whether the flat mask offers CONFIRM_DONE: may the
+mover stop or pass. That can turn on the mover's **hidden hand** -- UN Intervention's card choice (pass when no card
+qualifies), an action-round card choice where passing is legal only with no playable card -- and the slot was written
+the same in every view, so a view from the side not deciding showed it. Such views are read by the afterstate critic's
+rows (`VectorizedBatchRunner::keep_afterstate`, the roll-outcome faces), the rollout root's leaves (`leaf_side`, the
+root mover), a tree search's nodes valued by the searcher (`BatchedSearch` searcher rows, `batched_mcts.py`,
+`pimcts.py`, `critic_argmax.py`), the belief's hypothesis rows and the evaluations (`critic_consistency`,
+`replay_critic`, `value_residual`). Found by a redeal test (`ts.determinize(keep_revealed=True)` of the cards a side
+cannot see): in R226's own games the non-decider's view changed at global 86 alone, at those two choices. Owner: "we
+should actually do fix regardless, as current model essentially cheats"; then "this feature bit should be turned on by
+default".
+
+**The gate is the engine's behaviour, everywhere** (`extract_observation_features`, `src/observation.cpp`): under
+`HONEST_CONTEXT` every view but the decider's (`ctx().decision_player`; `reads_stop_slot`) reads 0 there. The decider's
+own view is unchanged, so **no game a network plays changes** (play reads only the decider's rows); a node nobody
+decides reads 0 in every view as before. **Without `HONEST_CONTEXT` nothing changes**: the base slot is the frame's own
+flag (`allow_early_stop || is_ops_influence_play()`), the same in both views and public -- a redeal of 75,360 decisions
+never moved it -- so networks trained before 2026-11-26 (B6, the E7/E8 soups) read exactly what they did.
+`allow_early_stop_slot(state, honest)` is the one statement of the slot's value (`include/ts/observation.hpp`).
+
+**`obs_features::LEAKY_STOP` (bit 18, training name `leaky_stop`, no width) is the OFF switch**: global 86 is the
+decider's value in every view again, bit for bit the view every engine before the gate wrote. It exists only to
+reproduce that view: `obsbits:+leaky_stop:<spec>` plays a network or a rollout root (its root, playouts and leaves) in
+it, `--obs-features <set> leaky_stop --resume-add-features leaky_stop` continues a run in it (weights unchanged). No
+default names it. Since an existing network's recorded set lacks the bit, every existing network reads the gated view
+from this build on -- its searches' leaves, the afterstate rows of a resumed run (which prints an `[obs]` line saying
+so), the page at its next deploy.
+
+Proofs (R226's 39,920-40,000M SWA, greedy, 1,024 seeds from 640000, both views hashed at every one of 488,045 decisions,
+against a 3b3e834 build): with `LEAKY_STOP` every view is the earlier engine's; with the gate the decider's views, the
+games and the results are the earlier engine's, and the non-decider's view differs only at global 86 (24,170 decisions,
+4.95%), where it reads 0; with one seat in `LEAKY_STOP` (either) the games are the same. With the gate a redeal of
+72,409 decisions of R226's sampled games moves no observation of either side, in four feature sets (the turn record and
+last play included); in the leaky view it moves global 86 alone (51 times). The behaviour digest is unchanged (it
+observes no `HONEST_CONTEXT` set), so E9 keeps its digest.
+
+**The deployed rollout root never reads a non-decider's view.** Under `leaf=own` (`Leaf::kOwn`, every leaderboard
+root's and `rollout:<net>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16`) a playout reaching its stop plays on to the
+root mover's own next decision and is read there, from the decider's side; its root and playout rows are deciders'
+too. So such a root plays the same games gated and leaky (measured: 0 non-decider leaves of 2,052 on K1 bank
+positions and of 67,251 in six whole games of R226's root gated against leaky (8 worlds), and on the bank
+positions, picks identical), and none of the stored leaderboard games played the leak: every E9 searched player is a
+`leaf=own` root, and the E7/E8 `leaf=mover` roots and Gumbel players read networks without `HONEST_CONTEXT`. The gate
+matters where a non-decider's row is read: `leaf=mover` / `decider` roots, the tree searches, the afterstate critic,
+the belief and the evaluations.
+
+`RolloutBatch::leaf_stop_counts` (`ts.RolloutBatch.leaf_stop_counts()`, summed in `RolloutRoot.leaf_stop`, printed and
+recorded as `leaf_stop` by `tools/tournament.py`) counts, over the leaves a batch valued, those read from a side that
+is not deciding and those of them whose decider reads global 86 as 1 -- the leaves the switch changes, the same count
+whichever view the batch reads.
+Tests: `ObservationFeatures.StopSlotIsTheDecidersAlone`, `ObservationFeatures.HonestContextSaysWhatTheStateSays`
+(`tests/test_observation_features.cpp`), `tests/bindings/test_observation_stop_gate.py`,
+`tests/training/test_obs_bits_wrapper.py`, `tests/web/test_wasm_engine.py`.

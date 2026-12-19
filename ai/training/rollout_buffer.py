@@ -1,8 +1,9 @@
 """Vectorized Rollout Buffer for Masked Multi-Agent Twilight Struggle Training with GAE Credit Slicing."""
 
-from typing import Any, Dict, Generator, Tuple, Optional
+from typing import Any, Dict, Generator, List, Tuple, Optional
 import torch
 
+from ai.training.graphed_forward import check_capture_allowed
 from bindings.ts_env import obs_size
 import numpy as np
 import ts_engine as ts
@@ -64,6 +65,14 @@ class RolloutBuffer:
         #: Take the normalisation's mean and spread over the learner's own transitions only
         #: (--adv-norm-learner-only). Off by default; set by the trainer after construction.
         self.adv_norm_learner_only: bool = False
+        #: --side-independent-update (set by the trainer, with per_seat_adv_norm): no seat's advantages are ever
+        #: normalised with statistics that include the other seat's rows -- a seat with too few rows of its own for
+        #: the learner-only statistics takes its own rows' statistics, never the batch-wide ones.
+        self.side_independent: bool = False
+        #: P64 3c (--policy-temp1-only, set by the trainer before each GAE): (T, N) bool, the rows the normalisation's
+        #: statistics come from on top of the rules above -- the rows sampled at temperature 1, the only ones the policy
+        #: terms read. Every row is still normalised (with those statistics). None: every row, as before.
+        self.adv_stat_rows: Optional[torch.Tensor] = None
 
         # Storage buffers allocated on device for fast GPU tensor operations
         self.obs = torch.zeros((buffer_size, num_envs, self.obs_dim), dtype=torch.float32, device=self.device)
@@ -71,6 +80,11 @@ class RolloutBuffer:
         self.actions = torch.zeros((buffer_size, num_envs), dtype=torch.long, device=self.device)
         self.log_probs = torch.zeros((buffer_size, num_envs), dtype=torch.float32, device=self.device)
         self.rewards = torch.zeros((buffer_size, num_envs), dtype=torch.float32, device=self.device)
+        #: P57 (owner, 2026-11-27): each side's own reward per step, (2, T, N) on the host -- row 0 the US's, row 1 the
+        #: USSR's, each in its own frame -- from a reward that pays the sides separately (`per_side`, not zero-sum).
+        #: None until a step passes `side_rewards` to `add`; then every step must. Read only by the per-player pass,
+        #: which credits each side's reward to that side's own open transition (`_gae_per_player_both`).
+        self.side_rewards: Optional[np.ndarray] = None
         self.dones = torch.zeros((buffer_size, num_envs), dtype=torch.bool, device=self.device)
         self.values_win = torch.zeros((buffer_size, num_envs), dtype=torch.float32, device=self.device)
         self.values_vp = torch.zeros((buffer_size, num_envs), dtype=torch.float32, device=self.device)
@@ -118,6 +132,9 @@ class RolloutBuffer:
         #: Pre-normalisation advantage statistics split by acting side (US = +1, USSR = -1),
         #: filled by compute_gae. Empty until then.
         self.side_advantage: Dict[str, Dict[str, float]] = {}
+        #: The same over each side's LEARNER rows only (held rows excluded), before ("mean", "std") and after
+        #: ("mean_norm", "std_norm") normalisation: what the update's policy terms actually read, per seat.
+        self.side_advantage_learner: Dict[str, Dict[str, float]] = {}
         # Standard deviation of the advantages before per-rollout normalisation, kept
         # for diagnostics (post-normalisation std is ~1.0 by construction).
         self.raw_advantage_std = 0.0
@@ -162,9 +179,14 @@ class RolloutBuffer:
         #: `uses_hold` is set by a trainer that holds; off, nothing below reads `held`.
         self.held = torch.zeros((buffer_size, num_envs), dtype=torch.bool, device=self.device)
         self.uses_hold = False
+        #: --update-learner-rows-only: `diagnostics` describes the learner's rows only.
+        self.diag_learner_only = False
         self._gae_graph: Optional[Any] = None
         self._gae_graph_key: Optional[Tuple[Any, ...]] = None
         self._gae_static: Dict[str, torch.Tensor] = {}
+        #: --rollouts-per-update K > 1 (P61): compute_gae leaves the advantages raw; they are normalised once over
+        #: the K rollouts' rows together (`RolloutStore.finalize`), as a single rollout's are over its own.
+        self.defer_normalise = False
 
     def block_mode(self) -> str:
         """The effective --block-lambda mode (setup_block_lambda alone means "setup")."""
@@ -199,8 +221,10 @@ class RolloutBuffer:
         has_search: Optional[torch.Tensor] = None,
         rngs: Optional[np.ndarray | torch.Tensor] = None,
         held: Optional[torch.Tensor] = None,
+        side_rewards: Optional[np.ndarray] = None,
     ) -> None:
-        """Appends a single environment step across all parallel environments."""
+        """Appends a single environment step across all parallel environments. ``side_rewards`` (2, num_envs): each
+        side's own reward this step (a `per_side` reward; see `self.side_rewards`)."""
         if isinstance(obs, np.ndarray):
             obs = torch.from_numpy(obs)
         if isinstance(masks, np.ndarray):
@@ -215,6 +239,19 @@ class RolloutBuffer:
             players = torch.from_numpy(players)
         if isinstance(turns, np.ndarray):
             turns = torch.from_numpy(turns)
+
+        if side_rewards is not None:
+            sr = np.asarray(side_rewards, dtype=np.float32)
+            if sr.shape != (2, self.num_envs):
+                raise ValueError(f"side_rewards must be (2, num_envs) = (2, {self.num_envs}), got {sr.shape}")
+            if self.side_rewards is None:
+                if self.step != 0:
+                    raise ValueError("side_rewards began mid-rollout: every step of a rollout must carry them")
+                self.side_rewards = np.zeros((2, self.buffer_size, self.num_envs), dtype=np.float32)
+            self.side_rewards[:, self.step] = sr
+        elif self.side_rewards is not None:
+            raise ValueError("a per-side reward's buffer got a step without side_rewards: each side's chain would "
+                             "silently miss that step's rewards")
 
         self.obs[self.step].copy_(obs)
         self.masks[self.step].copy_(masks)
@@ -276,6 +313,9 @@ class RolloutBuffer:
         per_player_gae: bool = False,
         afterstate_node: Optional[Tuple[torch.Tensor, ...]] = None,
         last_side_values: Optional[torch.Tensor] = None,
+        last_side_vp: Optional[torch.Tensor | np.ndarray] = None,
+        cut_boot_win: Optional[np.ndarray] = None,
+        cut_boot_vp: Optional[np.ndarray] = None,
     ) -> None:
         """Computes Generalized Advantage Estimation (GAE) with Zero-Sum Alternating Perspective Alignment.
 
@@ -293,6 +333,18 @@ class RolloutBuffer:
         The error lands hardest on the last decision before the side switches -- a card played for
         its event is scored by the opponent's opinion of the result, formed without seeing the
         deciding player's hand. Requires ``next_values_own`` to have been supplied to ``add``.
+
+        ``cut_boot_win`` / ``cut_boot_vp`` (P64 3c, --explore-cut; per_player_gae only): (2, T, N) float32, finite at the
+        rows whose move ends a turn (the pre-deal park's step) and NaN elsewhere -- each side's own win / VP estimate at
+        that park, read at the inputs of a turn nobody explores. Both sides' chains are cut there as at a done (the
+        row's own reward kept, which a terminal-only reward makes 0 at a turn end that is not the game's) and continue
+        from those values instead of from the next turn's rows, for the win return, the node chain's advantage and the
+        VP return alike (`check_cut_boot`).
+
+        ``per_player_gae`` also takes the auxiliary VP head's target ``returns_vp`` along each side's own chain
+        (`_vp_returns_per_player`, 2026-11-24), so it needs ``last_side_vp``: (2, num_envs), the US's and the USSR's
+        own VP estimate at their last captured moment (`last_moment_vp_values`), read for a side not to move at the
+        end; ``last_v_vp`` is the side to move's. ``last_side_vp`` is ignored without ``per_player_gae``.
         """
         if same_perspective_bootstrap and not self.has_next_values_own:
             raise ValueError(
@@ -307,6 +359,22 @@ class RolloutBuffer:
         if mode != "off" and per_player_gae:
             raise ValueError("block lambda is defined on the interleaved GAE recursion; "
                              "per_player_gae replaces it.")
+        if self.side_rewards is not None and not per_player_gae:
+            raise ValueError("per-side rewards (each side paid its own, not zero-sum) need per_player_gae: the "
+                             "interleaved recursion reads one zero-sum reward with a sign flip")
+        if (cut_boot_win is None) != (cut_boot_vp is None):
+            raise ValueError("--explore-cut cuts the win and the VP returns together: give cut_boot_win and cut_boot_vp")
+        if cut_boot_win is not None and cut_boot_vp is not None:
+            if not per_player_gae:
+                raise ValueError("--explore-cut is a cut of each side's own chain: it needs per_player_gae")
+            if slice_turn_boundaries:
+                raise ValueError("--explore-cut bootstraps every turn boundary from the pre-deal value; "
+                                 "--slice-turn-boundaries cuts them to nothing: one or the other")
+            self.check_cut_boot(cut_boot_win, cut_boot_vp)
+        if per_player_gae and last_side_vp is None:
+            raise ValueError("per_player_gae takes returns_vp along each side's own chain and needs last_side_vp, each "
+                             "side's own VP estimate past the buffer; the interleaved trace's negated bootstrap of the "
+                             "side to move is the cross-side value it removes")
         key = (float(gamma), float(gae_lambda), bool(slice_turn_boundaries),
                int(defcon_risk_horizon), bool(same_perspective_bootstrap), mode, bool(self.uses_hold))
         if self.graph_gae and self.device.type == "cuda":
@@ -318,16 +386,23 @@ class RolloutBuffer:
             # One pass gives the plain per-player chain and, with P56's node, the node chain beside it.
             pp_adv, pp_ret, node_adv = self._gae_per_player_both(gamma, gae_lambda, last_v_win, last_players,
                                                                  afterstate_node, last_side_values,
-                                                                 slice_turn_boundaries=slice_turn_boundaries)
+                                                                 slice_turn_boundaries=slice_turn_boundaries,
+                                                                 cut_boot=cut_boot_win)
             if per_player_gae:
                 self.advantages = pp_adv
                 self.returns_win = pp_ret
+                assert last_side_vp is not None
+                # In place: a graphed _gae_backward writes returns_vp into this storage on its next replay.
+                self.returns_vp.copy_(self._vp_returns_per_player(last_v_vp, last_players, last_side_vp,
+                                                                  slice_turn_boundaries=slice_turn_boundaries,
+                                                                  cut_boot=cut_boot_vp))
             if afterstate_node is not None:
                 # P56: the policy's advantage from each side's own chain with the afterstate node; the value
                 # targets (returns_win) stay as computed above.
                 self.advantages = node_adv
 
-        self.normalise_advantages()
+        if not self.defer_normalise:
+            self.normalise_advantages()
 
     def _gae_backward(self, key: Tuple[Any, ...], last_v_win: torch.Tensor,
                       last_v_vp: torch.Tensor, last_players: torch.Tensor) -> None:
@@ -456,6 +531,7 @@ class RolloutBuffer:
         with the host) and per-player GAE run eagerly afterwards, as they do without a graph."""
         st = self._gae_static
         if self._gae_graph is None or self._gae_graph_key != key:
+            check_capture_allowed("RolloutBuffer's GAE graph")
             st.clear()
             st["last_v_win"] = last_v_win.detach().clone()
             st["last_v_vp"] = last_v_vp.detach().clone()
@@ -509,6 +585,9 @@ class RolloutBuffer:
             # Held rows duplicate the next row; they would count its advantage twice.
             _kept = ~self.held.view(-1)
             own = _kept if own is None else (own & _kept)
+        if self.adv_stat_rows is not None:
+            _rows = self.adv_stat_rows.reshape(-1).to(flat_adv.device)
+            own = _rows if own is None else (own & _rows)
         stat_adv = flat_adv if own is None else flat_adv[own]
         mean_adv = stat_adv.mean()
         std_adv = stat_adv.std() + 1e-8
@@ -522,7 +601,31 @@ class RolloutBuffer:
                 "mean": float(sel.mean()) if sel.numel() else 0.0,
                 "std": float(sel.std()) if sel.numel() > 1 else 0.0,
             }
+        # The learner's own rows per seat (R175's question: is each seat's own signal centred?), read before the
+        # normalisation below replaces the tensor, and again after it.
+        _learner_rows = self.learner.view(-1) > 0.5
+        if self.uses_hold:
+            _learner_rows = _learner_rows & ~self.held.view(-1)
+        _raw_learner = {code: flat_adv[_learner_rows & (flat_players == code)] for code in (1, -1)}
 
+        self._normalise(own, mean_adv, std_adv)
+
+        flat_norm = self.advantages.reshape(-1)
+        for tag, code in (("us", 1), ("ussr", -1)):
+            raw = _raw_learner[code]
+            norm = flat_norm[_learner_rows & (flat_players == code)]
+            n = int(raw.numel())
+            self.side_advantage_learner[tag] = {
+                "n": n,
+                "mean": float(raw.mean()) if n else 0.0,
+                "std": float(raw.std()) if n > 1 else 0.0,
+                "mean_norm": float(norm.mean()) if n else 0.0,
+                "std_norm": float(norm.std()) if n > 1 else 0.0,
+            }
+
+    def _normalise(self, own: Optional[torch.Tensor], mean_adv: torch.Tensor, std_adv: torch.Tensor) -> None:
+        """normalise_advantages' rescaling: `own` the rows the statistics come from (None: every row), `mean_adv` and
+        `std_adv` the statistics over them."""
         if self.adv_norm_floor > 0.0:
             # Only on this path, so a run with the floor off divides by the tensor exactly as
             # before and stays bitwise the run it was.
@@ -547,10 +650,17 @@ class RolloutBuffer:
                 if int(st_sel.sum()) > 1:
                     s = flat[st_sel]
                     normed[sel] = (flat[sel] - s.mean()) / (s.std() + 1e-8)
+                elif self.side_independent and int(sel.sum()) > 1:
+                    # Never the other seat's statistics: this seat's own rows'. (With no learner row of its own no
+                    # policy term reads them; only --priority-alpha's sampling order does.)
+                    s = flat[sel]
+                    normed[sel] = (flat[sel] - s.mean()) / (s.std() + 1e-8)
+                elif self.side_independent:
+                    pass                                    # one row or none: centred on itself, 0
                 elif bool(sel.any()):
                     normed[sel] = (flat[sel] - mean_adv) / std_adv
             other = (fp != 1) & (fp != -1)
-            if bool(other.any()):
+            if bool(other.any()) and not self.side_independent:
                 normed[other] = (flat[other] - mean_adv) / std_adv
             self.advantages = normed.view_as(self.advantages)
         else:
@@ -598,10 +708,40 @@ class RolloutBuffer:
         Rewards are zero-sum and stored in the acting player's frame, so a step's reward accrues to
         player q as ``rewards[t] * players[t] * q`` -- which is how the opponent's moves enter q's
         return without any value being negated.
+
+        P57 (owner, 2026-11-27): with ``side_rewards`` (a `per_side` reward, each side paid its own, not zero-sum) q's
+        reward at step t is ``side_rewards[q, t]`` instead, whoever decided step t (q, the opponent, or the step that
+        ended the game): it joins q's transition open at that step, from q's last decision to its next one. The other
+        side's rewards never enter q's chain. A reward is booked at the END of the step it arose in, after every
+        captured moment of that step (the afterstate rows), so a moment's value is the expected return from it
+        including the whole step's reward; the side not to move at the rollout's end bootstraps from such a moment of
+        its own last decision and adds none of that decision's step reward or any later one (``moment_boot``).
         """
         adv, ret, node_adv = self._gae_per_player_both(gamma, gae_lambda, last_v_win, last_players, node,
                                                        last_side_values)
         return (node_adv if node is not None else adv), ret
+
+    def check_cut_boot(self, cut_boot_win: np.ndarray, cut_boot_vp: np.ndarray) -> None:
+        """--explore-cut's bootstraps: (2, T, N) each, finite for both sides at the same rows and only there, never at a
+        done (a game that ends at its turn end is not cut), and only where the step's reward is 0 (a terminal-only
+        reward: the park's value already holds the rest of the step, so a reward there would be ambiguous); refused
+        with per-side rewards and held rows."""
+        T, N = self.buffer_size, self.num_envs
+        for name, cb in (("cut_boot_win", cut_boot_win), ("cut_boot_vp", cut_boot_vp)):
+            if np.shape(cb) != (2, T, N):
+                raise ValueError(f"{name} must be (2, T, N) = (2, {T}, {N}), got {np.shape(cb)}")
+        fin = np.isfinite(cut_boot_win)
+        if not (np.array_equal(fin[0], fin[1]) and np.array_equal(fin, np.isfinite(cut_boot_vp))):
+            raise ValueError("--explore-cut: the win and VP bootstraps of both sides must be finite at the same rows")
+        cut = fin[0]
+        if bool((cut & (self.dones[:T].cpu().numpy() > 0.5)).any()):
+            raise ValueError("--explore-cut: a cut row is a done; a game that ends at its turn end is not cut")
+        if self.side_rewards is not None:
+            raise ValueError("--explore-cut is defined for a terminal-only zero-sum reward, not per-side rewards")
+        if bool((cut & (self.rewards[:T].cpu().numpy() != 0.0)).any()):
+            raise ValueError("--explore-cut: a cut row carries a reward; the cut needs a terminal-only reward")
+        if self.uses_hold:
+            raise ValueError("--explore-cut has no pass-through for held rows")
 
     def per_player_cuts(self, slice_turn_boundaries: bool = False) -> np.ndarray:
         """(T, N) bool on the host: the rows the per-player pass drops every side's carried state at -- the dones, plus
@@ -623,6 +763,7 @@ class RolloutBuffer:
         node: Optional[Tuple[torch.Tensor, ...]] = None,
         last_side_values: Optional[torch.Tensor] = None,
         slice_turn_boundaries: bool = False,
+        cut_boot: Optional[np.ndarray] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """_gae_per_player's one backward pass: the plain chain's advantages and returns, and the node chain's
         advantages (the plain ones when `node` is None), each carried separately. On the host in numpy: the loop is
@@ -644,14 +785,22 @@ class RolloutBuffer:
         last_v = (last_v_win.float() * last_players.float()).cpu().numpy().astype(np.float32)   # US frame
         lv_us = last_v.copy()
         lv_ussr = -last_v
+        boot = np.zeros((0, 0), np.uint8)
         if last_side_values is not None:
             # Audit T-4(2): the side not to move at the end bootstraps from its own last trained moment where it has
             # one, not from the negated value of the side to move.
             lp = last_players.cpu().numpy()
             own = last_side_values.cpu().numpy().astype(np.float32) if isinstance(last_side_values, torch.Tensor) \
                 else np.asarray(last_side_values, dtype=np.float32)
-            lv_us = np.where((lp != 1) & np.isfinite(own[0]), own[0], lv_us).astype(np.float32)
-            lv_ussr = np.where((lp != -1) & np.isfinite(own[1]), own[1], lv_ussr).astype(np.float32)
+            from_moment = np.stack([(lp != 1) & np.isfinite(own[0]), (lp != -1) & np.isfinite(own[1])])
+            lv_us = np.where(from_moment[0], own[0], lv_us).astype(np.float32)
+            lv_ussr = np.where(from_moment[1], own[1], lv_ussr).astype(np.float32)
+            # P57: that moment's value already holds the rewards of the side's last decision's step and every later
+            # one (a reward is booked at the end of the step it arose in, after every moment of it), so the pass adds
+            # none of them again. With a terminal-only reward there is none to add: unchanged bit for bit.
+            boot = np.ascontiguousarray(from_moment.astype(np.uint8))
+        side_rewards = (np.ascontiguousarray(self.side_rewards[:, :T], dtype=np.float32) if self.side_rewards is not None
+                        else np.zeros((0, 0, 0), np.float32))
         lv_us = np.ascontiguousarray(lv_us)
         lv_ussr = np.ascontiguousarray(lv_ussr)
         if node is not None:
@@ -672,11 +821,54 @@ class RolloutBuffer:
         nadv = np.zeros((T, N), dtype=np.float32)
         # Each env's backward pass in C++, in parallel (ts.gae_per_player): the arithmetic of the numpy loop it
         # replaced, in float32 (tests/training/test_afterstate_advantage.py keeps that loop as the reference).
+        # P64 3c: each side's chain cut at a turn boundary continues from its pre-deal value (cut_boot; None: no cut).
+        cb = None if cut_boot is None else np.ascontiguousarray(cut_boot, dtype=np.float32)
         ts.gae_per_player(players, dones, rewards, values, lv_us, lv_ussr, float(gamma), float(gae_lambda), u_all,
-                          post_all, lam_opp, extra, ntgt, adv, ret, nadv)
+                          post_all, lam_opp, extra, ntgt, side_rewards, boot, adv, ret, nadv, cut_boot=cb)
         a_t = torch.from_numpy(adv).to(dev)
         r_t = torch.from_numpy(ret).to(dev)
         return a_t, r_t, (torch.from_numpy(nadv).to(dev) if node is not None else a_t)
+
+    def _vp_returns_per_player(self, last_v_vp: torch.Tensor, last_players: torch.Tensor,
+                               last_side_vp: torch.Tensor | np.ndarray,
+                               slice_turn_boundaries: bool = False,
+                               cut_boot: Optional[np.ndarray] = None) -> torch.Tensor:
+        """The auxiliary VP head's target under per_player_gae (2026-11-24; P56 plan, T1): the interleaved trace's step
+        (`_gae_backward`: at a done the mover's normalised VP, else 0.1 x it + 0.9 x the next return) taken along the
+        mover's OWN chain of decisions, as `_gae_per_player_both` takes the win return, so no side's VP target ever
+        reads the other side's VP estimate (the interleaved trace bootstraps the rollout's end from the side to move's
+        v_vp, negated for the other side).
+
+        Per side, the next return is: at a done after the decision, the game's final VP in the side's frame (``vps``
+        is the VP after the step; the done row's mover gets it as its own return, as before); past a cut row of
+        ``cut_boot`` (P64 3c) the side's own VP estimate at that turn's pre-deal park; past a turn cut under
+        ``slice_turn_boundaries`` nothing (the interleaved trace's non_terminal = 0); past the buffer the side's own VP
+        estimate -- ``last_v_vp`` for the side to move, ``last_side_vp`` (2, N) for the other, its own last captured
+        moment's v_vp. A NaN there reaching a return (no own moment, its chain not cut) is refused, never replaced by
+        the negated value of the side to move. Held rows never reach here (compute_gae refuses uses_hold)."""
+        T, N = self.buffer_size, self.num_envs
+        players = np.ascontiguousarray(self.players[:T].cpu().numpy().astype(np.int8))
+        cuts = np.ascontiguousarray(self.per_player_cuts(slice_turn_boundaries).astype(np.uint8))
+        dones = np.ascontiguousarray((self.dones[:T].cpu().numpy() > 0.5).astype(np.uint8))
+        vps = np.ascontiguousarray(self.vps[:T].cpu().numpy().astype(np.float32))
+        lp = last_players.cpu().numpy()
+        lv = last_v_vp.detach().float().cpu().numpy().astype(np.float32)
+        own = (last_side_vp.detach().float().cpu().numpy() if isinstance(last_side_vp, torch.Tensor)
+               else np.asarray(last_side_vp, dtype=np.float32)).astype(np.float32)
+        if own.shape != (2, N):
+            raise ValueError(f"last_side_vp must be (2, num_envs) = (2, {N}), got {own.shape}")
+        lv_us = np.ascontiguousarray(np.where(lp == 1, lv, own[0]).astype(np.float32))
+        lv_ussr = np.ascontiguousarray(np.where(lp == -1, lv, own[1]).astype(np.float32))
+        ret = np.zeros((T, N), dtype=np.float32)
+        cb = None if cut_boot is None else np.ascontiguousarray(cut_boot, dtype=np.float32)
+        ts.vp_returns_per_player(players, cuts, dones, vps, lv_us, lv_ussr, ret, cut_boot=cb)
+        bad = ~np.isfinite(ret)
+        if bad.any():
+            t_b, e_b = (int(x[0]) for x in np.nonzero(bad))
+            raise ValueError(f"per-player returns_vp: {int(bad.sum())} row(s) reached a side's missing own VP estimate "
+                             f"past the buffer (first: step {t_b}, env {e_b}); refusing the negated bootstrap of the "
+                             "side to move")
+        return torch.from_numpy(ret).to(self.device)
 
     def diagnostics(self) -> Dict[str, float]:
         """Value-head and advantage-distribution health metrics for the current rollout.
@@ -685,9 +877,14 @@ class RolloutBuffer:
         normalised advantages that the policy update actually consumes.
         """
         adv = self.advantages.detach().reshape(-1)
+        ret_w, val_w = self.returns_win.reshape(-1), self.values_win.reshape(-1)
+        if self.diag_learner_only:
+            # --update-learner-rows-only: the rows the update reads; the opponent's rows are another network's view.
+            own = self.learner.reshape(-1) > 0.5
+            adv, ret_w, val_w = adv[own], ret_w[own], val_w[own]
         near_zero = (adv.abs() < NEAR_ZERO_ADVANTAGE_EPS).float().mean() if adv.numel() > 0 else torch.zeros(())
         out = {
-            "explained_variance": explained_variance(self.returns_win, self.values_win),
+            "explained_variance": explained_variance(ret_w, val_w),
             "adv_std": float(adv.std()) if adv.numel() > 1 else 0.0,
             "adv_std_raw": self.raw_advantage_std,
             "adv_frac_near_zero": float(near_zero),
@@ -699,13 +896,38 @@ class RolloutBuffer:
         # Per-side, pre-normalisation. `adv_mean_*` near zero means the value head has
         # already centred that role and the shared mean is harmless; a gap between the two
         # `adv_std_*` means the shared divisor is rescaling the two sides' signals unequally.
+        #
+        # Under diag_learner_only (an update on the learner's rows only, or any run with an opponent) they are the
+        # learner's own rows in that seat: the opponent's are another network's moves judged by this critic. A seat
+        # the learner did not play this rollout (a seat-locked run) is then absent rather than a row of zeros.
         for tag in ("us", "ussr"):
-            side = self.side_advantage.get(tag)
-            if side is None:
+            side = self.side_advantage_learner.get(tag) if self.diag_learner_only else self.side_advantage.get(tag)
+            if side is None or (self.diag_learner_only and side["n"] == 0):
                 continue
             out[f"adv_mean_{tag}"] = side["mean"]
             out[f"adv_std_{tag}"] = side["std"]
             out[f"adv_n_{tag}"] = float(side["n"])
+        if self.diag_learner_only:
+            # The critic per seat, on the learner's rows in that seat.
+            own = self.learner.reshape(-1) > 0.5
+            if self.uses_hold:
+                own = own & ~self.held.reshape(-1)
+            flat_players = self.players.reshape(-1)
+            for tag, code in (("us", 1), ("ussr", -1)):
+                sel = own & (flat_players == code)
+                if bool(sel.any()):
+                    out[f"explained_variance_{tag}"] = explained_variance(
+                        self.returns_win.reshape(-1)[sel], self.values_win.reshape(-1)[sel])
+        # The learner's own rows per seat, before and after normalisation.
+        for tag in ("us", "ussr"):
+            lside = self.side_advantage_learner.get(tag)
+            if lside is None or (self.diag_learner_only and lside["n"] == 0):
+                continue
+            out[f"adv_learner_mean_{tag}"] = lside["mean"]
+            out[f"adv_learner_std_{tag}"] = lside["std"]
+            out[f"adv_learner_n_{tag}"] = float(lside["n"])
+            out[f"adv_learner_mean_norm_{tag}"] = lside["mean_norm"]
+            out[f"adv_learner_std_norm_{tag}"] = lside["std_norm"]
         return out
 
     def priority_indices(self, alpha: float) -> torch.Tensor:
@@ -741,8 +963,25 @@ class RolloutBuffer:
             return torch.randperm(total_steps, device=self.device)
         return torch.multinomial(weights, total_steps, replacement=True)
 
+    def batch_index_parts(self, batch_size: int, priority_alpha: float = 0.0, rows: Optional[torch.Tensor] = None,
+                          num_batches: Optional[int] = None) -> List[torch.Tensor]:
+        """The flat row indices of each of `get_batches`' minibatches, in order: the sampling order
+        (`priority_indices`), less the held rows and those `rows` leaves out, cut into `batch_size`-row parts -- or,
+        given `num_batches`, into that many near-equal parts."""
+        total_steps = self.buffer_size * self.num_envs
+        indices = self.priority_indices(priority_alpha)
+        if self.uses_hold:
+            # Held rows enter no loss: each repeats the following row of its env.
+            indices = indices[~self.held.view(total_steps).index_select(0, indices)]
+        if rows is not None:
+            indices = indices[rows.view(total_steps).index_select(0, indices)]
+        n_rows = int(indices.numel())
+        return (list(torch.tensor_split(indices, max(1, int(num_batches)))) if num_batches is not None
+                else [indices[i : i + batch_size] for i in range(0, n_rows, batch_size)])
+
     def get_batches(
-        self, batch_size: int, priority_alpha: float = 0.0
+        self, batch_size: int, priority_alpha: float = 0.0, rows: Optional[torch.Tensor] = None,
+        num_batches: Optional[int] = None,
     ) -> Generator[Tuple[torch.Tensor, ...], None, None]:
         """Yields mini-batches for inner-loop SGD updates.
 
@@ -758,13 +997,13 @@ class RolloutBuffer:
         Element 13 is the minibatch's flat indices into the buffer, so a caller can gather
         per-sample quantities it computed once for the whole buffer (the trainer's pi_ref
         log-probabilities).
+
+        ``rows`` (a bool mask over the flat buffer) keeps only those rows (--update-learner-rows-only: the learner's);
+        ``num_batches`` then splits them, shuffled, into that many minibatches of near-equal size instead of
+        ``batch_size``-row ones.
         """
         total_steps = self.buffer_size * self.num_envs
-        indices = self.priority_indices(priority_alpha)
-        if self.uses_hold:
-            # Held rows enter no loss: each repeats the following row of its env.
-            indices = indices[~self.held.view(total_steps).index_select(0, indices)]
-        n_rows = int(indices.numel())
+        parts = self.batch_index_parts(batch_size, priority_alpha, rows, num_batches)
 
         flat_obs = self.obs.view(total_steps, self.obs_dim)
         flat_masks = self.masks.view(total_steps, self.action_dim)
@@ -779,8 +1018,9 @@ class RolloutBuffer:
         flat_has_search = self.has_search.view(total_steps)
         flat_players = self.players.view(total_steps)
 
-        for start_idx in range(0, n_rows, batch_size):
-            batch_idx = indices[start_idx : start_idx + batch_size]
+        for batch_idx in parts:
+            if not batch_idx.numel():
+                continue
             yield (
                 flat_obs[batch_idx],
                 flat_masks[batch_idx],

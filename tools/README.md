@@ -41,6 +41,21 @@ A warm start (`--warmup-checkpoint`) is optional and not what the ladder does.
   is written as `pool_<N>steps.pt`; tournaments ignore those.
 * `--eval-max-snapshot-opponents` (4) keeps snapshot evaluation from growing quadratically with
   run length; `--eval-opponents` baselines are never dropped; `0` is unbounded.
+* `--snapshot-eval-every-steps N` (unset: every snapshot) runs the snapshot evaluation -- the
+  decisive / blunder / position probes and the matches against `--eval-opponents` and the recent
+  snapshots -- only at the first snapshot at or past each multiple of N (a resume mid-grid next
+  evaluates at the grid's next multiple), plus the start and the end of the run as always. Each
+  evaluation costs ~21 s; at 10M snapshots and ~105k steps/s that was 18-19% of wall time (2026-12-05).
+  Everything else a snapshot does keeps `--snapshot-every-steps`: `snapshot_<N>steps.pt` (so
+  `--post-tournament` and every snapshot reader see the same files), `resume_state.pt`, the tagged
+  resume states, pool members and the `--start-pool-frac` refresh. What moves to the coarser grid:
+  the `tournament_report.md` tables and positions blocks, the `eval_win_rate_*`, `decisive_*`,
+  `diag/*` and blunder rows of `training_metrics.jsonl` (and TensorBoard), and the eval-opponent
+  list -- the evaluated model is what joins it, so the recent snapshots an evaluation faces are
+  the previous *evaluations'* (`--eval-max-snapshot-opponents` of them, N apart, not 10M apart).
+  `tools/scripts/watch_run.py` reads none of those rows. Bookkeeping, not recipe: recorded in
+  `metadata.json` (`null` when unset), and `run_codes.py` / `launch_flags.py` give a run with it the
+  same codes, so a continuation that adds it keeps its name.
 * TF32 matmuls are on by default (+15% steps/s, no strength cost in a 3-seed A/B, P26); `--no-tf32`
   gives the fp32 of every run before E4-57. Recorded as `tf32` in `metadata.json`.
 
@@ -54,8 +69,20 @@ Each flag's `--help` has its sub-parameters; the "why" column links the evidence
 | flag | what it does | why / evidence |
 |:---|:---|:---|
 | `--block-lambda {off,setup,setup-side,same-side}` | GAE λ = 1 inside a decision block. Default `off`; runs from E5-12 used `setup-side`, pass it to reproduce them | `setup-side` added nothing at flat temperature and froze openings; `same-side` −289 ([E5-12](../research/log/E5_12_setup_credit_at_flat_temperature.md), [P4](../research/log/P4_setup_arms.md)) |
-| `--per-player-gae` (`--gae-lambda 0.96`) | GAE within each side's own chain of decisions. **Refused** without the afterstate critic at every decision (`--afterstate-value-coef > 0 --afterstate-frac 1.0`), without a terminal-only reward (`--reward-scheme terminal`, no `--vp-potential` / `--target-region`) or with `--gamma` ≠ 1: the side not to move at a rollout's end bootstraps from its own last afterstate moment, which the capture then records for every decision (a pool member's and forced moves' too, trained on learner walks only); a side with none (a walk cut at `MAX_WALK`) stops the run instead of falling back to the negated value of the side to move | fix verification V-5 (2026-11-22): the fallback was silent, and intermediate rewards / γ < 1 were double-counted / over-discounted |
-| `--critic-prior-window N` (P46b) | pool games' win value shifted by the opponent's prior. Needs `--opponent-per-game` and `--opponent-frac > 0`; **refused** with `--afterstate-value-coef`, `--predeal-value-coef`, `--same-perspective-bootstrap`, `--value-selfplay-only`, `--value-learner-only` | audit T-5: those read or train the unshifted critic against shifted targets, or treat pool games another way |
+| `--per-player-gae` (`--gae-lambda 0.96`) | GAE within each side's own chain of decisions. **Refused** without the afterstate critic at every decision (`--afterstate-value-coef > 0 --afterstate-frac 1.0`), without a terminal-only reward (`--reward-scheme terminal`, no `--vp-potential`) or a per-side one (`--target-region`, see below), or with `--gamma` ≠ 1: the side not to move at a rollout's end bootstraps from its own last afterstate moment, which the capture then records for every decision (a pool member's and forced moves' too, trained on learner walks only); a side with none (a walk cut at `MAX_WALK`) stops the run instead of falling back to the negated value of the side to move. The auxiliary VP head's target `returns_vp` follows the same chains (2026-11-24): the interleaved trace's step (0.1 x the mover's VP / 20 + 0.9 x the next return; the VP at a done) taken to the mover's next own decision, the game's final VP after a done, nothing past a `--slice-turn-boundaries` cut, and past the buffer the side's own v_vp at its own last moment (never the negated v_vp of the side to move; none stops the run). `defcon_risk_target` stays the interleaved pass's: it is built from engine facts (who lost to their own DEFCON-1 choice), no critic value **Dense per-side rewards (P57, owner 2026-11-27):** a reward that declares itself `per_side` (`compute_side_rewards`: the US's and the USSR's own rewards, not zero-sum; `--target-region` under `--per-player-gae` pays the learner's seat alone) is accepted dense. A reward paid to side s at any step -- its own decision's, the opponent's, the step that ends the game -- joins s's transition open at that step; the other side's never enters s's chain. A reward is booked at the end of the step it arose in, after every captured moment of that step, so a moment's value (the P56 node, the afterstate critic's target -- s's rewards from the moment's step to its next decision plus that decision's return --, a terminal die face, valued at what the step would pay) is the return from it including the whole step's reward; the side not to move at the rollout's end bootstraps from such a moment of its own last decision and adds none of that step's or later rewards (`ts.gae_per_player`'s `moment_boot`). A `per_side` reward without `--per-player-gae` is refused | fix verification V-5 (2026-11-22): the fallback was silent, and intermediate rewards / γ < 1 were double-counted / over-discounted |
+| `--update-learner-rows-only` | against a fixed opponent, the update reads the learner's own rows only: the opponent's rows enter no loss (PPO, KL to π_ref, entropy, zero-avoid, value), π_ref is not evaluated on them, and afterstate / pre-deal value rows of a seat the learner does not play are dropped. A seat the learner never plays (a seat-locked run on `--ladder-side-nets`) gets no gradient, so no AdamW step or decay. The minibatch count stays ceil(rows / `--batch-size`), each with an even share of the learner's rows (the same optimizer steps and learner rows per step); self-play rows are unchanged, bit for bit. **Both seats' specialists in one run** (owner, 2026-12-10): with `--ladder-side-nets --side-independent-update`, `--opponent-frac 1.0` and no `--opponent-lock-side` (the learner's seat drawn per game; a both-seat `--target-endings` / `--target-region` reward pays each game from that seat), each side's network trains on the learner's rows of its own seat alone -- the opponent's rows of both seats changed to noise leave the update bit-identical (`test_both_seats_train_each_side_on_its_own_learner_rows_only`). Each side then gets about half the learner rows per update a seat-locked run of the same flags gives it: `--num-envs` and `--batch-size` doubled give each side the same rows per step as two seat-locked runs. **Refused** without `--per-player-gae` (the interleaved chain bootstraps every learner row from the critic at the opponent's next decision) or `--adv-norm-learner-only`, and with `--value-selfplay-only`. The rollout still runs the learner over every row (its CUDA graphs have a fixed batch) | owner, 2026-11-26: T1's USSR-locked exploiter R173 moved its US network 20-60% and to 0.1% as the US, trained on the opponent's rows through the value loss and the KL |
+| `--target-region all --region-scale S --region-dense-share 1.0` (with `--per-player-gae`) | the scoring-VP exploiter (P57, owner 2026-11-27; [`ai/rewards/region_reward.py`](../ai/rewards/region_reward.py)): the locked seat's net VP from every scoring of every region (either side's card, Southeast Asia with Asia, final scoring's regional shares; Europe Control booked as +/-100, so it clips) summed into one x = clip(VP / S, -1, 2); `--region-dense-share 1.0` pays 0.8 x the change in x at each scoring, a win adds 0.2, a loss -1 and gives back 0.64x (a lost game keeps -1 + 0.16x, a draw 0.16x: the region exploiters' totals). `--target-region` also takes a comma-separated list. Under `--per-player-gae` it is `per_side` (the learner's seat paid, the other side nothing; see `--per-player-gae`). S is the seat's 90th-percentile per-game total in the target's own self-play (R185's 15,860-15,940M SWA, T=1, 8,192 games: US 18, USSR 20). Logs `vs_opp_score_vp_<region>` / `vs_opp_opp_score_vp_<region>` (the scoring VP the learner / its opponent gained there per game, `all` the sum; Europe Control's booking left out) and `vs_opp_score_x` | owner, 2026-11-27: people out-score the models by ~2.9 VP a game on scoring cards; a reward that pays at each scoring gives feedback on who holds the battlegrounds about ten times a game |
+| `--learner-rule repair` / `repair_strong` | P58 ([`tools/lib/learner_rules.py`](lib/learner_rules.py)): a rule imposed on every row the learner decides, as a restriction of its legal mask -- the env's mask is replaced before anything reads it, so the sampled move, the stored log-prob, the stored mask and the update all see the restricted distribution. **repair**: at a point decision of an Ops influence play of the learner's own action round (not a coup or realignment target, not setup, not an event's placement), if a battleground it controlled at the start of the opponent's last action round is now contested and the points left (`ctx.remaining_steps`, at most 3; one Op a point) can control it again, only those battlegrounds of the lowest cost are legal; the policy chooses among them. **repair_strong** adds: Ops for influence the only legal mode at its play-mode choice when the card's Ops (`Operations::get_effective_ops`) cover such a repair, and at its action round's card choice only the cards that cover the cheapest repair (scoring cards stay playable). Each env's plays and the board at their start are read from the runner's cached observations at every step; the position (`runner.get_state`) only where a candidate survives that prefilter. On R185's 19,920-20,000M SWA (greedy self-play, 2,000 deals, the rule on one seat) it restores contested breaks with the next card 46% -> 55% (US) and 43% -> 51% (USSR), restricting about 10 / 7 placements a game, 3.0 / 1.6 of them away from the greedy move. Refused with `--force-applicable-events`, `--seed-scenarios`, `--active-search-spec` (they force the learner's moves around the mask). Logs `rule/rows_per_game` and `rule/reduced_per_game` (restricted learner rows, and those that lost a legal choice, per game finished in the iteration) and `rule/point_rows` / `rule/mode_rows` / `rule/card_rows`. Off by default (nothing changes) | owner, 2026-11-29 (P58 step A): put an agent on the holding side and let RL re-optimise the rest of its game |
+| `--target-takes battleground --takes-scale S` (`--takes-weight 0.8 --takes-win-bonus 0.2 --takes-loss-weight 0.2 --takes-cap 2`) | a take-battleground exploiter ([`ai/rewards/take_reward.py`](../ai/rewards/take_reward.py)): the locked seat is paid at the game's end for its *takes* -- a battleground whose last holder was the opponent, turned to the learner's control by a step the learner decided (Ops, coup, realignment, an event's placement; the headline phase, which resolves inside the second chooser's step, credits whichever side gains), at most once per battleground and turn. Control is the engine's, read from the runner's cached observation before and after every step (the finished game's state at its end). x = clip(takes / S, 0, cap); a win pays win_bonus + weight x, a loss -1 + loss_weight x, a draw loss_weight x (refused if some loss could pay more than some win). S is the seat's 90th-percentile takes per game in the target's own self-play (R185's 15,060-15,140M SWA, T=1, 8,192 games: 12 for either seat). Terminal only, so `--per-player-gae` and a single-side (`side_only`) run accept it. **Refused** without `--opponent-lock-side`, `--opponent-frac 1.0` and `--reward-scheme terminal`, or with `--target-region` / `--target-endings` / `--vp-potential`. Logs `vs_opp_takes` / `vs_opp_opp_takes` / `vs_opp_breaks` / `vs_opp_opp_breaks` / `vs_opp_takes_x` per game (`vs_opponent/*`) and `takes/x_mean`, `takes/top_decile_share` | owner, 2026-11-27: our networks repair broken battlegrounds about half as often as people, and self-play never punishes it |
+| `--critic-prior-window N` (P46b) | pool games' win value shifted by the opponent's prior. Needs `--opponent-per-game` and `--opponent-frac > 0`; **refused** with `--same-perspective-bootstrap`, `--value-selfplay-only`, `--value-learner-only`, with `--afterstate-value-coef` / `--predeal-value-coef` unless `--per-player-gae`, and under `--side-independent-update` without `--update-learner-rows-only` | audit T-5: those read or train the unshifted critic against shifted targets, or treat pool games another way; the afterstate / pre-deal critics take the prior since 2026-11-28 (below, *Seat-true fixed members*) |
+| `--win-value-loss {mse,bce}` | how the win value head is fitted (2026-11-30, owner-approved build). `mse` (default, every run before; recorded as `win_value_loss`, absent = `mse`): the squared error of v = tanh(x). `bce`: **twice** the binary cross-entropy of p(win) = sigmoid(2x) -- the same output read as a probability, tanh(x) = 2 sigmoid(2x) - 1 -- against the soft target (return + 1) / 2 (a draw 0.5, clipped to [0, 1]), from the head's pre-tanh x by BCE-with-logits (the network returns x inside the update only, `ColdWarNetV2.win_logit_out`). Twice so the gradient at even positions is MSE's: d/dx (tanh x - t)^2 = 2(v - t)(1 - v^2) = -2t at x = 0, d/dx BCE(sigmoid(2x), (t+1)/2) = v - t = -t; 2 x BCE gives 2(v - t) everywhere, without the (1 - v^2) that stops a saturated head learning. Every win-value row takes it: the decisions (scalar or `--categorical-value`, whose distribution is the VP head's), `--value-selfplay-only` / `--value-learner-only`'s rows, the pre-deal, afterstate and searched-game rows; the critic prior is added in log-odds (no clamp); each side's own mean under `--side-independent-update`. v_win stays tanh(x) wherever it is read (GAE, the afterstate advantage, search, evals). `val_loss` / `predeal_value_loss` / `searched_value_loss` then hold the cross-entropy; `win_value_mse` logs the decisions' squared error and `afterstate_value_loss_<kind>` stays a squared error. **Refused** for a network without a tanh win head and outside `--mode train` / `curriculum`. A recipe flag (R code) | the recipe audit: the win head never had a cross-entropy ([`E9_training_audit_checked.md`](../research/log/E9_training_audit_checked.md); `tests/training/test_win_value_loss.py`) |
+| `--temperature-pairs "US,USSR:SHARE ..."` | P64 change 3 (owner, 2026-12-07; [`P64_europe_and_late_war.md`](../research/plans/P64_europe_and_late_war.md), "Games at pairs of temperatures"): **games at pairs of temperatures, the critic told the pair.** e.g. `--temperature-pairs 1.0,1.0:0.4 1.0,0.3:0.15 0.3,1.0:0.15 0.3,0.3:0.3`. Each game draws its (US, USSR) pair by share when it starts -- from the run's sampling stream (torch's CPU generator: `--seed-sampling`, restored on resume; one pair draws nothing) -- and keeps it to the end. Each seat samples from its masked logits / its temperature; the row stores its temperature and the log-probability **at** it, so the update takes each row at its own temperature: the PPO surrogate, the `--target-kl` stop and the KL to pi_ref (pi_ref tempered alike) read softmax(logits / T); the zero-avoiding term, the entropy bonus, the z-loss and the gap penalty stay on the temperature-1 distribution. The **value inputs**: the win and VP heads gain two inputs, (1 - own temperature, 1 - the opponent's), added to each head's first layer through weights that start at zero (`ai/models/ladder_net.py`, `ValueTempInputs`; --ladder-side-nets' USSR network has its own), on the decision rows, both sides' pre-deal rows and the afterstate rows with their roll outcomes; a head input, not an observation bit and not the engine. A resumed state without them **grows** them (network and pi_ref, fresh Adam moments for the new columns, every other moment restored): the same logits and values at (1, 1) (checked on R219's 20,000M state). **At play** the policy is greedy as before and the values are read at the run's **sharp pair** -- each seat's lowest temperature among the pairs, which must itself be a pair ((0.3, 0.3) here, inputs (0.7, 0.7)): recorded in the weights (`value_temp.play`), so every reader that gives no inputs (evaluations, tournaments, the web page) reads it, and the rollout root and the Gumbel root give it explicitly (`play_obs`). Advantages are normalised per side over all pairs together (no per-pair normalisation: it would reweight the pairs' gradients by their advantage spread instead of by the shares chosen). Metrics: `entropy_tempered_us/ussr` (the distribution moves were drawn from) beside `entropy_us/ussr`, the update's `entropy_tempered`, and per pair `tpair/<us>-<ussr>/`: `games`, `us_win_rate`, `ussr_win_rate`, `ending_frac_<reason>`, `entropy` / `entropy_tempered` / `rows` (rollout), `approx_kl` (from the rollout policy, at the row's temperature), `kl_ref`, `value_loss` (the win value's squared error), `update_entropy(_tempered)`. A temperature of exactly 0 is refused (a deterministic move carries no policy gradient); the shares must sum to 1. `1.0,1.0:1` is today's training bit for bit (`tests/training/test_temperature_pairs.py`: parameter hashes after two updates, side-split and plain). **Refused** with an opponent pool / league, the searched opponent, the restart pool, `--rollouts-per-update` > 1, rollout bands or `--play-mode-temp` off 1, the floor, the setup/opening/event forcing options, active search, search targets, searched games, the teacher, mode-cf, turn credit, setup MC credit, the critic prior, `--same-perspective-bootstrap`, `--update-bf16`, the categorical value and `--ladder-side-heads`. Recorded as `temperature_pairs` ("us,ussr:share" strings; absent = none); a recipe flag (R code) -- the head inputs follow from it (a `value_temp_inputs` marker in `ladder_config`, like the aux heads), so the A code is unchanged | P64's arm 3, a 2,400M branch of the clean base |
+| `--zero-avoid-temp1-only` | P64 (owner, 2026-12-08): with `--temperature-pairs`, **the zero-avoiding term (`--zero-avoid-coef`) only on the rows sampled at temperature exactly 1** -- each row's own seat's temperature, so in a (1, 0.3) game the US rows carry it and the USSR rows do not. Its mean is over those rows (each side's own under `--side-independent-update`; under `--zero-avoid-scope setup` the covered setup rows' sum over the T = 1 learner rows), so a temperature-1 row feels exactly what it feels without pairs, and a row sampled below 1 carries no term at all. Not zero-avoid on the tempered distribution. **The R220 lesson** (the flag off, as `--temperature-pairs` was built): the term sat on every learner row at temperature 1, the 0.3-sampled ones included; there the rare moves it lifts are almost never sampled, so the surrogate never pushed them back down and the logits flattened -- R220 at 20,800M was 44.7% against its base, greedy against its own sampled play 87.4% (base 75.1%). Off (default) keeps that behaviour, so R220 continues as it ran. On a single (1, 1) pair the switch is the update bit for bit. Recorded as `zero_avoid_temp1_only` (absent = off); **refused** without `--temperature-pairs` or with `--zero-avoid-coef` 0. A recipe flag (R code) (`tests/training/test_temperature_pairs.py`: the term's gradient exactly 0 on tempered rows, today's per-row gradient over the T = 1 rows elsewhere) | R220's flattening ([`research/log/P64_europe_and_late_war.md`](../research/log/P64_europe_and_late_war.md)) |
+| `--explore-windows` (`--explore-temps 0.3 1.0`, `--explore-shares 1/3 1/3 1/3`, `--explore-headline {t1,draw}`) | P64 change 3c (owner, 2026-12-08; [`P64_europe_and_late_war.md`](../research/plans/P64_europe_and_late_war.md), "Exploring windows"): **sharp play, exploration in windows.** Every move is sampled at the sharp temperature (0.3), except that each turn draws its **explorer** -- nobody, the US or the USSR by `--explore-shares` (a third each), independently of every earlier draw, from the run's sampling stream -- whose moves that turn are sampled at the explorer's temperature (1). Turn 1's draw at the game's start (setup included), each later turn's at the turn's **pre-deal park** -- after its last action round, before the deal, so it needs `--predeal-value-coef > 0`; the turn-end Eagle / Bear Has Landed discard, decided after the park, takes the next turn's draw. **Headline card choices** at 1 for both seats in every turn (`t1`, default) or at the turn's temperatures (`draw`); found from the observation and the mask (`headline_choice_rows`: phase HEADLINE, headline stage 0, a SELECT_CARD decision, no card resolving, every legal move a card), held on random games of both sides to the rollout root's `is_headline_choice`. Built on `--temperature-pairs`' plumbing (the three draws are three pairs, redrawn per turn instead of per game): each row stores the temperature it was sampled at and the log-probability there, and the **value inputs** (1 - own, 1 - opponent's) are the turn's draw on every decision, afterstate and pre-deal row -- (0.7, 0.7) nobody, (0, 0.7) I explore, (0.7, 0) the opponent does; a headline row's are the draw's though it samples at 1; the pre-deal row carries the next turn's -- and at play the sharp pair, nobody's (0.7, 0.7). A resumed state without the inputs grows them as for `--temperature-pairs`. Metrics per draw: `tpair/explorer-{none,us,ussr}/` with the pairs' keys (games are filed under the draw of the turn they ended in), plus `policy_rows_frac` and `approx_kl_policy` (the share of the draw's learner rows sampled at 1, and their approximate KL); `explore_headline_rows`, `explore_redraws`. **Refused** with `--temperature-pairs`, without the pre-deal capture, with `--rollouts-per-update` > 1 and with everything `--temperature-pairs` refuses. Recorded as `explore_windows`, `explore_temps`, `explore_shares`, `explore_headline` (absent = off, the defaults); recipe flags (R code), the head inputs a `value_temp_inputs` marker. The plan's turn-boundary return cut is `--explore-cut` (below) | P64's arm 3c, with `--policy-temp1-only` |
+| `--explore-cut` | P64 change 3c part 2 (owner, 2026-12-08: "Critic: lets use cut"): with `--explore-windows`, **no value depends on a future or a past draw.** Every return is cut at each turn boundary that does not end the game -- the row whose move ends the turn, which is the step its pre-deal park is filed at -- and continues from each side's own pre-deal value read at the inputs of a turn nobody explores (0.7, 0.7), whatever the next turn's draw. The values (win and VP heads, each side's own view of the park) are read by the rollout network, which does not change during a rollout: each step's parks are kept on the device and read in a few batches after the rollout's last step, one host copy a rollout (2026-12-09; a small forward and a host copy at every step had cost R223 ~0.3 s of a ~1.1 s rollout). Applied to the per-player win return and the P56 node chain's advantage (`ts.gae_per_player`'s `cut_boot`: both sides' carried state dropped at the row as at a done, its own reward kept, then each side's cut value in place of nothing), to the VP return (`ts.vp_returns_per_player`'s `cut_boot`), and to the afterstate rows' targets (a moment whose side's next decision lies past a cut takes the side's cut value); the pre-deal rows keep their target, the next turn's first decision's return, which is itself cut at that turn's end. A game that ends inside or at a turn's end (a held scoring card, a win before the park, turn 10's final scoring) is a done with its result, never cut; the rollout's last row bootstraps as before at the env's current draw, and a boundary on the buffer's last row replaces that bootstrap. Metrics: `explore_cut_boundaries`, `explore_cut_row_frac` (their share of the buffer's rows), `explore_cut_boot_frac` (the share of decision rows bootstrapped at a cut: each side's last decision before one). Needs `--explore-windows` and `--per-player-gae`; **refused** with `--slice-turn-boundaries`, `--same-perspective-bootstrap`, `--rollouts-per-update` > 1 and any reward other than terminal-only zero-sum (a cut row carrying a reward stops the run). Recorded as `explore_cut` (absent = off); a recipe flag (`tests/training/test_explore_cut.py`) | P64's arm 3c |
+| `--policy-temp1-only` | P64 change 3c (owner, 2026-12-08): **the policy taught only from the rows where it explored.** The PPO surrogate, the KL to pi_ref, the `--target-kl` stop's measurement, the zero-avoiding term and the entropy bonus read only the rows sampled at temperature exactly 1 (under `--explore-windows`: the explorer's rows and, under `t1`, every headline choice), each a mean over each side's own such rows (`--side-independent-update`); the advantages are normalised over each side's temperature-1 rows (every row is still normalised, with their statistics); the critic trains on every row. A row sampled below 1 carries exactly no policy gradient (`tests/training/test_explore_windows.py`). With `--zero-avoid-coef` > 0 it sets `--zero-avoid-temp1-only` (recorded so). Logged: `policy_rows_frac` (the update's share of rows in the policy terms) and `clip_frac_policy`; the per-seat `approx_kl_us/ussr` are over those rows. Needs `--explore-windows` with explorer temperature 1, or `--temperature-pairs` with a pair at 1; **refused** with `--z-loss-coef`, `--logit-gap-coef`, `--entropy-ceiling`, `--setup-entropy-floor`, WoLF, `--adv-norm-floor` and `--rollouts-per-update` > 1. Recorded as `policy_temp1_only` (absent = off); a recipe flag (R code) | P64's arm 3c |
+| `--rollouts-per-update K` | P61 (owner, 2026-12-01): **K times the data per update at one rollout's device memory.** K consecutive rollouts of `--buffer-size` steps from the same `--num-envs` games under the networks frozen between updates (the games continue across them), then one update. Each rollout's returns and advantages are computed exactly as a single rollout's (bootstrapped at its own end, per-player GAE, the afterstate advantage) and its pre-deal / afterstate rows built from it alone; its rows are then copied to the host (`ai/training/rollout_store.py`, pinned on CUDA; the last rollout's observations stay in the device buffer) and the advantages are normalised over all K rollouts' rows together. The update takes **as many optimiser steps as K = 1** (epochs x ceil(rows per rollout / `--batch-size`)), each on K x `--batch-size` rows: the gradient accumulated over K chunks of `--batch-size` rows brought to the device one ahead of the update (`ChunkLoader`), then one step. Every mean of the loss (per side under `--side-independent-update`), the advantage filter's thresholds (pooled / per seat / per side) and the `--target-kl` stop (a forward without gradient over the K chunks before the step) are taken over the whole K-chunk minibatch, the pre-deal and afterstate rows split and averaged the same way, so the accumulated gradient is the gradient of the K = 1 loss on the large minibatch (`tests/training/test_rollouts_per_update.py`, float tolerance); grad clip, the KL stop and the rate stay per optimiser step. Host memory ~ (K-1) x 15.3 KB + K x 5.8 KB per decision row at the 3,824-float observation (pre-deal and afterstate rows included): 512 games x 128 steps 1.8 / 4.5 / 10.1 GB at K = 2 / 4 / 8, 1,024 games 3.5 / 9.1 / 20.2 GB, plus two pinned staging chunks (0.7 / 1.4 GB at `--batch-size` 16,384 / 32,768); on the device, one rollout as with K = 1 and one chunk prefetched. An iteration (one metrics row, one reference-refresh check, one fixed-probe count) is one update of K rollouts; `--ref-update-freq`, snapshots, SWA and the resume grid stay in game steps, so scale `--ref-update-freq` by K to keep the reference at the same number of optimiser steps. Recorded as `rollouts_per_update` (absent = 1). 1 (default) is the update bit for bit. **Refused** with search targets, searched games / opponents, `--teacher-coef`, `--mode-cf-coef`, `--turn-credit-coef`, `--defcon-coef`, `--logit-gap-coef`, the critic prior, WoLF, `--adv-norm-floor`, `--entropy-ceiling`, `--setup-entropy-floor`, `--setup-mc-credit`, the auxiliary heads, `--play-mode-floor`, `--value-selfplay-only` / `--value-learner-only`, `--inject-every`, and outside `--mode train` / `curriculum`. A recipe flag (R code) | P60's E5 (twice the data per update) leads; P61 sweeps 4x-16x ([`P61_data_per_update_sweep.md`](../research/plans/P61_data_per_update_sweep.md)) |
+| `--adv-filter-scope {pooled,side}` | over which rows `--adv-filter-quantile`'s threshold is taken (2026-11-30). The filter keeps, for the PPO surrogate only, the learner's rows with \|A\| >= the quantile (searched decisions exempt). `pooled` (default, every run before; recorded as `adv_filter_scope`, absent = `pooled`): one threshold over both seats' learner rows of the minibatch -- with two side networks a seat whose advantages run larger keeps more of its rows (one 30%, the other 70%). `side`: each seat's own threshold over its own learner rows (the acting seat, `b_players` 1 / -1), so each keeps its own quantile. Under `--side-independent-update` the threshold is each side's own whichever scope is given (that update's rule since 2026-11-26; its rows are the ones each network reads, held to the acting seat). Does nothing while the quantile is 0 (and is then dropped from the R code). Logs, whenever the quantile is > 0 (either scope), `adv_filter_kept_frac_{us,ussr}` (each seat's share of its eligible learner rows kept, mean over the update's minibatches) and `adv_filter_kept_absadv_{us,ussr}` (the kept rows' mean \|A\|). A recipe flag (R code) | the owner's invariant: no signal mixes across the two sides (`tests/training/test_adv_filter_scope.py`) |
 | `--setup-mc-credit` (`--setup-mc-min-batch` 512) | setup placements credited with the game result (advantage = result − V(s)) instead of the λ-return; trained in batches once their games end, PPO-clipped; setup rows leave the surrogate and the per-seat KL statistics but keep entropy and KL | the critic over-rates unfamiliar openings 3-4x ([E5-11](../research/log/E5_11_setup_lock_and_critic_views.md)); slow from scratch |
 | `--setup-entropy-floor <nats>` (`--setup-entropy-lr`, `--setup-entropy-max-coef`) | adaptive entropy bonus on setup decisions only, zero until setup entropy falls below the floor; logged `entropy_setup`, `setup_ent_coef` | a setup at p ≈ 1 is never resampled, so a bad opening locks (E5-11-43 opens Greece 2 every game). `tools/scripts/setup_oracle.py` measures whether an opening is worse |
 | `--setup-script-frac F` (`--setup-script-openings`; needs `--setup-mc-credit`) | a fraction of games set up by a scripted opening (default: the four human variants in `tools/lib/openings.HUMAN_OPENING_MIX`) for both sides, trained as the policy's own (stored log-prob is the network's) | the network learns middlegames of openings it never samples ([E7 shallow setup lock](../research/log/E7_shallow_setup_lock.md)) |
@@ -81,12 +108,13 @@ policy and value restored exactly).
 | `--aux-ownership W`, `--aux-vp-margin W` (`--aux-sample-frac` 0.1, `--aux-min-batch` 4096) | final control of each country (cross-entropy) and final VP margin /20 (MSE), from the game's end. Probe: `tools/scripts/aux_ownership_probe.py` | [P29 bet 2](../research/log/P29_bet2_ownership_probes.md) |
 | `--aux-card-events W` (`--aux-card-sample-frac` 0.0005, `--aux-card-buffer`, `--aux-card-min-batch`, `--aux-card-steps`, `--aux-card-batch`) | per-card head predicting 17 numbers per held card: effective Ops reach (a replica of `Operations::combine_ops`) and what its event would do on this board (`ai/training/card_event_targets.py`). Labelling costs ~10% of time at the default rate. Probe: `tools/scripts/card_board_probe.py --frozen` | [P30 card-board targets](../research/log/P30_card_board_targets.md) |
 | `--aux-opp-legality W` (`--aux-opp-legality-frac`, `--aux-opp-legality-min-batch`) | predicts where the **opponent** may place / coup at its next decision, labelled from its own observation then (the current observation already has `can_opp_*`, so a label at the stored state would teach a copy). Metrics include `opp_legal_copy_acc` and `opp_legal_changed_frac` | P31 1d |
+| `--aux-opp-card W`, `--aux-opp-hand W` (`--aux-opp-hand-frac` 0.25) | P59's second arm (owner, 2026-11-29; P41's J2 / J3), training-only heads on the trunk, no observation change (`ai/training/opponent_heads.py`). J2: at each card choice (a headline, or the round's card), the card the opponent plays at its next card choice, cross-entropy against the rollout's own record (rows with no such choice later in the game within the rollout masked). J3: for every card the decider has not seen, whether the opponent holds it -- the true hand from the engine as the target only, a correction to the prior logit (hand size / pool size). Both join the update's loss on the learner's rows, each side's mean under `--side-independent-update`. Metrics `opp_card_loss` / `opp_card_acc`, `opp_hand_loss` beside `opp_hand_prior_loss` (P33f: the prior 0.3914, the public probe 0.3780) | P59 |
 | `--ladder-branch-head` | a correction on the branch block (flat 200..219) from the trunk plus a one-hot of the card the decision is about; zero-initialised | branch slots are shared by every card, so a card-blind head learns an average: the trunk predicts Wargames' outcome at 0.98 AUC while P(end) is ~0.2 at any lead ([P31](../research/log/P31_branch_arms_B1_B2.md)) |
 | `--ladder-play-mode-head` | the same for the play-mode block (flat 110..114) | pushing one card's event moved every card's (E7-29-44) |
 | `--ladder-head-center` / `--no-ladder-head-center` | centres per-entity head features across entities. **On by default** (auto: on for per-entity heads in the E4 view, follows the checkpoint on resume, refused with `--merged-influence`); recorded as `pe_center` | a shift common to every country logit gets no gradient and drifted without limit in the long runs |
 | `--z-loss-coef c` | adds `c·mean(logsumexp(logits)²)` (usually 1e-4); `logit_lse_mean`/`_absmax` are logged regardless | both 800M runs diverged through logit-level drift ([E4 long runs](../research/log/E4_long_runs.md)) |
 | `--ladder-token-layers L` / `--ladder-token-dim D` | a transformer token path over 84 countries + 110 cards + globals beside the grouped trunk; ~12x the shallow trunk's cost at D = 128, L = 2 | [P30 C1](../research/log/P30_C1_tokens.md) |
-| `--obs-features NAME...` | optional observation features: `ops_budget` (a 3-float block appended) and `headline_reveal` (no width: the box-4 holder sees the opponent's revealed headline). **Default since E8: `headline_reveal`**; the list replaces it, and the flag with no names is none (every pre-E8 run). Recorded in weights and metadata; evaluation supports mixed sets (`engine/AGENTS.md` §6a), while training pools require the learner's exact set. A resume, `--resume-weights` or warm start whose weights read another set is refused | [P30 C4](../research/log/P30_C4_ops_budget.md) |
+| `--obs-features NAME...` | optional observation features: `ops_budget` (a 3-float block appended) and `headline_reveal` (no width: the box-4 holder sees the opponent's revealed headline). `uncapped_deficit` (no width, 2026-11-26: board slots 24-25, the influence each side lacks to control a country, without their cap of 10 points; branch a trained state into it with `--resume-add-features uncapped_deficit`, which adds the bit to the network, pi_ref and the restored pool with the weights unchanged). `honest_context` (no width, 2026-11-26: the decision-context slots 80-82, 86, 87 as the state says) and `relative_effects` (no width, 2026-11-26: the effect bits in the observer's frame; branching into it permutes an A39 state's USSR network's global input columns so it computes what it did, and is refused for a network reading both sides). `last_play` (176 floats, P59, owner 2026-11-29; **opt-in, not a default**): the opponent's last completed card play -- the change of its Influence and the decider's in each country / 4 (joining each country's row), how the card was used, its Ops, whose Event, whether this turn (`engine/AGENTS.md` §25); A42 is A40 reading it, and `--resume-add-features last_play` branches a trained state into it, widening the input projections (network, pi_ref, Adam moments, restored pool) by zero columns so it computes what it did at step 0. `own_known` (no width, P60, owner 2026-11-30; **opt-in, not a default**): card slot 2 (known opponent hand) also on my own cards whose holder is public -- a hand card the opponent knows, the China card when I hold it, my revealed headline -- so such a row carries my-hand and known together (`engine/AGENTS.md` §26); `--resume-add-features own_known` adds it with the weights unchanged. `coup_loss_slot` (no width, owner 2026-12-09): board slot 7 ("a coup here loses the game") as the coup plays it, among the coups the mover may make now (at its own coup-target choice only the targets it offers) -- every one under a Cuban Missile Crisis the mover cannot pay off, else a DEFCON-lowering coup at DEFCON <= 2, Nuclear Subs sparing the US's (`engine/AGENTS.md` §28); without it the slot every earlier network read; `--resume-add-features coup_loss_slot` adds it with the weights unchanged, and the player spec `obsbits:+coup_loss_slot:<spec>` plays a trained network (or a rollout root) with it for evaluation. `leaky_stop` (no width, 2026-12-15; **an OFF switch, never a default**): since then the engine writes `honest_context`'s global 86 (may the mover stop or pass, which can turn on its hidden hand) in the decider's view only, 0 in every other -- the afterstate and pre-deal critic rows, a searcher's leaves -- for every network; the bit puts back the decider's value in every view, as before (`engine/AGENTS.md` §30): `--resume-add-features leaky_stop` continues a run exactly as it trained, `obsbits:+leaky_stop:<spec>` plays a network or a rollout root in that view. **Default since 2026-12-09: `headline_reveal opp_event_gated uncapped_deficit honest_context relative_effects coup_loss_slot`** (E8: `headline_reveal`; E8.1 and E9 until 2026-11-26: plus `opp_event_gated`; 2026-11-26 to 2026-12-09: plus `uncapped_deficit honest_context relative_effects`; an A code names the bits added in E9, so earlier runs keep theirs); the list replaces it, and the flag with no names is none (every pre-E8 run). Recorded in weights and metadata; evaluation supports mixed sets (`engine/AGENTS.md` §6a), while training pools require the learner's exact set. A resume, `--resume-weights` or warm start whose weights read another set is refused | [P30 C4](../research/log/P30_C4_ops_budget.md) |
 
 **Optimiser** (P28: [LR schedule](../research/log/P28_step2a_lr_schedule.md), [EMA](../research/log/P28_step2b_ema_weights.md))
 
@@ -95,6 +123,7 @@ policy and value restored exactly).
 | `--lr-schedule {constant,step,cosine}` | counted from `--lr-schedule-start` (default: where the run starts, so a resume leaves trained steps alone). `step` walks `--lr-schedule-values` every `--lr-schedule-every`; `cosine` decays to `--lr-min` over `--lr-schedule-span`. Logged as `lr` |
 | `--ema-weights <tau>` | EMA of the weights with a time constant of tau env steps; snapshots, pool members and evaluations use the average, the live weights keep training |
 | `--compile-update {off,default,max-autotune}` | the PPO update under `torch.compile` (+9-10%, within TF32 of eager); opt-in. Never inductor's CUDA-graph modes: `reduce-overhead` crashed beside the trainer's graphs |
+| `--overlap-rollout` | B1 (owner, 2026-12-14; `ai/training/overlap.py`): **the next rollout is collected while the update trains on the last one** -- the rollout on the main thread (its own high-priority CUDA stream, its own sampling generator seeded from torch's global stream), every update on one worker thread -- so an iteration costs about the longer of the two instead of their sum (the 2026-12-11 profile estimated +55-60%; `tools/scripts/overlap_soak.py` measures it against the serial trainer). **A recipe change: each update trains on data one update stale.** Update k starts from the weights after update k-1 and trains on the rollout collected during update k-1 by a frozen copy of the weights from before it (the actor): the PPO ratio is taken against the stored behaviour log-probabilities (so it starts away from 1 and `clip_frac` / `approx_kl` include the previous update's drift), and the stored values, GAE, the afterstate and pre-deal targets come from that rollout's (one update older) critic; pi_ref and its refresh cadence are unchanged. The first update of every process runs alone (compile and autotuning on an idle GPU) and the second trains on a fresh rollout; from the third on, every update is exactly one update stale (`overlap_staleness`). Step counters count steps trained on (snapshots, the lr schedule, `--ref-update-freq`), so the rollout collected ahead is discarded at a run's end and on a resume. Metrics: `overlap_staleness`, `overlap_concurrent_rollout_time`, `update_time`, `overlap_wait_update_time`, `overlap_iteration_time`; the rollout's metrics are reported with the update that trains on it. Costs a copy of the rollout buffer on the device (~2.2 GB at 1,024 x 128). **Checked for the base recipe's options only** (an allow-list, `overlap.SAFE` plus the reviewed attributes): refused with an opponent pool, temperature pairs, `--target-kl`, `--update-bf16`, `--update-learner-rows-only`, the per-rollout controllers, `--rollouts-per-update` > 1, `--phase-lock` and every other rollout feature off its base value; takes the fast host copies (allow-listed on its GPU acceptance, `tests/training/test_overlap_rollout_gpu.py`). Off: today's iteration bit for bit. Recorded as `overlap_rollout`; a recipe flag (R code) |
 
 **Per-seat levers** (side collapse; signal: `adv_std_us/ussr` diverging while `entropy_*` rises)
 
@@ -102,10 +131,12 @@ policy and value restored exactly).
 |:---|:---|
 | `--seat-balance` (`--seat-balance-max-frac` 0.8) | from the self-play US share: puts the learner on the losing seat more often, raises the pool fraction, draws opponents by PFSP on that seat's record. Logs `opp_seat_*` |
 | `--per-seat-adv-norm` | normalises each seat's advantages by its own mean and std |
+| `--side-independent-update` / `--no-side-independent-update` | `--ladder-side-nets` (A39) only: the two side networks updated as two independent models (owner, 2026-11-26: "nothing should mix signals for different sides"). Per side: advantages normalised from that seat's own rows (implies `--per-seat-adv-norm`; a seat without enough learner rows takes its own rows' statistics, never the batch's); every loss term -- PPO surrogate, KL to π_ref, entropy bonus (and `--entropy-ceiling` / `--target-kl`'s per-seat weights), zero-avoid, z-loss, logit gap, search CE, teacher KL, mode CF, value (scalar or categorical), DEFCON risk (its positive weight too), afterstate / pre-deal / searched-game value rows, `--adv-filter-quantile`'s threshold -- a mean over that side's rows alone, the two sides' losses summed; each network's gradient clipped to `--max-grad-norm` on its own. Side s's gradient is then bit for bit the one its rows alone give (`tests/training/test_side_independent_update.py`). The one AdamW stays: its moments, decay and rates are per parameter. **Refused** without two networks (A38 shares the trunk), without `--per-player-gae` (the interleaved chain bootstraps one side from the other's critic), and with `--wolf-seat-weight`, `--adv-norm-floor`, `--setup-entropy-floor`, `--setup-mc-credit`, the aux heads, `--turn-credit-coef` (one scalar from both sides, or a step on pooled rows) and the critic prior without `--update-learner-rows-only`. **Default**: on for a new `--ladder-side-nets` run; a resume keeps what its state recorded (off for every state written before it), so `launch_flags.py` relaunches an older A39 run with `--no-side-independent-update`. Logs `adv_learner_{mean,std,n,mean_norm,std_norm}_{us,ussr}`: each seat's learner rows' advantages before and after normalisation (R175) |
 | `--wolf-seat-weight` (`--wolf-ema-games` 2000, `--wolf-power`, `--wolf-scope {surrogate,policy}`) | win-or-learn-fast weights per seat; `surrogate` (default, E4-38) scales only the surrogate, so the unweighted entropy bonus pushes the down-weighted seat toward uniform; `policy` is a true per-seat learning rate. The value loss is never weighted |
 | `--adv-norm-floor c`, `--entropy-ceiling H`, `--target-kl k` | P25's loop-closing levers: an advantage-std floor from its 20M-step EMA, a one-sided per-seat entropy ceiling, a per-seat early stop of the policy terms. Not combinable with `--wolf-seat-weight` |
 | `--entropy-normalize` | the bonus rewards entropy / log(legal count); `--entropy-coef 0.021` with it matches the default bonus on E4's decision mix |
 | `--ladder-token-main` (`--ladder-entity-proj-dim 0`, `--ladder-token-layers L`, `--ladder-token-dim t`, `--ladder-token-heads` 4, `--ladder-token-mlp-mult` 2) | P41 J5: the token transformer as the main path (`ai/models/token_transformer.py`): 195 tokens, pre-RMSNorm, an MLP per token type; the trunk reads the global token and each type's mean, the play-mode and branch heads the active card's token. `--ladder-token-chunk` for large minibatches (each pass checkpointed); `--ladder-token-compile` runs the blocks through `torch.compile`, the same function and weights; `--ladder-token-card-memory SLOTS` is the asymmetric layout (owner, 2026-11-04): the global token, the 84 countries and SLOTS hand slots (cards in my hand or in play; at most 12 were seen in random play, so 16) are the active tokens, the 110 cards a read-only memory each block attends by keys and values, about half the cost; more held cards than slots fails on the device |
+| `--ladder-side-heads` / `--ladder-side-nets` | per-side parameters (owner, 2026-11-23; A38 / A39 on A8): every head after the trunk (policy, value, head norms and the training-only heads) gets a second copy for the USSR rows (`ussr_heads.*`), or the whole network does (`ussr_net.*`, two LadderNets in one checkpoint); each row is routed by I_AM_US (global 61), so the observation and actions are unchanged. Both copies start as the shared network (step 0 plays as A8). Eager forwards split the batch by side (about A8's cost: on the CPU 1.0-1.1x); the compiled update (`--compile-update`) splits each minibatch by side outside the compiled region and runs each side's rows, padded to a multiple of 256, through its own copy only (`ai/training/side_split.py`; the same outputs and gradients, to summation order); the CUDA-graph rollout and ONNX run every row through both copies (CPU: side heads ~1.7x, side nets ~2x A8's forward+backward), which in the launch-bound rollout costs less than a per-side pair of graphs did. Parameters: A8 1.48M, A38 2.04M, A39 2.97M. Exclusive; a shared state does not resume into either; `--resume-widen` widens every copy, while the other grow resumes, the value / policy / Q fits and the trunk probes refuse them. Motivation: [E9_base_regression.md](../research/log/E9_base_regression.md) sections 7-8 |
 | `--head-l2-init-coef c` | P44 step 1's arm: c x Σ‖θ − θ₀‖² over the policy heads (base, per-entity and their trunk context, branch, play-mode, `--ladder-head-norm`'s norms) and the two value heads, θ₀ the run's initial weights, kept in the resume state (a resume without it is refused). Juliani and Ash 2024: L2 toward the initial weights with LayerNorm kept PPO's plasticity where resets failed. Logs `head_l2_init_dist` |
 | `--resume-fresh-optimizer` | With `--resume`: weights, π_ref, the pool and the clocks restored, every Adam moment and step count dropped (P44 0b: does a restart alone produce the distil-then-RL bleed). The saved optimiser state is never transformed or loaded (grow / widen flags included), so its group layout cannot matter; the launch's own groups and rates apply |
 | `--zero-avoid-coef c` | P41 J1: c x KL(uniform ‖ π) over the legal moves on the learner's rows, beside the entropy bonus; zero-avoiding, so no legal move's probability can collapse. Logs `zero_avoid_kl` ; `--zero-avoid-ramp-steps N` raises it from 0 over the first N steps; `--zero-avoid-scope setup` keeps it on the learner's setup placements only (P41's exploiters: openings stay reachable, the rest trains without it) |
@@ -130,6 +161,59 @@ league uses a random stream of its own). Metrics: `opp_league_m<id>_games_learne
 `opp_league_wrong_seat_games` (must be 0), `opp_league_frac_envs`, `opp_league_orphaned_games`. Runs launched
 before this change seated members 50/50 and changed opponent every 128 steps; their metadata has no
 `league_seating`.
+
+### Seat-true fixed members (`--opponent-seat`, owner 2026-11-27)
+
+`--opponent-checkpoints <a> <b> --opponent-seat ussr` seats every fixed member in that seat only, the learner in the
+other in every one of their games: the way to play one side's network of a `--ladder-side-nets` run trained alone
+(an A41, `tools/scripts/extract_side_net.py`), which has never played the other seat -- use it as extracted, not
+recombined. The pool is exactly the fixed members: `--opponent-self-pool`, `--league-dirs`, `--opponent-lock-side`,
+`--seat-balance` and `--opponent-fixed-env-sides` are refused (a recipe derived from a run that carries
+`--opponent-self-pool` at `--opponent-frac 0` must drop it). A member whose run says it is one side alone
+(`side_only_of`: its resume states, or its parent's) is refused in any other seat, and in a pool without
+`--opponent-seat` or an opposite `--opponent-lock-side`. Members must have the learner's feature set (the pool's
+check). The absorption recipe adds `--opponent-frac 0.15 --opponent-per-game` (one member a whole game, drawn
+evenly) `--opponent-temperature 0` (greedy) `--update-learner-rows-only --adv-norm-learner-only`: with
+`--side-independent-update --per-player-gae` only the learner's own-seat rows in member games train it, and the
+learner's network of the member's seat sees self-play alone (`tests/training/test_seat_true_members.py`: corrupting
+every target of the member games leaves that network's update unchanged; without the two options it moves).
+Banner: `[opponent pool] 2 fixed snapshot(s) seated ussr ..., frac=0.15` and one `member m<id>: <path> seat=ussr` line
+each. Metrics: `opp_m<id>_games` / `opp_m<id>_win_rate` (whole run), `opp_wrong_seat_games` (must be 0), and per
+iteration `vs_opp_m<id>_games|win_rate|draw_rate|mean_vp|win_rate_ema` beside the pooled `vs_opp_*`. Not available
+on this recipe: restarts from member games (`--restart-pool-frac` is refused with any pool and cannot take turn-2
+positions, audit T-8).
+
+**The critic prior on this recipe (owner, 2026-11-28: "when playing against exploiters, don't forget to add prior to
+critic").** `--critic-prior-window 1000 --critic-prior-gain learned --critic-prior-gain-init zero` (R128's settings;
+P46c's rule puts the learned gain in every later arm) makes the learner's critic in a member game mean "how this
+position goes against THIS member": its win probability is `sigmoid(c(s) + g(s) * beta)`, `beta = logit(the learner's
+running score against that member in that seat) - logit(its self-play score in that seat)` (both per seat, exponential
+averages over ~1,000 games, a member starting at 50%), `g(s) = base + h(s)` (`h` the network's `prior_gain_head`, added
+at zero on a branch, so the value is unchanged at the branch point; base 0 for `zero`, the turn line for `line` or a
+fixed gain). Self-play is untouched (beta = 0). **The convention is P46's: the shift is on the predictions, never on
+the targets.** The stored values GAE reads, the bootstraps and the value loss's current predictions are all
+`sigmoid(c + g beta)`; the targets are the returns those values and the real results give -- results against that
+member -- so `c(s)`, the critic self-play reads, learns the prior-free value and the member's edge goes into `g beta`.
+Everywhere the critic is read or trained in a member game, the same shift:
+
+* decision rows (P46b): the stored value, the per-player chain's values and the end-of-rollout bootstrap;
+* afterstate moments (P56's nodes): each moment's value and **each roll outcome's value before the exact average** (a
+  finished outcome counts its result, unshifted), so the node `U`, `U_post`, the later rolls' terms and the
+  last-moment bootstrap of the side not to move are the same critic as the decision rows' (`read_all_node_values`'s
+  `prior_fn`). Each moment takes the beta of its step's game (`prior_seat_beta`, read before the step) and its turn;
+* the afterstate and pre-deal rows of the value loss: their predictions shifted (with gradient through `h`), their
+  targets as before. A pre-deal row filed at the step a member game ended belongs to the next game and is dropped;
+* the VP head takes **no** prior (the prior is on the win probability; the VP head and its returns are unchanged).
+
+The prior is the learner's seat's alone: under `--update-learner-rows-only` the member's rows take none (they are out
+of every loss, and under `--side-independent-update` their value is the learner's other network's), so with seat-true
+USSR members only the US network's rows in member games are shifted and the gain head trains on those rows alone (`h`
+is read only where beta != 0); the USSR network's update is the same with or without the prior
+(`tests/training/test_prior_member_games.py`, beside: self-play rows bit-identical with and without the prior, beta = 0
+bit-identical to no prior, afterstate and pre-deal rows shifted as decision rows). A resume of a fixed pool keeps the
+prior table when the members are the same files in the same order (`OpponentPool.restore_prior`). Metrics:
+`opp_prior_m<id>_score_us` / `_beta_us`, `opp_prior_sp_us`, `prior_gain_t1_3|t4_7|t8_10|near_even`,
+`prior_shift_rows_frac|abs_mean` (decision rows), `prior_afterstate_rows_frac`.
 
 **The opponent pool is unmaintained since the pure self-play recipes (audit T-17, `TODO(pool)` in the code).**
 A mixed game that starts and ends inside one rollout without `--seat-balance` reaches no member's record:
@@ -204,10 +288,26 @@ and reads windows (`--window-steps`) with their win/loss base rates beside each 
   saved and cannot be restored is an error, not a warning.
 * `--warmup-checkpoint` / `--warmup-dataset` naming a path that does not exist is an error, never a
   cold start.
-* **Growing in place.** `--resume-widen` widens the grouped projections by an integer factor;
+* **Growing in place.** `--resume-widen` widens the grouped projections (`--ladder-entity-proj-dim`)
+  and/or the one-layer fusion trunk (`--ladder-hidden-dim`, with `--ladder-res-blocks 0` and no trunk
+  norm or sphere) by integer factors, read from the model's shapes against the state's (2026-12-14:
+  the trunk, and side-split networks). Each unit is copied with its incoming weights, and every layer
+  reading it -- the fusion layer for the projections; the policy, value, DEFCON-risk, `pe_trunk`,
+  branch, play-mode and training-only heads for the trunk -- splits the old weight across the copies
+  asymmetrically (relative 1e-2, seeded by `--seed` and the tensor's name), the shares summing to it
+  exactly, so the function is unchanged (float64: rounding only) and the copies separate as they
+  train (`ai/models/grow.py`). The network, pi_ref, an `--ema-weights` average, a head-L2 theta_0 and
+  the Adam moments are widened alike, every side's network of `--ladder-side-nets` (and
+  `--ladder-side-heads`' USSR head copies) too. Under `--mup` the widened matrices take muP's rates for
+  their new fan-in (the trunk's readers half the per-element rate at 2x). E.g. R226's state into
+  512 / 960: `--ladder-entity-proj-dim 512 --ladder-hidden-dim 960 --resume <state> --resume-widen`.
   `--resume-grow-sphere` (with `--ladder-sphere-blocks N --ladder-sphere-carry-norm`) inserts a sphere
   trunk whose output keeps the stem's norm, at alpha 0 -- the identity (P39 arm 6). Both keep the
-  network's function, pi_ref's and the saved Adam moments; they combine in one resume.
+  network's function, pi_ref's and the saved Adam moments; they combine in one resume (the projections
+  only: a sphere after a widened trunk is refused). `--resume-grow-sphere`, `--resume-grow-tokens` and
+  growing into the macro view are not defined for a side-split network (`--ladder-side-heads` /
+  `--ladder-side-nets`), which refuses them; a shared state resumed into a side-split network refuses
+  too (its USSR copy would be missing).
 
 #### Naming the run
 
@@ -272,7 +372,9 @@ Every iteration goes to `<run>/training_metrics.jsonl` and to TensorBoard under 
 |:---|:---|
 | `progress/` | throughput, elapsed time, iteration |
 | `internal/` | losses, KL, entropy, clip fraction, explained variance, advantage health -- nothing about play quality |
-| `endgame/` | win rate per side, draws, turns, plies, final score, ending mix, with human (ITS) reference lines |
+| `endgame/` | **self-play games only**: win rate per side, draws, turns, plies, final score, ending mix, with human (ITS) reference lines |
+| `vs_opponent/` | with an opponent (pool, fixed exploit target, searched root): the learner's games against it, from the learner's side -- see below |
+| `opponent/` | the pool itself: size, span, PFSP draw, `learner_score_whole_run_*` |
 | `strategy/` | battleground coverage at turns 5 and 8, salvageability, forced-decision take rates, named blunder rates |
 | `eval/` | win rate against each fixed baseline, overall and per side, at snapshots only |
 
@@ -285,8 +387,30 @@ Every iteration goes to `<run>/training_metrics.jsonl` and to TensorBoard under 
   turns played); prefer it to `mean_turn`, whose completed games read turn 11.
 * `entropy_fixed_probe` is entropy on a frozen set of positions, immune to state-distribution
   drift. Per-seat `adv_*_us/ussr` and `entropy_us/ussr` are the side-collapse signal.
+* **With an opponent** (`--opponent-frac` > 0, seat-locked or both-seat exploiters, `--searched-opponent`;
+  2026-11-26, [`ai/training/opponent_games.py`](../ai/training/opponent_games.py)) the learner's games against it
+  are `vs_opp_<stem>` pooled and `vs_opp_<stem>_learner_us` / `_learner_ussr` per seat the learner played, charted as
+  `vs_opponent/<stem>` with three lines (`.` pooled, `learner_us`, `learner_ussr`; a seat the learner never plays has
+  no line). Stems: `games`; `win_rate` / `draw_rate` / `loss_rate` (this iteration's games) and `win_rate_ema`
+  (smoothed, about 2,000 games' memory); `win_by_<ending>` / `loss_by_<ending>` (share of the learner's games won /
+  lost by 20vp, europe_control, final_scoring, wargames, held_scoring, defcon1, defcon1_self, defcon1_provoked --
+  `self` is the loser's own decision, so `loss_by_defcon1_self` is the learner setting it off); `mean_turn`,
+  `mean_ply`; `mean_vp` (learner-positive) and `mean_vp_margin`; `target_win_rate` under `--target-endings`.
+  `endgame/` stays self-play only (a mixed run reports the two apart); at `--opponent-frac 1.0` its placeholder rates
+  are no longer written, only `episodes_completed` 0. `opp_win_rate_mean/min/max` (TensorBoard
+  `opponent/learner_score_whole_run_*`, `opponent/win_rate_*` before) is the learner's score per pool member over the
+  whole run, smoothed toward 0.5 by the PFSP prior and missing the games T-17 cannot attribute -- not a recent rate.
+  The per-seat training figures read the learner's own rows only: `adv_{mean,std,n}_{us,ussr}`,
+  `explained_variance[_{us,ussr}]`, `adv_std`, `clip_frac[_{us,ussr}]`, `kl_div[_{us,ussr}]` (`kl_term` stays the
+  objective's own), `entropy`, `approx_kl_*`; a seat the learner did not play is absent, not 0. Without an opponent
+  every metric is what it was.
 * A per-region exploiter (`--target-region`, `ai/rewards/region_reward.py`) logs `region/scorings` (the region's
   scoring Events with a VP effect this iteration, from the runner's exact per-step record) and `region/vp_per_game` (its seat's net VP from the region per finished game, final scoring's share included; Europe Control counts +/-100, in game or at final scoring, and clips to the cap or floor).
+* A take-battleground exploiter (`--target-takes`, `ai/rewards/take_reward.py`) adds per-game stems to `vs_opp_*`:
+  `takes` / `opp_takes` (battlegrounds the learner / the opponent took, each side's own steps only), `breaks` /
+  `opp_breaks` (the other side's control ended by the breaker's step without its own; an Ops placement through a break
+  to control counts a break and a take) and `takes_x` (the learner's clipped term); `takes/x_mean` and
+  `takes/top_decile_share` (games with x >= 1) per iteration.
 * With `--setup-random-frac` (P49b arm S) `setup_random_forced` / `setup_random_games` count the learner-seat
   setup placements the environment chose (learner 0) and the games drawn for it since the last iteration.
 * With the afterstate critic (`--afterstate-value-coef`, `ai/training/afterstate_critic.py`): `afterstate/*` counts the
@@ -323,6 +447,72 @@ PYTHONPATH=.:build/release .venv/bin/python tools/tournament.py --checkpoint-dir
 ```
 
 A tournament's Elo is fitted to its own field; for a scale that persists, use the leaderboard (§2b).
+
+**One seat.** `--seat us|ussr` (exactly two models): the first plays only that seat, each deal once, so
+`--games-per-side N` plays N games, all in that seat (the JSON's `matchup.seat_a`; the other seat's counts are 0).
+For one side's network trained alone (`tools/scripts/extract_side_net.py`, A41), which has never played the
+other seat: it is read as it is, without `recombine_side_nets.py`, and no games are spent on the target against
+itself. Its games are the paired matchup's games in that seat, deal for deal, for deterministic agents.
+
+**Under a rule (P58).** `rule:<name>:<spec>` plays a network under a rule imposed as a restriction of its legal
+mask ([`tools/lib/learner_rules.py`](lib/learner_rules.py); `repair`, `repair_strong`), the same rule as the
+trainer's `--learner-rule`: e.g. `--models "rule:repair:temp:1:<ckpt>" "temp:0:<target>" --seat us`. The agent
+chooses from the restricted mask (greedy: the best of the allowed moves; sampled: the distribution renormalised over
+them). At exit it prints `[rule] <name>: N decisions restricted ... the greedy move outside the restricted set in K,
+mean T=1 mass outside m` -- how often, and by how much, the rule overrode the network. Refused on a bot or a searcher,
+which read the state rather than the mask.
+
+**With an observation block zeroed (P59).** `zero:last_play:<spec>` plays a network that reads the `last_play` block
+(obs_features bit 14, A42) with the block's 176 floats set to 0 before its forward: evaluation only, to measure how
+much the network uses the block, e.g. `--models "zero:last_play:<a42.pt>" "<a42.pt>"`. The agent still declares bit
+14, so the observation keeps the width and every other slot as trained; the zeroing is inside the network's
+`_encode`, which every head reads through, on both sides' networks of a per-side (A40/A42) network
+(`tools/lib/player_agent.zero_obs_block`; the offset is the engine's, `ts.obs_size_for` of the set without the
+block, checked against where the network reads it). The name gains `-zero_last_play`. An A42 network branched from
+A40 (block columns still zero) plays identically; refused on a network that does not read the block, a bot or a
+searcher. It composes with the other prefixes (`temp:0:zero:last_play:<ckpt>`).
+
+**With a view bit added (owner, 2026-12-09).** `obsbits:+<name>[+<name>...]:<spec>` plays a trained network, or a
+rollout root over one (also under `sparse:` / `entry:`), observed with no-width view bits added to the set it was
+trained on (`tools/lib/player_agent.add_obs_bits`; `OBS_BITS_ADDABLE`: `uncapped_deficit`, `honest_context`,
+`own_known`, `coup_loss_slot`): its network's recorded set and the agent's declared one gain the bits, so the batch
+runner observes its seat in them and a rollout root reads them at its root and in every playout. The weights are
+unchanged and the name gains `+<name>`. E.g. one network against itself with only one seat reading the corrected board
+slot 7: `--models "obsbits:+coup_loss_slot:<ckpt>" "<ckpt>"`, or under the root
+`"obsbits:+coup_loss_slot:rollout:<ckpt>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16"`. Refused for a bit with
+width, a rule bit, `relative_effects` (it moves slots, which a branch matches by permuting input columns), a bit the
+network already reads, a bot or another searcher.
+
+`obsbits:+leaky_stop:<spec>` (2026-12-15) is the other direction: the engine now writes `honest_context`'s global 86 in
+the decider's view only, and the bit plays a network or a rollout root (root, playouts, leaves) in the view before that
+gate, so a match can seat one side gated and the other not: `--models "rollout:<ckpt>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16"
+"obsbits:+leaky_stop:rollout:<ckpt>:4:64:4:z2:earlier:own:keyed:aligned:box4:race16"`. Every rollout root counts the
+leaves it valued, those read from a side not deciding, and those of them where the gated and the leaky view part
+(`RolloutRoot.leaf_stop`, from `RolloutBatch.leaf_stop_counts`); a tournament played in one process (no `--workers`)
+prints them as `[leaf stop] ...` and records them in its JSON as `leaf_stop`. A `leaf=own` root (the one above)
+reads every leaf at the mover's own decision, so its count of non-decider leaves is 0 and the two seatings play the
+same games; a `leaf=mover` root shows where they part.
+
+**From a bank of start states (P64 K1).** `--write-start-bank <bank.jsonl.gz> --models <net.pt>
+--bank-positions 2000 --base-seed <seed>` writes a bank ([`tools/lib/start_bank.py`](lib/start_bank.py)) instead
+of playing: the network's greedy self-play from seeds `<seed>`, `+1`, ... until that many games reach turn 8's
+first headline decision; their turn-8 positions (`start` rows) and the card choices of turn 10's action rounds
+5-7 (`late` rows, for `search_bank.py regret`), each a save-JSON token with the rng in it, and a
+`.meta.json` with the network, its sha256 and the engine fingerprint (a bank from another engine is refused).
+`--start-bank <bank> --models A B --temperature 0` then plays every start position twice, A as the US and A as
+the USSR, from the same state, so the same futures where the play agrees; `--games-per-side` is the bank's size.
+The report adds A's score with its standard error over positions (the JSON's `position_score`; the matchup's
+`pair_scores`, one per position). Each network plays its own observation and rule bits (the runner seats each
+side); an agent that follows the game from its first move (a belief, a learner rule) is refused. Banks live
+under `data/datasets/` (P64's: `data/datasets/p64/`). A 2,000-position bank costs about 70 s of CPU at 6 threads,
+the match about 20 s.
+
+```bash
+PYTHONPATH=.:build/release .venv/bin/python tools/tournament.py --write-start-bank data/datasets/p64/bank.jsonl.gz \
+  --models <base.pt> --bank-positions 2000 --base-seed 640000 --device cpu
+PYTHONPATH=.:build/release .venv/bin/python tools/tournament.py --models <arm.pt> <base.pt> \
+  --start-bank data/datasets/p64/bank.jsonl.gz --temperature 0 --device cpu --output-json k1.json
+```
 
 ### A. Packing
 
@@ -402,6 +592,20 @@ side in a player field hides the turn and action round from the key (and, when i
 higher context fields), so a coup's die does not depend on when it is rolled -- "coup X now, Y later"
 and "Y now, X later" draw alike -- and one more word, the player fields as bytes, keeps the US's
 situations apart from the USSR's.
+
+**A per-side network** (A39 / A40, `--ladder-side-nets`; A38, `--ladder-side-heads`) is two independent models,
+whose critics are never compared (owner, 2026-11-26). Every searcher observes each position from the side that
+decides it, so each side's moves -- the candidates, every playout ply, a belief's weights -- are that side's own
+network's, in the network's feature set (rule bits seated on both sides). What differs is the critic:
+`rollout(...,leaf=mover)` and `leaf=own` read every leaf with the root mover's own critic and are used as they are;
+`leaf=decider` (the opponent's critic, negated, where the opponent decides at the leaf) is refused. A tree search
+backs values up across plies, so with each node valued by its mover (`value=mover`, the default every Gumbel and
+search id meant) a US root's Q averages the USSR critic's negated values with the US critic's: refused for such a
+network. `value=searcher` values every node -- the opponent's included -- with the searching side's critic, observing
+the position from its side (a second network row there); the opponent's network is then read for its priors only.
+`...~gumbel(sims=256,k=8,fpu=0.2,value=searcher)`, `...~search(...,value=searcher)`. One side's network alone
+(`tools/scripts/extract_side_net.py`, a seat-locked branch's snapshots) is refused by every searcher, which would
+play the other seat with it: recombine it first (`tools/scripts/recombine_side_nets.py`).
 
 **A network's engine and an epoch's engine are two things.** The `E<n>` in a network's name is the
 engine it was trained on; the epoch is the engine whose rules its games on the leaderboard are played
@@ -539,7 +743,13 @@ PYTHONPATH=.:build/release python tools/game_stats.py rating data/game_stats/gam
     changes of 2026-11-18 changed whether **Missile Envy**'s giver is asked: f088816 asks under
     always_ask_discard even with one candidate, and 4dd0ead ties on effective rather than printed Ops.
     For a build before them the replay answers the question that build never asked with its one legal
-    answer -- the exchange the build made at once (`EnvyRules`); 24 games of 2026-11-14..19 need it. Between d2cc85f and
+    answer -- the exchange the build made at once (`EnvyRules`); 24 games of 2026-11-14..19 need it. Since
+    2026-12-14 (owner: "Delete shortcuts") every seat is asked all three questions -- Missile Envy's giver with
+    one candidate, Blockade's and Latin American Debt Crisis's US with no 3-Ops card -- and always_ask_discard
+    is retired (a no-op; the person rules are `opp_event_gated|own_event_gated`, from ca70856). A build before that asked
+    them only under the bit, so a game of one whose seats lacked it gets the same treatment: the replay plays
+    the question's one answer (the exchange; "done") where that build resolved it at once
+    (`_unasked_answer`). Between d2cc85f and
     f383abd the page seated a person with whichever model last analysed it: unverifiable. A build is
     placed from its engine fingerprint: `commits_by_fingerprint` hashes every engine-changing commit
     here with `fingerprint()`'s own rule (unchanged since before the first stored game), and the
@@ -666,9 +876,12 @@ PYTHONPATH=.:build/release .venv/bin/python tools/export_onnx.py --checkpoint <c
 ```
 
 The file describes itself in ONNX `metadata_props` (`ts.obs_size`, `ts.action_size`,
-`ts.merged_influence`, `ts.checkpoint_sha256`, `ts.engine_fingerprint`, ...). Before writing,
+`ts.merged_influence`, `ts.side_split` -- `nets` / `heads` / `none` --, `ts.checkpoint_sha256`, `ts.engine_fingerprint`, ...). Before writing,
 it proves the value heads ignore the mask and that ONNX Runtime agrees with torch (same favourite
-move, probabilities within 1e-3, values within 1e-4), else exits 1. ~12.6 MB per model. The local
+move, probabilities within 1e-3, values within 1e-4), else exits 1. ~12.6 MB per model. A side-split
+network (`--ladder-side-heads` / `--ladder-side-nets`) exports with every row through both copies,
+the same inputs and outputs, so the page runs it unchanged; it is verified on both sides' rows, and the page reads
+`ts.side_split` to refuse a rollout root whose leaves would be the opponent's critic (`leaf=decider`). The local
 workbench server calls the same `export()` on demand. `tools/onnx_to_checkpoint.py` goes the other
 way (a torch checkpoint rebuilt from an export, for searchers). The page itself is built by
 `tools/scripts/build_web.sh` (Emscripten from `tools/scripts/install_emsdk.sh`); rebuild it after
@@ -691,8 +904,9 @@ A *syntax* prior: it can only distil the policy that produced it, biases include
 Lists every `.pt` under a directory (default: the shared data tree's `checkpoints/`) with size, date
 and the architecture the evaluation loader (`tools.lib.player_agent.NeuralAgent`) builds from its
 weights; each is loaded in full on the CPU, so pass a run directory rather than the whole tree.
-`resume_*.pt` are listed as training state. A file that fails to load (a retired architecture
-included) is listed with its error and the command exits 1.
+`resume_*.pt` are listed as training state. A side-split network is listed as `LadderNet (side heads)` /
+`LadderNet (side nets)`. A file that fails to load (a retired architecture included) is listed with its
+error and the command exits 1.
 
 ```bash
 PYTHONPATH=.:build/release python tools/inspect_checkpoints.py [directory]
@@ -713,6 +927,10 @@ It stores into `datasets/ts_replayer` in the shared data tree (`tools/lib/data_r
 checkout's `data/`, found from git even in a worktree), so all checkouts share one copy;
 `tools/lib/corpus_paths.py` resolves it (`$TS_REPLAYER_CORPUS` first; `--out` overrides).
 `distinct_corpus_files()` deduplicates games served under several ids before any split.
+`corpus_files()` leaves out `DROPPED_REPLAYS`: games whose players made a move the engine's rules
+refuse, dropped whole by the owner rather than cut short (replay 154, 2026-12-02: the China Card
+played while it strands a scoring card). They stay on disk, and `tests/replayer/test_dropped_replays.py`
+fails if a rules change makes the move legal again.
 
 The conversion is *verified*, not merely parsed: each entry is rebuilt from the position the log
 states, driven through the engine, and compared against the log's next board. Nothing is forced
@@ -736,6 +954,13 @@ turns whose recording stops part way.
   the game or in effect -- is never seated: the solver forbids a starred card from the turn
   after its event occurs, whatever is reshuffled, and the converter stops rather than take one
   out of play (`tests/replayer/test_replay_removed_cards.py`).
+- **The last card plays (P59).** The engine records each side's last completed card play as the
+  board's change across it (`engine/AGENTS.md` §25), and every entry starts on the log's previous
+  board and is checked against its next, so the positions handed out (`on_decision`) carry the
+  opponent's last play as the people saw it. Where a listed invalid play's board is put back from
+  the log, the play's record is put back with it (`_last_play_to_log`,
+  `Conversion.last_play_corrections`). A Cuban Missile Crisis payoff at the head of a round comes
+  before the card choice and is not the play's (`tests/replayer/test_replay_last_play.py`).
 
 Two rules: **never force a decision the log does not state** (an invented choice teaches what no
 human did), and **the engine is the reference** -- the log is at least as likely to be wrong, so
@@ -906,6 +1131,64 @@ fine-tune and `--policy-reinit`. With `--policy-kl-anchor` the anchor is the tra
 before the reset. `ai/eval/departure_probe.py --target <name>` asks
 whether the departures can be read from the trunk.
 
+**Per side and grown students (P62).** A `--ladder-side-nets` network (A39 / A40, R185) is fitted as the two
+independent models it is: each side's copy on its own side's rows only (routed by I_AM_US), with its own AdamW,
+schedule, gradient clip and convergence, the value heads of both copies frozen; every reading in
+`policy_fit_metrics.jsonl` is also written per side (`train_fit_us`, `held_agree_dep_ussr`, ...) and the best
+held-out state is kept per side. A `--ladder-side-heads` network (shared trunk) and `--policy-head-only` on a split
+network are refused. Every student trains with plain AdamW at one rate (`--policy-lr`): the init run's muP or
+policy-head multipliers are not applied, which `metadata.json` records (`optimizer`, with the init run's settings).
+Three forms grow onto `--warmup-checkpoint` at identity, per side copy, and fine-tune:
+`--policy-grow-tokens --ladder-token-layers N [--ladder-token-dim D] [--ladder-token-chunk R]` (A18's token
+attention beside the trunk); `--policy-grow-card-head --ladder-head-entities both [--identity-dim N]` (the per-card
+head on a `--ladder-head-entities country` network such as R185, whose 110 card logits otherwise come from the
+trunk vector alone: each card's logit is corrected from that card's raw row, the trunk context, its learned identity
+embedding -- without one, cards of one static signature, 110 cards in 46, get the same correction
+(`research/findings/training/forward_pass_trace.md`) -- and, grown together with the token layers, its own token after
+they have attended to the board; the head's output layer starts at zero, and the identity reaches the per-country
+head too, through zero columns); and `--policy-grow-region-attn --ladder-region-attn-dim D
+[--ladder-region-attn-heads H]` (A14's region attention, on the country logits only; alone). Before the fit starts
+the grown network's logits and values are compared with the original's on up to 2,048 positions of the set (refused
+beyond 1e-4; recorded as `grown`). Region attention and the per-card head add exact zeros; the token path and the
+identity enter through exact-zero columns, so they agree to float rounding (exactly, for R185 on a CPU).
+`--mode policy-fit` refuses every flag it does not read -- an architecture flag without its grow switch, an RL
+flag such as `--lr` -- rather than ignoring it.
+
+```bash
+D=/workspace/data/datasets/p62/targets.npz
+CK=<R185 swa_19920-20000M.pt>
+F="--mode policy-fit --policy-dataset $D --policy-target r64 --warmup-checkpoint $CK --policy-epochs 60"
+.venv/bin/python tools/train.py $F --policy-lr 1e-3 --run-name <S0> --description "..."              # S0
+.venv/bin/python tools/train.py $F --policy-lr 1e-3 --policy-grow-tokens --ladder-token-layers 2 \
+    --ladder-token-dim 128 --ladder-token-chunk 4096 --run-name <S1> --description "..."             # S1
+.venv/bin/python tools/train.py $F --policy-lr 1e-3 --policy-grow-tokens --ladder-token-layers 2 \
+    --ladder-token-dim 128 --ladder-token-chunk 4096 --policy-grow-card-head --ladder-head-entities both \
+    --identity-dim 16 --run-name <S2> --description "..."                                           # S2
+.venv/bin/python tools/train.py $F --policy-lr 1e-3 --policy-reinit --run-name <S3> --description "..." # S3
+.venv/bin/python tools/train.py $F --policy-lr 1e-3 --policy-grow-card-head --ladder-head-entities both \
+    --identity-dim 16 --run-name <S4> --description "..."                                           # S4
+```
+
+`tools/student_read.py` reads students against their targets file, per side (US, USSR, both). The root's move
+has up to three definitions, each read where the file has its fields: `pick` -- (a) the z2 decision rule's pick
+(`pick_T`, second seed `pick2_T`); `top_q` -- (b) the wider one, the root's top-valued candidate (the largest
+`q_T` over `cand_T`; `q2_T` / `cand2_T`); `target_top` -- the improved policy's top move (`acts_T[:, 0]`), what
+policy-fit's own metrics read. A departure is a row where the root's move is not `net_argmax`. Per definition:
+the training fit on the training departures, the held-out agreement on departures and overall, the root's
+self-agreement on the held-out rows searched twice (`worlds2_T` > 0), and two baselines on the held-out
+departures -- uniform over the other legal moves (1 / (legal - 1)) and the original network's second choice. Per
+side, the realised gain of the student's argmax as the root values it on the held-out games (both seeds' mean
+lead over the network's move, `ai.training.q_fit.judged_leads`), with its coverage and the student's departure
+rate, beside the root's own cross-seed gain (`judge_xseed_leads`). `--base` defaults to the set's checkpoint. A
+student loads from its weights alone (`ladder_config_from_state_dict`), so a grown one -- token layers, the per-card
+head and its identity embeddings -- is read like any other; `--token-chunk` applies to students with a token path.
+
+```bash
+.venv/bin/python tools/student_read.py --dataset $D --target r64 --token-chunk 4096 \
+    --students S0=<S0 run dir> S1=<S1 run dir> S2=<S2 run dir> S3=<S3 run dir> S4=<S4 run dir> \
+    --json read.json --markdown read.md
+```
+
 `tools/train.py --mode q-fit --q-dataset <npz> --q-target <name> --warmup-checkpoint <pt>` fits
 those statistics instead: an action-value head on a copy of the network, so that each candidate's
 predicted value less the network's move's is its lead, weighted by 1 / SE^2 (`--q-weighting unit`
@@ -1020,12 +1303,23 @@ k=4 @64, k=8 @256), `select` (a stratified, population-weighted bank), `referenc
 and equal-budget move values in shared redealt worlds), `oracle` (the best move forced into a
 searcher's candidates), `playouts` (paired raw-network playouts) and `report`. CI:
 `.github/workflows/search_bank.yml` (takes a published `.pt`, or rebuilds an ONNX export).
+The Gumbel trees of `annotate`, `reference`, `oracle` and `playouts --continue-with` take `--value`
+(`BatchedMCTSConfig.value_side`): the default `auto` values a per-side network's (A39 / A40, e.g. R185)
+from the searcher's side, which is the only setting it accepts, and any other's by each node's mover, as
+before; the stage's `.meta.json` records it (`value_side`).
 
 * **Where raw play loses, by decision kind:** `playout-select` samples the bank (every position
   with 2+ points of search-valued regret, `--rest` of the others, `--control` agreement controls)
   and `leak` maps the playouts back to the population: the best move's gain over raw's in points a
   game, by decision kind, side, era, DEFCON, card and region. Results:
   [`E7_leak_by_kind_R34.md`](../research/log/E7_leak_by_kind_R34.md).
+* **The whole searched-leak census as one command:** `tools/scripts/leak_census.py start --dir <d> --name <n>
+  --model <HF .pt path> --player <spec> --player-id <leaderboard id>`, then `run --dir <d>` (relaunch it to
+  continue; `status --dir <d>` shows the stages). It publishes each CI stage's input as a pre-release,
+  dispatches `search_bank.yml` with `gh` on the tag `leak-census-<n>` (one commit for every stage), waits,
+  re-runs failed jobs, takes the newest pooled artifact and checks it (every part, the census's commit, every
+  move scored), runs the local stages and ends with the searched-leak report. State: `<d>/census.json`;
+  `adopt --stage <s>` records a stage done by hand.
 * **Where a searched player loses:** `annotate --player rollout:4:32:4:z2:earlier:own` has the player
   play, `screen-select` / `confirm-select` judge its moves by playouts alone, and `leak --large 0
   --screen ... --annotate-meta annotate.meta.json` writes the census (reproduction:
@@ -1039,6 +1333,24 @@ searcher's candidates), `playouts` (paired raw-network playouts) and `report`. C
   by raw's measured loss per card.
 * `subs-select` / `subs` / `subs-report`: four paired branches at each US Nuclear Subs decision
   (`ai/eval/subs_followup.py`).
+* **Last-turn regret (P64 K2):** `regret --bank <start bank> --model <net.pt> [--player rollout:...]` takes the
+  bank's `late` positions (tournament.py `--write-start-bank`: the card choices of turn 10's action rounds 5-7),
+  seated in the network's rule bits, and plays every legal card x mode (`ai/eval/move_regret.py`: the card, then
+  each mode the play-mode decision offers) to the end by the network on common futures (`--pairs`, default 32);
+  the best of them and each player's own line go again on `--confirm-pairs` (64) fresh pairs, and the regret is
+  the best's lead there (0 where the player's line is the screen's best). Players: `raw` (the network greedy) and,
+  with `--player`, a searcher on the same network (a spec without its checkpoint, e.g.
+  `rollout:4:64:4:z2:earlier:own:keyed:aligned:box4`, the leaderboard's searched players). Tables per side
+  (mean regret in points with its standard error over positions, the share over 5 points, how often the player's
+  line is the best) to `<out>.md` and `.json`; `--per-side N` reads the bank's first N positions of each side,
+  `--resume` continues a cut run. Cost on CPU at 6 threads, with the rollout root: about 0.4 s a position
+  (~42 min for a 6,265-position bank, a network); raw alone about 30% less.
+
+```bash
+PYTHONPATH=.:build/release .venv/bin/python tools/search_bank.py regret --bank data/datasets/p64/bank.jsonl.gz \
+  --model <net.pt> --player rollout:4:64:4:z2:earlier:own:keyed:aligned:box4 --per-side 1000 \
+  --out data/diagnostics/p64/k2_<net>.jsonl.gz
+```
 
 ```bash
 gh workflow run search_bank.yml --ref <branch> -f stage=annotate -f args="--games 1500" -f model='_models/<network>.pt'
@@ -1130,6 +1442,8 @@ tools/scripts/check_engine_fresh.sh && TRITON_CACHE_DIR=.triton_cache PYTHONPATH
 | `tools/scrape_card_strategies.py` | builds Markdown card-strategy guides from twilightstrategy.com into `docs/` (git-ignored for their licence) |
 | `tools/scripts/launch_flags.py` | the flags today's `train.py` needs, beyond its defaults, to relaunch a run as its metadata records it -- written with the parser's own option strings and parsed back before printing (exit 2 on a recorded setting today's CLI cannot express, such as the retired `blunder_aware` reward, or on a ladder_config key it cannot map) -- what its metadata does not record, and `--diff` against another run (each run read against its own epoch's defaults, as the A / R codes are) |
 | `tools/scripts/watch_run.py` | the monitor for a launched run (progress, stalls, exit); a stale run.pid from a previous leg gets `--grace` to be replaced |
+| `tools/scripts/extract_side_net.py`, `tools/scripts/recombine_side_nets.py` (`tools/lib/side_nets.py`) | one side's network of a `--ladder-side-nets` (A39) state taken out alone, and put back. From a resume state: the side's weights, π_ref, Adam moments (mapped by name; one group, the launch's hyperparameters on load), counters and RNG, marked `side_only` -- write it beside its source as `side-<side>_resume_<steps>steps.pt`, and resume it without `--ladder-side-nets` (A8 for T1's flags) with `--opponent-lock-side <side> --opponent-frac 1.0 --update-learner-rows-only` (refused otherwise: `generic_trainer.check_side_only`), the A39 base as the fixed opponent. A seat-locked exploiter so never builds, runs or decays the other side (owner, 2026-11-26). `recombine_side_nets.py --side <s> --side-net <its snapshot/SWA> --base <A39 checkpoint>` gives an A39 checkpoint with the other side the base's bit for bit, for reads and the leaderboard |
+| `tools/scripts/combine_side_nets.py` (`tools/lib/side_nets.py`: `combine_sides`, `combine_resume`) | two single-side networks -- each side's specialist, trained alone from one A39 state -- put together as one A39 network with nothing of the base left (owner, 2026-12-10). `--us <US side> --ussr <USSR side> --base <the A39 state they came from> --output <out>`: two snapshots / SWAs give a checkpoint, then verified on positions of its own games on the CPU (`--verify-positions`, 400 per seat by default): every policy logit and value output equal, bit for bit, to each side's network at its seat, alone and in a batch of both seats. Two runs' resume states with the base's resume state give a resume state for `tools/train.py --resume`: each side's weights, π_ref and Adam moments and step counts its own run's (by name), the larger step count and iteration (both recorded in `combined_from`), each seat's entropy coefficient its side's, the US run's RNG streams (the seeds must agree), no opponent pool, `side_independent_update` on. Write it outside the specialists' run directories (one inside is read as that side alone, `side_only_of`). A run resumed from it has no name in the run grammar yet (two parents) |
 | `tools/scripts/average_weights.py` | uniform weight averages: a run's late snapshots give its **SWA**, branches of one state a **model soup**; a hyperspherical trunk's rows are projected back to unit norm after averaging (fix verification V-7.4) |
 | `tools/scripts/checkpoint_report.py` | a network's behaviour report (`research/log/per_checkpoint/`), with its searched-leak census (`--leak`); its records carry the network's sha256, the engine fingerprint and the player, and `--load` refuses records that differ or carry none |
 | `tools/scripts/check_engine_fresh.sh` | exits 0 if the built engine matches the sources, else rebuilds and exits 1. Every CLI that produces numbers from the engine also calls `tools.lib.engine_fingerprint.require_fresh()` and exits with the reason on a stale or unstamped build |

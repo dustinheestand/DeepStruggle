@@ -18,6 +18,7 @@ ENDING_REASON_KEYS: Tuple[str, ...] = (
     "final_scoring",
     "defcon1_self",
     "defcon1_provoked",
+    "defcon1_headline",
     "held_scoring",
     "wargames",
 )
@@ -28,6 +29,7 @@ _ENDING_REASON_MAP: Dict[str, str] = {
     "final scoring": "final_scoring",
     "DEFCON 1 (own decision)": "defcon1_self",
     "DEFCON 1 (opponent decision)": "defcon1_provoked",
+    "DEFCON 1 (headline)": "defcon1_headline",
     "wargames": "wargames",
     "held scoring card": "held_scoring",
 }
@@ -249,9 +251,10 @@ def credits_defcon_blunder(state: "ts.GameState") -> bool:
     """
     if int(state.defcon) > 1:
         return False
-    # A provoked suicide is not the phasing player's blunder (--window-provoked-defcon, which credited it, was retired
-    # 2026-11-22). The ending itself stays split by reason in game_ending_reason.
-    return not state.has_flag(ts.EffectBits.DEFCON_SUICIDE_PROVOKED)
+    # Exactly the endings game_ending_reason calls the loser's own decision. A provoked suicide is not the phasing
+    # player's blunder (--window-provoked-defcon, which credited it, was retired 2026-11-22), and neither is a headlined
+    # Missile Envy's player losing while it resolves ("DEFCON 1 (headline)", owner 2026-12-08).
+    return str(ts.game_ending_reason(state)) == "DEFCON 1 (own decision)"
 
 
 class TsVectorizedEnv:
@@ -316,6 +319,10 @@ class TsVectorizedEnv:
         self._auto_advance = settle is SettleMode.FORCED
         self.reward_calc: RewardCalculator = reward_calculator or ZeroSumTerminalReward()
         self.runner = ts.VectorizedBatchRunner(num_envs, base_seed)
+        #: A trainer's page-locked registration of this runner's observation / mask buffers
+        #: (ai/training/host_copies.PinnedHostArrays), released here before anything can free or move them: a new
+        #: feature set (the buffers are reallocated), a new runner, and this env's end.
+        self.host_pins: Any = None
         self.ep_lengths = np.zeros(num_envs, dtype=np.int32)
         self.ep_rewards = np.zeros(num_envs, dtype=np.float32)
         # P23 / E4.1: per env and side, whether that side decides in the merged-influence view.
@@ -354,11 +361,21 @@ class TsVectorizedEnv:
         """Whether some env's seat plays CANONICAL_LEARNED (P43 V3)."""
         return bool(((np.asarray(self.obs_features_us) | np.asarray(self.obs_features_ussr)) & CANONICAL_LEARNED).any())
 
+    def release_host_pins(self) -> None:
+        """Drop the page-locked registration of the runner's buffers (`host_pins`), if any, while they are alive."""
+        pins = getattr(self, "host_pins", None)
+        if pins is not None:
+            pins.release()
+
+    def __del__(self) -> None:
+        self.release_host_pins()
+
     def set_obs_features(self, us: np.ndarray | int, ussr: np.ndarray | int) -> None:
         """Every env's per-side observation feature set (an int applies to all envs). Each row of
         the observation is built in its decider's set and zero-padded to the widest set in use,
         so `observation_size` becomes that width; a model reads the first
         `ts.obs_size_for(its set)` floats of the rows where it decides."""
+        self.release_host_pins()
         self.obs_features_us[:] = us
         self.obs_features_ussr[:] = ussr
         self.runner.set_obs_features([int(x) for x in self.obs_features_us],
@@ -397,6 +414,7 @@ class TsVectorizedEnv:
             self.reward_calc.reset()
         if base_seed is not None:
             self.base_seed = base_seed
+            self.release_host_pins()
             self.runner = ts.VectorizedBatchRunner(self.num_envs, self.base_seed)
             if self.view_us.any() or self.view_ussr.any():
                 self.runner.set_action_views([int(x) for x in self.view_us], [int(x) for x in self.view_ussr])
@@ -501,6 +519,11 @@ class TsVectorizedEnv:
         for raw in held_idx:
             action_list[int(raw)] = self._refused_card_slot(int(raw), prev_masks[int(raw)])
 
+        # A reward that compares each position before and after its step (the take-battleground exploiter's,
+        # ai/rewards/take_reward.py) reads the runner's cached positions here, before they are stepped.
+        before_step = getattr(self.reward_calc, "before_step", None)
+        if before_step is not None:
+            before_step(self.runner)
         step_results = self.runner.step_flat_all(action_list, self._auto_advance)
         if len(held_idx):
             not_refused = [int(i) for i in held_idx if step_results[int(i)] != 0]
@@ -608,17 +631,36 @@ class TsVectorizedEnv:
             states = [None] * self.num_envs
 
         # 4. Pure algebraic reward computation via RewardCalculator
-        rewards = self.reward_calc.compute_step_rewards(
-            acting_players=acting_players,
-            dones=dones,
-            terminal_utilities=term_utils,
-            prev_victory_points=prev_vp,
-            curr_victory_points=curr_vp,
-            states=states,
-        )
+        side_rewards: Optional[np.ndarray] = None
+        if bool(getattr(self.reward_calc, "per_side", False)):
+            # P57 (owner, 2026-11-27): a reward that pays each side its own (not zero-sum): (2, N), the US's then the
+            # USSR's, each in its own frame. `rewards` is then the mover's own; only the per-player pass reads them.
+            compute_side_rewards = getattr(self.reward_calc, "compute_side_rewards")
+            side_rewards = np.asarray(compute_side_rewards(
+                acting_players=acting_players,
+                dones=dones,
+                terminal_utilities=term_utils,
+                prev_victory_points=prev_vp,
+                curr_victory_points=curr_vp,
+                states=states,
+            ), dtype=np.float32)
+            if side_rewards.shape != (2, self.num_envs):
+                raise ValueError(f"compute_side_rewards must return (2, num_envs), got {side_rewards.shape}")
+            rewards = np.where(np.asarray(acting_players) == 1, side_rewards[0], side_rewards[1]).astype(np.float32)
+        else:
+            rewards = self.reward_calc.compute_step_rewards(
+                acting_players=acting_players,
+                dones=dones,
+                terminal_utilities=term_utils,
+                prev_victory_points=prev_vp,
+                curr_victory_points=curr_vp,
+                states=states,
+            )
 
         if len(held_idx):
             rewards[held_idx] = 0.0
+            if side_rewards is not None:
+                side_rewards[:, held_idx] = 0.0
         self.ep_lengths += 1
         self.ep_lengths[held_idx] -= 1
         self.ep_rewards += rewards
@@ -641,6 +683,10 @@ class TsVectorizedEnv:
                 })
                 if i in final_control:
                     completed_episodes[-1]["final_control"] = final_control[i]
+                # A reward that keeps a per-game record (the take exploiter's takes and breaks) adds it here.
+                episode_stats = getattr(self.reward_calc, "episode_stats", None)
+                if episode_stats is not None:
+                    completed_episodes[-1].update(episode_stats(i))
                 new_seed = self.next_game_seed()
                 self.runner.reset_game(i, new_seed)
                 # Inject before on_env_reset so the reward calculator sees the position
@@ -671,6 +717,8 @@ class TsVectorizedEnv:
         info["terminal_turns"] = curr_turns
         info["terminal_plies"] = terminal_plies
         info["dones"] = dones
+        if side_rewards is not None:
+            info["side_rewards"] = side_rewards
 
         return obs, masks, rewards, dones, info
 

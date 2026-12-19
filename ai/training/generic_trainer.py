@@ -23,23 +23,29 @@ import torch.nn.functional as F
 
 import ts_engine as ts
 from ai.models.coldwar_net import ColdWarNet, create_coldwar_net
-from ai.models.head_registry import HEAD_NORMS
+from ai.models.head_registry import HEAD_NORMS, SIDE_COPIES, copy_prefixes, is_side_split
 from ai.models.coldwar_net_v2 import (POLICY_HEAD_MODULES, ColdWarNetV2, create_coldwar_net_v2, create_like,
-                                      fresh_policy_head_norms, policy_head_norms)
-from ai.models.grow import (MACRO_START_BIAS, POLICY_OUT, grow_macro_optimizer_state, grow_macro_state_dict,
-                            grow_tokens_optimizer_state, grow_tokens_state_dict, widen_factor,
-                            widen_optimizer_state, widen_state_dict)
+                                      fresh_policy_head_norms, policy_head_norms, set_on_every_copy)
+from ai.models.grow import (MACRO_START_BIAS, POLICY_OUT, SPLIT, check_widenable, grow_macro_optimizer_state,
+                            grow_macro_state_dict, grow_tokens_optimizer_state, grow_tokens_state_dict, net_prefixes,
+                            widen_factors, widen_optimizer_state, widen_state_dict)
 from ai.models.hyperspherical import SphereTrunk, register_sphere_projection
-from ai.models.ladder_net import LadderNet, create_ladder_net
+from ai.models.ladder_net import (VALUE_TEMP_PREFIXES, LadderNet, create_ladder_net, has_value_temp_inputs,
+                                  value_temp_play)
+from ai.models.token_transformer import TokenTransformer
 from ai.models.mup import (base_shapes_for, combine_lr_mults, mup_lr_mults, policy_head_lr_mults,
                            zero_output_layers)
 from ai.rewards.region_reward import RegionTargetedReward
+from ai.rewards.take_reward import TakeTargetedReward
 from ai.rewards.reward_calculator import ZeroSumTerminalReward, ShapedZeroSumReward, UsefulActionsReward, VPPotentialShaping, EndingTargetedReward
 from bindings.ts_env import (OBS_LAYOUT_NAME, TsVectorizedEnv, check_obs_width,
                              model_obs_features)
 from ai.training.active_search import ActiveSearch, gate_metrics
+from ai.training.feature_branch import (LAST_PLAY, RELATIVE_EFFECTS, branch_resume_blob_, grow_last_play_blob_,
+                                        grow_last_play_module, permute_module_)
 from ai.training.searched_opponent import SearchedOpponent
 from ai.training.rollout_buffer import RolloutBuffer
+from ai.training.temperature_pairs import make_explore_windows, parse_temperature_pairs
 from ai.training.run_name import is_run_name
 from ai.training.schedule import WeightEMA, scheduled_lr, warmup_factor
 from ai.training.training_rng import preserves_training_rng
@@ -61,6 +67,8 @@ from tools.lib.data_root import checkpoints_dir
 from tools.lib.openings import (FORCED_OPENINGS_US, FORCED_OPENINGS_USSR, HUMAN_OPENING_MIX, OPENINGS,
                                 play_scripted_setup)
 from tools.lib.player_agent import load_checkpoint_into
+from tools.lib.side_nets import side_only_of
+from tools.lib.learner_rules import RuleTracker
 from tools.tournament import run_massive_tournament
 from ai.eval.blunders import measure_blunders_batched
 from ai.eval.decisive_probe import measure_decisive_batched
@@ -68,6 +76,7 @@ from ai.eval.position_diagnostics import format_report, profile_self_play_batche
 from ai.models.ladder_net import create_ladder_net
 from ai.models.coldwar_net_v2 import create_coldwar_net_mlp
 from ai.training.opponent_pool import OpponentPool, load_pool
+from ai.training import opponent_games
 from ai.training.rollout_buffer import setup_phase_slot
 from bindings.action_encoder import ActionEncoder
 
@@ -90,6 +99,9 @@ TB_TAGS: Dict[str, str] = {
     "iteration": "progress/iteration",
     "steps_per_sec": "progress/steps_per_sec",
     "steps_per_sec_avg": "progress/steps_per_sec_avg",
+    "rollout_time": "progress/rollout_seconds",
+    "update_time": "progress/update_seconds",
+    "rollout_store_time": "progress/rollout_store_seconds",
 
     # --- internal: the optimiser's own view. Nothing here says whether the agent plays well,
     # only whether the update is sane and the critic is learning. -------------------------
@@ -103,6 +115,17 @@ TB_TAGS: Dict[str, str] = {
     "explained_variance": "internal/explained_variance",
     "adv_std": "internal/adv_std",
     "adv_std_raw": "internal/adv_std_raw",
+    # With an opponent only: the learner's own rows in each seat (nash_pg.train_step, RolloutBuffer.diagnostics).
+    "clip_frac_us": "internal/clip_frac_us",
+    "clip_frac_ussr": "internal/clip_frac_ussr",
+    "adv_filter_kept_frac_us": "internal/adv_filter_kept_frac_us",
+    "adv_filter_kept_frac_ussr": "internal/adv_filter_kept_frac_ussr",
+    "adv_filter_kept_absadv_us": "internal/adv_filter_kept_absadv_us",
+    "adv_filter_kept_absadv_ussr": "internal/adv_filter_kept_absadv_ussr",
+    "kl_div_us": "internal/kl_div_us",
+    "kl_div_ussr": "internal/kl_div_ussr",
+    "explained_variance_us": "internal/explained_variance_us",
+    "explained_variance_ussr": "internal/explained_variance_ussr",
 
     # --- critic discrimination: does the value head still separate winners from losers? -----
     # Kept out of internal/ because these say something about the agent, not the optimiser:
@@ -116,9 +139,14 @@ TB_TAGS: Dict[str, str] = {
 
     # --- opponent pool: is it actually growing, and does it still span the run? ------------
     "opp_pool_size": "opponent/pool_size",
-    "opp_win_rate_mean": "opponent/win_rate_mean",
-    "opp_win_rate_min": "opponent/win_rate_min",
-    "opp_win_rate_max": "opponent/win_rate_max",
+    # The LEARNER's score against each pool member (wins + draws/2), over the whole run, smoothed toward 0.5 by a
+    # Beta(--opponent-pfsp-prior) prior, then the mean / min / max over members -- not the opponent's win rate, not a
+    # recent window, and blind to the games T-17 cannot attribute (a game that starts and ends inside one rollout).
+    # The learner's recent results, per seat, are vs_opponent/* (ai/training/opponent_games.py). Charted under names
+    # that say so since 2026-11-26 (were opponent/win_rate_*); the JSONL keys are unchanged.
+    "opp_win_rate_mean": "opponent/learner_score_whole_run_mean",
+    "opp_win_rate_min": "opponent/learner_score_whole_run_min",
+    "opp_win_rate_max": "opponent/learner_score_whole_run_max",
     "opp_games_recorded": "opponent/games_recorded",
     "opp_pfsp_entropy": "opponent/pfsp_entropy",
     "opp_pfsp_max_prob": "opponent/pfsp_max_prob",
@@ -154,6 +182,7 @@ TB_TAGS: Dict[str, str] = {
     "ending_frac_defcon1": "endgame/ending_defcon1",
     "ending_frac_defcon1_self": "endgame/ending_defcon1_self",
     "ending_frac_defcon1_provoked": "endgame/ending_defcon1_provoked",
+    "ending_frac_defcon1_headline": "endgame/ending_defcon1_headline",
 
     # --- strategy: is it playing the board well? Measured off probe games at snapshots, not
     # off the training rollouts, and none of it has a human counterpart yet.
@@ -402,6 +431,8 @@ def _tb_tag(key: str) -> str:
     """
     if key in TB_TAGS:
         return TB_TAGS[key]
+    if key.startswith(opponent_games.PREFIX):
+        return opponent_games.tb_tag(key[len(opponent_games.PREFIX):])
     if key.startswith("eval_win_rate_"):
         return "eval/win_rate_vs_" + key[len("eval_win_rate_"):]
     # Per-start-turn variants, derived rather than enumerated: they exist only under mid-game
@@ -478,6 +509,15 @@ class TensorBoardLogger:
             if suffix and key.endswith(suffix):
                 writer = self.side_writers.get(run_dir)
                 if writer is not None:
+                    return writer, key[: -len(suffix)], suffix
+        if key.startswith(opponent_games.PREFIX):
+            # The learner's games against an opponent, per learner seat: one sibling run per seat beside the pooled
+            # line, opened on first use so a run without an opponent has no such directories.
+            for _seat, suffix, run_dir in opponent_games.SEATS:
+                if key.endswith(suffix):
+                    writer = self.side_writers.get(run_dir)
+                    if writer is None:
+                        writer = self.side_writers[run_dir] = self._open(run_dir)
                     return writer, key[: -len(suffix)], suffix
         return self.writer, key, ""
 
@@ -636,7 +676,8 @@ def _episode_group_stats(episodes: List[Dict[str, Any]], suffix: str,
     # database records the outcome without the cause, so the combined figure is the only one it
     # can be compared against -- see ai/itsc_reference.py.
     stats[f"ending_frac_defcon1{suffix}"] = (
-        stats[f"ending_frac_defcon1_self{suffix}"] + stats[f"ending_frac_defcon1_provoked{suffix}"])
+        stats[f"ending_frac_defcon1_self{suffix}"] + stats[f"ending_frac_defcon1_provoked{suffix}"]
+        + stats[f"ending_frac_defcon1_headline{suffix}"])
     return stats
 
 
@@ -1372,6 +1413,52 @@ def record_start_steps(metadata_path: str, steps: int) -> None:
         json.dump(meta, f, indent=2)
 
 
+#: The metadata fields that define a learning-rate schedule: a continuation leg whose fields all match its
+#: predecessor's is the same schedule, still counting from where that one started.
+_LR_SCHEDULE_FIELDS: Final = ("lr", "lr_schedule", "lr_schedule_every", "lr_schedule_values", "lr_schedule_span",
+                              "lr_min")
+
+
+def resolve_lr_schedule_start(given: Optional[int], resume_steps: int, legs: Sequence[Dict[str, Any]],
+                              in_place: bool) -> int:
+    """The step the learning-rate schedule counts from (P28 step 2).
+
+    An explicit --lr-schedule-start wins. A new run or a branch counts from its own start, so a schedule
+    switched on at a resume point leaves the steps already trained as they were. An unchanged continuation
+    in place (`legs`: the run's metadata legs, this one last) carries on with the schedule the previous leg
+    ran: restarting it at each leg ran a step schedule's first rate again (R8 continued at 165M ran 3e-4 at
+    230M, not 3e-5). The previous leg's start is its recorded resolution, or its explicit start, or -- a leg
+    written before resolutions were recorded, which restarted the schedule where it began -- the step it
+    started from; so continuing such a run keeps the rate it was training at, never jumps.
+    """
+    if given is not None:
+        return int(given)
+    if not in_place or len(legs) < 2:
+        return int(resume_steps)
+    current, previous = legs[-1], legs[-2]
+    if any(previous.get(k) != current.get(k) for k in _LR_SCHEDULE_FIELDS):
+        return int(resume_steps)
+    for key in ("lr_schedule_start_resolved", "lr_schedule_start"):
+        if previous.get(key) is not None:
+            return int(previous[key])
+    return int(previous.get("start_steps", 0) or 0)
+
+
+def record_lr_schedule_start(metadata_path: str, start: int) -> None:
+    """Note the step this leg's learning-rate schedule counts from, once resolved, so a later
+    continuation keeps it and launch_flags.py can show it."""
+    try:
+        with open(metadata_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return
+    meta["lr_schedule_start_resolved"] = int(start)
+    if meta.get("legs"):
+        meta["legs"][-1]["lr_schedule_start_resolved"] = int(start)
+    with open(metadata_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+
 def locate_pool_members(saved_pool: Dict[str, Any],
                         run_snapshots: Dict[int, str]) -> Tuple[List[int], List[str]]:
     """The recorded pool members whose weights can still be found: (steps, paths), in order.
@@ -1471,6 +1558,124 @@ def seed_changes(blob: Dict[str, Any], path: str, seeds: Dict[str, Optional[int]
     return out
 
 
+def check_side_only(side_only: Optional[str], model: nn.Module, opponent_lock_side: Optional[str],
+                    opponent_frac: float, update_learner_rows_only: bool) -> None:
+    """A resume state holding one side's network of a --ladder-side-nets run (tools/scripts/extract_side_net.py; owner,
+    2026-11-26: a seat-locked run trains that side's network alone, the other not even built) plays that seat only:
+    locked to it (--opponent-lock-side), every game against the fixed opponent (--opponent-frac 1.0), and the update on
+    its own rows (--update-learner-rows-only) -- the opponent's rows are the other side's positions, which this network
+    must never be fitted on."""
+    if side_only is None:
+        return
+    if side_only not in ("us", "ussr"):
+        raise ValueError(f"the resume state's side_only is {side_only!r}; expected 'us' or 'ussr'")
+    if is_side_split(model):
+        raise ValueError(f"the resume state is the {side_only} network alone; build the model without "
+                         "--ladder-side-nets / --ladder-side-heads")
+    problems = [p for p, bad in (
+        (f"--opponent-lock-side {side_only}", str(opponent_lock_side) != side_only),
+        ("--opponent-frac 1.0", float(opponent_frac) != 1.0),
+        ("--update-learner-rows-only", not update_learner_rows_only)) if bad]
+    if problems:
+        raise ValueError(f"the resume state is the {side_only} network of a --ladder-side-nets run alone, which plays "
+                         f"that seat only; it needs {', '.join(problems)}")
+
+
+#: --opponent-seat's names and seat codes.
+SEAT_CODES: Dict[str, int] = {"us": 1, "ussr": -1}
+
+
+def check_critic_prior(opponent_per_game: bool, opponent_frac: float, afterstate_value_coef: float,
+                       predeal_value_coef: float, per_player_gae: bool, same_perspective_bootstrap: bool,
+                       value_selfplay_only: bool, value_learner_only: bool) -> None:
+    """--critic-prior-window's refusals (NashPGTrainer adds --side-independent-update's: it needs
+    --update-learner-rows-only)."""
+    # Audit T-5 (owner, 2026-11-22). The prior shifts the stored win values of pool games (and the value loss's
+    # current ones) by the opponent's prior; every mechanism below reads or trains the raw, unshifted critic
+    # against those shifted targets, or treats pool games another way. The afterstate and pre-deal critics are
+    # shifted alike since 2026-11-28 (owner: "when playing against exploiters, don't forget to add prior to
+    # critic"): their rows' values, the exact roll averages and the last-moment bootstraps at rollout time and
+    # their predictions in the value loss take their game's prior with the sign of their side -- on the
+    # per-player chain, the path built and tested for it (NashPGTrainer, `_prior_rows_for`).
+    if not opponent_per_game:
+        raise ValueError("--critic-prior-window needs --opponent-per-game: the prior is per opponent, so a game "
+                         "must have one")
+    if float(opponent_frac) <= 0.0:
+        raise ValueError("--critic-prior-window needs an opponent pool (--opponent-frac > 0): the prior is the pool "
+                         "opponent's, so without one it shifts nothing (and a learned gain has no pool to read)")
+    _cp_clash = [n for n, on in (
+        ("--afterstate-value-coef without --per-player-gae (the prior on its rows is built for the per-player "
+         "chain only)", float(afterstate_value_coef) > 0.0 and not per_player_gae),
+        ("--predeal-value-coef without --per-player-gae (the prior on its rows is built for the per-player "
+         "chain only)", float(predeal_value_coef) > 0.0 and not per_player_gae),
+        ("--same-perspective-bootstrap (its V(s_t+1, p_t) is never shifted)", bool(same_perspective_bootstrap)),
+        ("--value-selfplay-only (an alternative treatment of pool games)", bool(value_selfplay_only)),
+        ("--value-learner-only (an alternative treatment of pool games)", bool(value_learner_only)),
+    ) if on]
+    if _cp_clash:
+        raise ValueError(f"--critic-prior-window cannot be combined with {'; '.join(_cp_clash)}")
+
+
+def fixed_member_seats(opponent_checkpoints: Sequence[str], opponent_seat: Optional[str],
+                       opponent_lock_side: Optional[str], opponent_frac: float, opponent_self_pool: bool,
+                       league_dirs: Optional[Sequence[str]], seat_balance: bool,
+                       opponent_fixed_env_sides: bool) -> Optional[List[int]]:
+    """The seat each fixed --opponent-checkpoints member plays, or None where the pool does not seat them.
+
+    --opponent-seat us|ussr (owner, 2026-11-27, the absorption arm): every fixed member plays that seat only and the
+    learner the other in each of its games, one member a whole game (--opponent-per-game). The pool is the fixed
+    members alone: no learner snapshot joins it (--opponent-self-pool refused) and no league. A member that is one side's
+    network of a --ladder-side-nets run trained alone (tools/scripts/extract_side_net.py; `side_only_of`) must be seated
+    in that side -- with --opponent-seat, or a learner locked to the other side --, never left to play both seats."""
+    seats: Optional[List[int]] = None
+    if opponent_seat is not None:
+        if opponent_seat not in SEAT_CODES:
+            raise ValueError(f"--opponent-seat is 'us' or 'ussr', got {opponent_seat!r}")
+        problems = [p for p, bad in (
+            ("needs --opponent-checkpoints (the members it seats)", not opponent_checkpoints),
+            ("needs --opponent-frac > 0", float(opponent_frac) <= 0.0),
+            ("refuses --opponent-self-pool (a learner snapshot would join the pool and play both seats)",
+             bool(opponent_self_pool)),
+            ("refuses --league-dirs", bool(league_dirs)),
+            ("refuses --opponent-lock-side (the member's seat decides the learner's)", opponent_lock_side is not None),
+            ("refuses --seat-balance (it draws the learner's seat)", bool(seat_balance)),
+            ("refuses --opponent-fixed-env-sides (it fixes the learner's seat per env)", bool(opponent_fixed_env_sides)),
+        ) if bad]
+        if problems:
+            raise ValueError("--opponent-seat " + "; ".join(problems))
+        seats = [SEAT_CODES[opponent_seat]] * len(opponent_checkpoints)
+    member_seat = (SEAT_CODES[opponent_seat] if opponent_seat is not None
+                   else -SEAT_CODES[opponent_lock_side] if opponent_lock_side in SEAT_CODES else None)
+    for path in (opponent_checkpoints or []) if float(opponent_frac) > 0.0 else []:
+        side = side_only_of(path)
+        if side is not None and (member_seat is None or SEAT_CODES[side] != member_seat):
+            where = "both seats" if member_seat is None else ("the US seat" if member_seat == 1 else "the USSR seat")
+            raise ValueError(f"opponent {path} is the {side} network of a --ladder-side-nets run trained alone, and "
+                             f"this pool would play it in {where}; seat it with --opponent-seat {side}")
+    return seats
+
+
+def resolve_side_independent_update(given: Optional[bool], side_nets: bool, resume_file: Optional[str]) -> bool:
+    """--side-independent-update as a launch takes it: as given (--side-independent-update / --no-...); else, resuming,
+    what the resume state recorded (False for a state written before the option: such a run keeps its pooled update);
+    else on for a new --ladder-side-nets (A39) run and off for any other (owner, 2026-11-26)."""
+    if given is not None:
+        return bool(given)
+    if resume_file is not None:
+        blob = torch.load(resume_file, map_location="cpu", weights_only=False)
+        return bool(blob.get("side_independent_update", False))
+    return bool(side_nets)
+
+
+def tagged_resume_due(tag_from: int, total_env_steps: int, grid: int) -> bool:
+    """A step-tagged resume file is due when the steps have crossed a multiple of `grid` since `tag_from` (the last
+    tagged file, or this leg's start): the files then sit at the first snapshot at or past each grid step -- e.g. with
+    an 80M grid and 10M snapshots at 16,000,024,576 for the 16,000M step -- instead of drifting by the interval."""
+    if grid <= 0:
+        return False
+    return total_env_steps // grid > tag_from // grid
+
+
 def save_resume_state(path: str, model: nn.Module, trainer: Any, iteration: int,
                       total_env_steps: int, elapsed_seconds: float,
                       seed: Optional[int] = None, ema: Any = None,
@@ -1527,8 +1732,13 @@ def save_resume_state(path: str, model: nn.Module, trainer: Any, iteration: int,
         "adv_std_ema": float(getattr(getattr(trainer, "buffer", None), "adv_std_ema", 0.0)),
         "adv_std_ema_steps": float(getattr(getattr(trainer, "buffer", None), "adv_std_ema_steps", 0.0)),
         "ent_coef_seat": (dict(trainer.ent_coef_seat) if hasattr(trainer, "ent_coef_seat") else None),
+        # A single-side network taken out of a --ladder-side-nets state (tools/scripts/extract_side_net.py): the seat it
+        # is ("us" / "ussr"), carried so every continuation keeps playing it seat-locked; None otherwise.
+        "side_only": getattr(trainer, "side_only", None),
         # --setup-entropy-floor's adaptive coefficient.
         "setup_ent_coef": float(getattr(trainer, "setup_ent_coef", 0.0)),
+        # --side-independent-update, so a resume that does not name it keeps the run's own update (owner, 2026-11-26).
+        "side_independent_update": bool(getattr(trainer, "side_independent_update", False)),
         # --ema-weights: the average, beside the live weights it averages. None without the flag.
         "ema_state_dict": None if ema is None else ema.state_dict(),
         # P36's gated active search: when its gate opened and the checks so far.
@@ -1543,8 +1753,10 @@ def save_resume_state(path: str, model: nn.Module, trainer: Any, iteration: int,
 
 #: Training-only heads that a resumed branch may add to a state written without them: each reads the
 #: trunk and is used only by its own loss, so forward() -- policy and value -- is unchanged by adding it.
-ADDABLE_HEADS: Tuple[str, ...] = ("card_aux_head.", "aux_own_head.", "aux_vp_head.",
+_ADDABLE: Tuple[str, ...] = ("card_aux_head.", "aux_own_head.", "aux_vp_head.",
                                  "opp_legal_head.",
+                                 # P59's opponent heads (the next card, the hand): training-only, zero last layers
+                                 "opp_card_head.", "opp_hand_head.",
                                  # zero-initialised, so the policy starts exactly as the saved one
                                  "branch_head_net.", "play_mode_head_net.",
                                  # Cell A's region attention: a zero output projection, registered last
@@ -1556,6 +1768,9 @@ ADDABLE_HEADS: Tuple[str, ...] = ("card_aux_head.", "aux_own_head.", "aux_vp_hea
                                  # --ladder-logit-cap: a constant, no weights; the greedy move is
                                  # unchanged and the sampled policy moves by the cap alone
                                  "logit_cap")
+#: ... and the same heads in a side-split network's USSR copy (--ladder-side-heads / --ladder-side-nets), added with
+#: their originals. The copies themselves are never addable: a shared state resumed into a side-split network refuses.
+ADDABLE_HEADS: Tuple[str, ...] = _ADDABLE + tuple(f"{c}.{p}" for c in SIDE_COPIES for p in _ADDABLE)
 
 
 def _load_allowing_added_heads(module: nn.Module, state: Dict[str, Any],
@@ -1571,6 +1786,30 @@ def _load_allowing_added_heads(module: nn.Module, state: Dict[str, Any],
     return list(missing)
 
 
+def steps_to_host(optimizer: torch.optim.Optimizer) -> int:
+    """Put each parameter's Adam `step` back on the host, where a fresh optimizer keeps it, unless its group is fused or
+    capturable (which keep it on the device); returns how many moved.
+
+    A resume state is loaded with map_location set to the training device, and torch's load_state_dict keeps `step`
+    wherever it arrived. On the device, the default (foreach) Adam reads each step with `.item()` -- two host syncs
+    per parameter per optimiser step: 192 a step and 3,072 an update on A48, every resumed run since resumes began
+    (the trainer profile, 2026-12-11). The step's value is the same float either way, so the update is unchanged bit
+    for bit (tests/training/test_optimizer_steps_host.py)."""
+    moved = 0
+    for group in optimizer.param_groups:
+        if group.get("fused") or group.get("capturable"):
+            continue
+        for p in group["params"]:
+            st = optimizer.state.get(p)
+            if st is None:
+                continue
+            step = st.get("step")
+            if isinstance(step, torch.Tensor) and step.device.type != "cpu":
+                st["step"] = step.to("cpu")
+                moved += 1
+    return moved
+
+
 def _load_optimizer_state(optimizer: torch.optim.Optimizer, saved: Dict[str, Any]) -> None:
     """Load a saved optimizer state, mapping its groups onto this optimizer's when the layouts differ (a run branched
     with per-group rates, P39 arms 4/5, from a single-group state or back): the per-parameter moments carry over."""
@@ -1578,6 +1817,7 @@ def _load_optimizer_state(optimizer: torch.optim.Optimizer, saved: Dict[str, Any
     same = len(now) == len(saved["param_groups"]) and all(
         len(a["params"]) == len(b["params"]) for a, b in zip(now, saved["param_groups"]))
     optimizer.load_state_dict(saved if same else regroup_optimizer_state(saved, optimizer))
+    steps_to_host(optimizer)
     # The moments come from the state, the hyperparameters from this launch. torch's load_state_dict restores each
     # group's saved lr, weight decay, betas and eps, and with a constant schedule nothing set them again, so a branch
     # resumed with a new --lr (or --weight-decay, --adam-beta2, --adam-eps) silently trained at the parent's values.
@@ -1618,17 +1858,43 @@ def _optimizer_state_with_added(model: nn.Module, added: Sequence[str], saved: D
     return out
 
 
+def addable_feature_bits() -> int:
+    """The feature bits a trained network may be branched into: the rule bits (--resume-add-rules) and the zero-width
+    observation bits of ADDABLE_OBS_FEATURES (--resume-add-features)."""
+    return sum(OBS_FEATURE_BITS[n] for n in RULE_FEATURES + ADDABLE_OBS_FEATURES)
+
+
 def add_rule_bits_to(net: nn.Module, bits: int) -> None:
-    """Make `net` play the rule bits `bits` as well as its own (P43 --resume-add-rules): its recorded feature set,
-    which model_obs_features reads and the runner seats. Refuses a bit that has width -- that would change what the
-    network reads."""
-    if bits & ~sum(OBS_FEATURE_BITS[n] for n in RULE_FEATURES):
-        raise ValueError(f"only rule bits can be added to a trained network, not {bits:#x}")
-    new = int(getattr(net, "obs_feature_bits", 0) or 0) | int(bits)
-    object.__setattr__(net, "obs_feature_bits", new)   # a plain int attribute, not a parameter or module
-    buf = getattr(net, "obs_features", None)
-    if isinstance(buf, torch.Tensor):
-        buf.fill_(new)
+    """Make `net` play the rule bits `bits` as well as its own (P43 --resume-add-rules), or read the zero-width
+    observation bits of ADDABLE_OBS_FEATURES (--resume-add-features): its recorded feature set, which
+    model_obs_features reads and the runner seats. Refuses a bit that has width -- that would change what the
+    network reads; last_play, which has, is added by rebuilding the network (`add_feature_bits`)."""
+    if bits & LAST_PLAY:
+        raise ValueError("last_play has width: a network is given it by add_feature_bits, which rebuilds it wider")
+    if bits & ~addable_feature_bits():
+        raise ValueError(f"only rule bits and {', '.join(ADDABLE_OBS_FEATURES)} can be added to a trained network, "
+                         f"not {bits:#x}")
+    had = int(getattr(net, "obs_feature_bits", 0) or 0)
+    if bits & RELATIVE_EFFECTS and not had & RELATIVE_EFFECTS:
+        permute_module_(net)          # its USSR network computes what it did on the relative view
+    new = had | int(bits)
+    # The network and every network inside it (a --ladder-side-nets network's USSR copy records its own set).
+    for m in [net] + [m for m in net.modules() if m is not net and hasattr(m, "obs_feature_bits")]:
+        object.__setattr__(m, "obs_feature_bits", new)   # a plain int attribute, not a parameter or module
+        buf = getattr(m, "obs_features", None)
+        if isinstance(buf, torch.Tensor):
+            buf.fill_(new)
+
+
+def add_feature_bits(net: nn.Module, bits: int) -> nn.Module:
+    """`net` given the feature bits `bits` (--resume-add-rules / --resume-add-features): in place for the bits of no
+    width (`add_rule_bits_to`), and for last_play as a wider copy whose new input columns are zero, so it plays what it
+    did (feature_branch.grow_last_play_module). Returns the network to use."""
+    if bits & ~LAST_PLAY:
+        add_rule_bits_to(net, bits & ~LAST_PLAY)
+    if bits & LAST_PLAY:
+        return grow_last_play_module(net, bits)
+    return net
 
 
 def check_state_obs_features(model: nn.Module, state_dict: Mapping[str, Any], source: str) -> None:
@@ -1648,8 +1914,11 @@ def check_state_obs_features(model: nn.Module, state_dict: Mapping[str, Any], so
         raise ValueError(f"{source} reads observation features {saved:#x} ({names}); the model was built "
                          f"for {built:#x} ({', '.join(_obs_feature_names(built)) or 'none'}). Pass "
                          f"--obs-features {' '.join(_obs_feature_names(saved))} to train it on its own view"
-                         f" (the default is headline_reveal opp_event_gated, E8.1's; an E8 run is"
-                         f" headline_reveal alone; the flag with no names is none)")
+                         f" (the default is headline_reveal opp_event_gated uncapped_deficit honest_context"
+                         f" relative_effects coup_loss_slot, since 2026-12-09; a run from 2026-11-26 to"
+                         f" then is the same without coup_loss_slot, an earlier E9 or E8.1 run headline_reveal"
+                         f" opp_event_gated, an E8 run headline_reveal alone; the flag with no names is none). To"
+                         f" branch a state into a view bit it lacks, pass --resume-add-features with its name")
 
 
 def reset_policy_head(model: nn.Module, optimizer: torch.optim.Optimizer, seed: int = 0) -> List[str]:
@@ -1662,9 +1931,10 @@ def reset_policy_head(model: nn.Module, optimizer: torch.optim.Optimizer, seed: 
         torch.manual_seed(int(seed))
         fresh = create_like(model)
     done: List[str] = []
-    for top in POLICY_HEAD_MODULES + (HEAD_NORMS,):
-        mod, new = getattr(model, top, None), getattr(fresh, top, None)
-        if not (isinstance(mod, nn.Module) and isinstance(new, nn.Module)):
+    for top in [pre + t for pre in copy_prefixes(model) for t in POLICY_HEAD_MODULES + (HEAD_NORMS,)]:
+        try:                                   # every side copy's heads too (ai/models/head_registry.py)
+            mod, new = model.get_submodule(top), fresh.get_submodule(top)
+        except AttributeError:
             continue
         with torch.no_grad():
             for p, q in zip(mod.parameters(), new.parameters()):
@@ -1699,23 +1969,49 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
     A state written before the seed was recorded has none, and an explicit seed then wins --
     honouring the flag is less surprising than silently ignoring it.
     """
+    if is_side_split(model) and (grow_tokens or grow_sphere or grow_macro):
+        # The growers rewrite the shared network's keys by name; a side-split network's USSR copy would be left as
+        # saved or refused key by key. Refused here, whole, rather than grown half-way. --resume-widen widens every
+        # copy (ai/models/grow.py, 2026-12-14).
+        raise ValueError("--resume-grow-tokens / --resume-grow-sphere / growing into the macro view are not defined "
+                         "for a side-split network (--ladder-side-heads / --ladder-side-nets)")
     blob = torch.load(path, map_location=trainer.device, weights_only=False)
     if add_rules:
-        # --resume-add-rules: the branch plays rule bits its weights were not trained with. A rule bit has no
-        # width and changes nothing the network reads, only the rule its seat plays, so the bits are added to
-        # the recorded set of the network, pi_ref and any average (the restored pool's members get them where
+        # --resume-add-rules / --resume-add-features: the branch plays rule bits, or reads zero-width observation
+        # bits, its weights were not trained with. None has width, so the weights load as saved; the bits are added
+        # to the recorded set of the network, pi_ref and any average (the restored pool's members get them where
         # they are loaded).
+        if add_rules & ~addable_feature_bits():
+            raise ValueError(f"only rule bits and {', '.join(ADDABLE_OBS_FEATURES)} can be added on resume, "
+                             f"not {add_rules:#x}")
         for key in ("model_state_dict", "reference_state_dict", "ema_state_dict"):
             sd = blob.get(key)
             if sd is None or "obs_features" not in sd:
                 continue
             had = int(sd["obs_features"])
             if had & add_rules:
-                raise ValueError(f"--resume-add-rules: the resume state's {key} already plays "
+                raise ValueError(f"--resume-add-rules/--resume-add-features: the resume state's {key} already has "
                                  f"{', '.join(_obs_feature_names(had & add_rules))}")
             sd["obs_features"] = torch.tensor(had | add_rules, dtype=torch.int64)
-        print(f"[resume add rules] {', '.join(_obs_feature_names(add_rules))}: added to the network, pi_ref and "
-              f"the pool; the weights are unchanged", flush=True)
+            if "ussr_net.obs_features" in sd:          # a --ladder-side-nets network's USSR copy records its own
+                sd["ussr_net.obs_features"] = torch.tensor(had | add_rules, dtype=torch.int64)
+        if add_rules & RELATIVE_EFFECTS:
+            # The effect bits move between slots for a USSR observer: its network's input columns move with them, and
+            # the Adam moments with those (ai/training/feature_branch.py), so the branch computes what it did.
+            _keys = branch_resume_blob_(blob)
+            print(f"[resume add features] relative_effects: {', '.join(_keys) or 'no USSR network'} permuted "
+                  f"(network, pi_ref, Adam moments): the same function wherever the information is the same", flush=True)
+        if add_rules & LAST_PLAY:
+            # P59: the block's 176 floats reach the network through new input columns -- each country row's two
+            # slots in the board projection and the per-country head, eight in the global projection -- which start
+            # at zero in the network, pi_ref, any average and the Adam moments: the same function at step 0.
+            _keys = grow_last_play_blob_(blob, model.state_dict())
+            print(f"[resume add features] last_play: {', '.join(_keys)} widened by zero columns (network, pi_ref, "
+                  f"Adam moments): the same function at step 0", flush=True)
+        print(f"[resume add features] {', '.join(_obs_feature_names(add_rules))}: added to the network, pi_ref and "
+              f"the pool; the weights are unchanged"
+              f"{' but for the permutation and widening above' if add_rules & (RELATIVE_EFFECTS | LAST_PLAY) else ''}",
+              flush=True)
     check_state_obs_features(model, blob["model_state_dict"], f"the resume state {path}")
     if not fresh_optimizer:
         # Audit T-14: every transform below and the load assume the state indexes the parameters in model order.
@@ -1723,25 +2019,45 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
             blob["optimizer_state_dict"], blob.get("optimizer_param_names"), blob["model_state_dict"],
             [n for n, _ in model.named_parameters()])
     if widen:
-        # --resume-widen: the model's grouped projections are k times wider than the state's. The
-        # network and pi_ref are widened without changing their function, Adam's moments with them
-        # (ai/models/grow.py); the same perturbation seed widens both alike.
+        # --resume-widen: the model's grouped projections are k_p times, and/or its fusion trunk k_h times, wider than
+        # the state's. The network, pi_ref, any --ema-weights average and --head-l2-init-coef's theta_0 are widened
+        # without changing their function, every side's network alike, and Adam's moments with them
+        # (ai/models/grow.py); the split's draws come from the launch's seed and each tensor's name, so the network
+        # and an identical pi_ref widen identically.
         saved_sd = blob["model_state_dict"]
-        k = widen_factor(saved_sd, model.state_dict())
-        if k == 1:
-            raise ValueError("--resume-widen: the model's projections are no wider than the resume state's")
-        if blob.get("ema_state_dict") is not None:
-            raise ValueError("--resume-widen does not widen an --ema-weights average")
-        p = int(saved_sd["lad_board.0.weight"].shape[0])
+        k_p, k_h = widen_factors(saved_sd, model.state_dict())
+        if k_p == 1 and k_h == 1:
+            raise ValueError("--resume-widen: the model's projections and fusion trunk are no wider than the resume "
+                             "state's")
+        check_widenable(model.state_dict(), k_p, k_h)
+        dims = {pre: (int(saved_sd[f"{pre}lad_board.0.weight"].shape[0]),
+                      int(saved_sd[f"{pre}fusion_in.0.weight"].shape[0])) for pre in net_prefixes(saved_sd)}
+        split_seed = int(seed or 0)
+        stats: Dict[str, int] = {}
         # The saved state indexes the parameters it has: a sphere trunk grown in the same resume is not among them.
         names = [n for n, _ in model.named_parameters() if not (grow_sphere and n.startswith("sphere."))]
-        blob["model_state_dict"] = widen_state_dict(saved_sd, k, generator=torch.Generator().manual_seed(int(seed or 0)))
-        blob["reference_state_dict"] = widen_state_dict(blob["reference_state_dict"], k,
-                                                        generator=torch.Generator().manual_seed(int(seed or 0)))
+        widened = []
+        for key in ("model_state_dict", "reference_state_dict", "ema_state_dict"):
+            if blob.get(key) is not None:
+                blob[key] = widen_state_dict(blob[key], k_p, k_h, seed=split_seed, stats=stats)
+                widened.append({"model_state_dict": "network", "reference_state_dict": "pi_ref",
+                                "ema_state_dict": "EMA average"}[key])
+        if blob.get("head_init_state"):
+            blob["head_init_state"] = widen_state_dict(blob["head_init_state"], k_p, k_h, seed=split_seed, dims=dims,
+                                                       stats=stats)
+            widened.append("head-L2 theta_0")
         if not fresh_optimizer:          # fix verification V-3: a fresh optimiser takes none of the saved state
-            blob["optimizer_state_dict"] = widen_optimizer_state(blob["optimizer_state_dict"], names, p, k)
-        print(f"[resume widen] grouped projections {p} -> {p * k}: each unit copied {k}x, the fusion layer "
-              f"reading each copy at 1/{k}; the network computes what it did", flush=True)
+            blob["optimizer_state_dict"] = widen_optimizer_state(blob["optimizer_state_dict"], names, saved_sd, k_p,
+                                                                 k_h)
+            widened.append("Adam moments")
+        p, h = dims[""]
+        sides = f" in each of {len(dims)} side networks" if len(dims) > 1 else ""
+        print(f"[resume widen] grouped projections {p} -> {p * k_p}, fusion trunk {h} -> {h * k_h}{sides} "
+              f"({', '.join(widened)}): each unit copied with its incoming weights, every reader splitting the old "
+              f"outgoing weight asymmetrically across the copies (relative {SPLIT:g}, seed {split_seed}), the shares "
+              f"summing to it exactly; the network computes what it did"
+              + (f" -- {stats['inexact']} element(s) not exactly split in float32" if stats.get("inexact") else ""),
+              flush=True)
     if grow_tokens:
         # --resume-grow-tokens: the model has token layers the state lacks. The network and pi_ref
         # are grown with zero weights where the fusion layer and the per-entity heads read the new
@@ -1796,7 +2112,21 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
               f"until-control rows start at bias {MACRO_START_BIAS:g} and the macro head at zero, so every base logit "
               f"is unchanged",
               flush=True)
-    _grown = ("sphere.",) if grow_sphere else ()
+    _grown: Tuple[str, ...] = ("sphere.",) if grow_sphere else ()
+    if "value_temp.win" in blob["model_state_dict"] and not has_value_temp_inputs(model):
+        raise ValueError(f"{path}: its value heads read a temperature pair (P64); continue it with --temperature-pairs "
+                         "or --explore-windows")
+    if has_value_temp_inputs(model) and "value_temp.win" not in blob["model_state_dict"]:
+        # P64 (--temperature-pairs on a state written without them): the value heads' temperature inputs are grown onto
+        # the network and pi_ref with zero weights -- every logit and value at (1, 1) exactly what it was, and the
+        # inputs' columns starting with fresh Adam moments; every other moment restored.
+        if blob.get("ema_state_dict") is not None:
+            raise ValueError("--temperature-pairs / --explore-windows: growing the value heads' temperature inputs "
+                             "does not grow an --ema-weights average")
+        _grown = _grown + VALUE_TEMP_PREFIXES
+        print("[resume temperature inputs] the win and VP heads gain two inputs, (1 - own temperature, 1 - the "
+              "opponent's), through zero weights (network and pi_ref; --ladder-side-nets' USSR network its own): the "
+              "same logits and values at (1, 1)", flush=True)
     added = _load_allowing_added_heads(model, blob["model_state_dict"], _grown)
     if added:
         # A branch that adds a training-only head (e.g. --aux-card-events) to a state written
@@ -1902,6 +2232,8 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
         "env_game_rng_state": None if "seed_env" in changes else blob.get("env_game_rng_state"),
         # The opponent pool's draw was reseeded by --seed-pool, not restored from the state.
         "pool_reseeded": "seed_pool" in changes,
+        # "us" / "ussr" for one side's network taken out of a --ladder-side-nets state (extract_side_net.py).
+        "side_only": blob.get("side_only"),
     }
 
 
@@ -1909,14 +2241,27 @@ def load_resume_state(path: str, model: nn.Module, trainer: Any,
 #: a rule bit (ENG-9): no width, the rule the network's seat plays. So are `canonical_first` / `canonical_last`
 #: (P43): every placement run placed in non-decreasing country rank, most important first or last, one action
 #: sequence per board (at most one of the two).
-OBS_FEATURE_BITS: Dict[str, int] = {"ops_budget": 1 << 1, "headline_reveal": 1 << 2,
-                                    "opp_event_gated": 1 << 3, "canonical_first": 1 << 4,
-                                    "canonical_last": 1 << 5, "canonical_learned": 1 << 6,
-                                    "placement_legal": 1 << 7, "placement_order": 1 << 8}
+#: leaky_stop (2026-12-15) is the OFF switch of the engine's gate on global 86 (engine/AGENTS.md section 30): never a
+#: default, named only to reproduce the view every network before then read.
+#: The bit of each feature a network can be trained with, read from the engine (ts.OBS_FEATURE_<NAME>) rather than
+#: kept as a second copy of engine/include/ts/game_state.hpp's numbers. own_event_gated is a rule bit a person
+#: plays and no network does, and always_ask_discard is retired (2026-12-14: every seat is asked), so neither has a
+#: training name.
+OBS_FEATURE_BITS: Dict[str, int] = {
+    name: int(getattr(ts, f"OBS_FEATURE_{name.upper()}"))
+    for name in ("ops_budget", "headline_reveal", "opp_event_gated", "canonical_first", "canonical_last",
+                 "canonical_learned", "placement_legal", "placement_order", "uncapped_deficit", "honest_context",
+                 "relative_effects", "last_play", "own_known", "coup_loss_slot", "leaky_stop")}
 #: A new network's set when `--obs-features` is not given: headline_reveal since E8 (owner, 2026-10-20),
-#: plus opp_event_gated since 2026-11-06 (E8.1). launch_flags.py compares each run against its own
-#: epoch's default (_EPOCH_DEFAULTS), so earlier runs keep their codes.
-DEFAULT_OBS_FEATURES: List[str] = ["headline_reveal", "opp_event_gated"]
+#: plus opp_event_gated since 2026-11-06 (E8.1), plus three view fixes since 2026-11-26 (owner): uncapped_deficit
+#: (board slots 24-25 without their cap of 10 points), honest_context (the decision-context slots 80-82, 86 and 87 say
+#: what the state says) and relative_effects (the persistent-effect bits in the observer's frame). launch_flags.py
+#: compares each run against its own epoch's default (_EPOCH_DEFAULTS) and the code baseline (_CODE_BASELINE: an A
+#: code names the three, so every earlier run keeps its code). Plus, since 2026-12-09 (owner), coup_loss_slot: board
+#: slot 7 exactly where a coup loses the game as the coup plays it (Nuclear Subs, the Cuban Missile Crisis); an A code
+#: names it too.
+DEFAULT_OBS_FEATURES: List[str] = ["headline_reveal", "opp_event_gated", "uncapped_deficit", "honest_context",
+                                   "relative_effects", "coup_loss_slot"]
 #: The rule bits among them: the engine's minor version (E8.1), reported by launch_flags as `obs_rules`,
 #: outside the A code.
 RULE_FEATURES: List[str] = ["opp_event_gated", "canonical_first", "canonical_last", "canonical_learned"]
@@ -1924,6 +2269,23 @@ RULE_FEATURES: List[str] = ["opp_event_gated", "canonical_first", "canonical_las
 #: game that can be played, so they belong to the run's V code, not to the engine's minor version. launch_flags.py
 #: reports them as `obs_view`, the other rule bits as `obs_rules`.
 VIEW_RULE_FEATURES: List[str] = ["canonical_first", "canonical_last", "canonical_learned"]
+#: Observation bits of no width a trained network can be branched into (--resume-add-features), all 2026-11-26 (owner).
+#: uncapped_deficit and honest_context change some slots' values, which the branch then learns (T1's networks read
+#: slots 24-25 uncapped with their own weights and stop the runaway stacking the cap caused); relative_effects moves
+#: effect bits between slots, and the branch permutes its USSR network's input columns to compute what it did
+#: (ai/training/feature_branch.py).
+#: last_play (P59, owner 2026-11-29) has width: its 176 floats reach the network through new input columns, which a
+#: branch starts at zero (feature_branch.grow_last_play_*), so it too computes what it did at step 0.
+#: own_known (P60, owner 2026-11-30) sets card slot 2 on the reader's own cards whose holder is public; added to a trained
+#: network it reads the new marks through its unchanged weights (the plan is a from-scratch arm).
+#: coup_loss_slot (owner 2026-12-09) rewrites board slot 7 under Nuclear Subs and the Cuban Missile Crisis; added like
+#: own_known, the weights unchanged.
+#: leaky_stop (2026-12-15) is an OFF switch, never a default: since then global 86 (ALLOW_EARLY_STOP) is the decider's
+#: alone and reads 0 in every other view (the afterstate critic's rows, a searcher's leaves); the bit puts back the view
+#: every engine before then wrote, the decider's value in every view. A state branched into it with the weights unchanged
+#: continues exactly as it trained before the change (the control for a resume in the gated view).
+ADDABLE_OBS_FEATURES: List[str] = ["uncapped_deficit", "honest_context", "relative_effects", "last_play", "own_known",
+                                   "coup_loss_slot", "leaky_stop"]
 
 
 def _obs_feature_names(bits: int) -> List[str]:
@@ -1945,7 +2307,7 @@ def train_pipeline(
     seed: Optional[int] = None,
     resume: Optional[str] = None,
     resume_every_snapshot: bool = True,
-    resume_every_steps: int = 40_000_000,
+    resume_every_steps: int = 80_000_000,
     warmup_checkpoint: Optional[str] = None,
     warmup_dataset: Optional[str] = None,
     inject_dataset: Optional[str] = None,
@@ -1956,6 +2318,7 @@ def train_pipeline(
     vp_potential: float = 0.0,
     max_snapshot_opponents: int = 4,
     snapshot_every_steps: int = 10_000_000,
+    snapshot_eval_every_steps: Optional[int] = None,
     pool_every_steps: int = 5_000_000,
     tf32: bool = True,
     eval_opponents: Optional[List[str]] = None,
@@ -2012,6 +2375,7 @@ def train_pipeline(
     opponent_self_pool: bool = False,
     opponent_pool_size: int = 12,
     reset_opponent_pool: bool = False,
+    opponent_seat: Optional[str] = None,
     setup_explore_frac: float = 0.0,
     rollout_temps: Optional[List[float]] = None,
     search_ce_coef: float = 0.0,
@@ -2041,10 +2405,18 @@ def train_pipeline(
     region_loss_share: float = 0.2,
     region_scale_ussr: Optional[float] = None,
     region_control_win: float = 1.0,
+    region_dense_share: Optional[float] = None,
     region_floor: float = -1.0,
     region_cap: float = 2.0,
     region_weight: float = 0.8,
     region_win_bonus: float = 0.2,
+    target_takes: Optional[str] = None,
+    takes_scale: float = 0.0,
+    takes_weight: float = 0.8,
+    takes_win_bonus: float = 0.2,
+    takes_loss_weight: float = 0.2,
+    takes_cap: float = 2.0,
+    learner_rule: Optional[str] = None,
     searched_games_workers: int = 0,
     searched_games_envs: int = 32,
     searched_value_coef: float = 0.0,
@@ -2072,6 +2444,7 @@ def train_pipeline(
     resume_grow_sphere: bool = False,
     resume_grow_tokens: bool = False,
     resume_add_rules: Optional[List[str]] = None,
+    resume_add_features: Optional[List[str]] = None,
     resume_reset_policy_head: bool = False,
     resume_fresh_optimizer: bool = False,
     teacher_checkpoint: Optional[str] = None,
@@ -2123,6 +2496,9 @@ def train_pipeline(
     aux_opp_legality: float = 0.0,
     aux_opp_legality_frac: float = 0.1,
     aux_opp_legality_min_batch: int = 4096,
+    aux_opp_card: float = 0.0,
+    aux_opp_hand: float = 0.0,
+    aux_opp_hand_frac: float = 0.25,
     mode_cf_coef: float = 0.0,
     mode_cf_subsample: int = 16,
     mode_cf_playouts: int = 1,
@@ -2169,6 +2545,19 @@ def train_pipeline(
     head_l2_init_coef: float = 0.0,
     value_selfplay_only: bool = False,
     value_learner_only: bool = False,
+    update_learner_rows_only: bool = False,
+    side_independent_update: Optional[bool] = None,
+    win_value_loss: str = "mse",
+    adv_filter_scope: str = "pooled",
+    rollouts_per_update: int = 1,
+    temperature_pairs: Optional[Sequence[str]] = None,
+    zero_avoid_temp1_only: bool = False,
+    explore_windows: bool = False,
+    explore_temps: Sequence[float] = (0.3, 1.0),
+    explore_shares: Sequence[float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+    explore_headline: str = "t1",
+    policy_temp1_only: bool = False,
+    explore_cut: bool = False,
     opponent_per_game: bool = False,
     critic_prior_window: int = 0,
     critic_prior_turn_weight: Tuple[float, float] = (0.98, 0.46),
@@ -2183,6 +2572,8 @@ def train_pipeline(
     token_compile: bool = False,
     inject_setup_only: bool = False,
     cuda_graphs: bool = True,
+    fast_host_copies: bool = True,
+    overlap_rollout: bool = False,
     start_pool_frac: float = 0.0,
     start_pool_capacity: int = 512,
     start_pool_episodes: int = 600,
@@ -2222,10 +2613,24 @@ def train_pipeline(
     if int(snapshot_every_steps) <= 0:
         raise ValueError(
             f"snapshot_every_steps must be positive, got {snapshot_every_steps}.")
+    if snapshot_eval_every_steps is not None and int(snapshot_eval_every_steps) <= 0:
+        raise ValueError(
+            f"snapshot_eval_every_steps must be positive (or unset: every snapshot), got {snapshot_eval_every_steps}.")
     if merged_influence and macro_influence:
         raise ValueError("--merged-influence and --macro-influence are separate action views; pick one")
     if macro_influence and not (ladder_config and ladder_config.get("macro_influence")):
         raise ValueError("--macro-influence needs --arch ladder built with it (its policy covers the 304 slots)")
+    if target_takes:
+        # Owner, 2026-11-27: a take-battleground exploiter -- one seat, every game against the fixed target, one payoff.
+        _tk = [p for p, bad in (
+            ("--opponent-lock-side us|ussr (the takes are the locked seat's)", opponent_lock_side not in ("us", "ussr")),
+            ("--opponent-frac 1.0 (every game against the fixed target)", float(opponent_frac) != 1.0),
+            ("--reward-scheme terminal (it replaces the terminal scheme's payoff)", reward_scheme != "terminal"),
+            ("no --target-region / --target-endings (one payoff)", bool(target_region or target_endings)),
+            ("no --vp-potential (the shaping wrapper hides the reward's hooks)", bool(vp_potential)),
+            (f"--takes-scale > 0 (got {takes_scale})", not float(takes_scale) > 0.0)) if bad]
+        if _tk:
+            raise ValueError(f"--target-takes {target_takes} needs {'; '.join(_tk)}")
     if vp_potential and (target_region or target_endings):
         # Audit T-12: VPPotentialShaping wraps the calculator, so the isinstance checks the targeted rewards need --
         # RegionTargetedReward.attach (its in-game Event VP record), attach_sides / the seat guard for both-seat
@@ -2253,31 +2658,19 @@ def train_pipeline(
     if per_player_gae:
         # Fix verification V-5 (owner, 2026-11-22): checked again by NashPGTrainer, here before anything is built.
         check_per_player_gae(afterstate_value_coef, afterstate_frac, gamma)
-        if reward_scheme != "terminal" or vp_potential or target_region:
-            raise ValueError("--per-player-gae needs a terminal-only reward (--reward-scheme terminal, no --vp-potential "
-                             "or --target-region): the side not to move at a rollout's end bootstraps from its own last "
-                             "afterstate moment, and the intermediate rewards after it would be counted twice")
+        if reward_scheme != "terminal" or vp_potential:
+            # --target-region is accepted (P57, owner 2026-11-27): under --per-player-gae it pays the learner's seat
+            # alone (per_side), and the pass takes each side's rewards on its own chain.
+            raise ValueError("--per-player-gae needs a terminal-only reward (--reward-scheme terminal, no --vp-potential) "
+                             "or a per-side one (--target-region): the side not to move at a rollout's end bootstraps "
+                             "from its own last afterstate moment, and a zero-sum reward's intermediate rewards after it "
+                             "would be counted twice")
     if critic_prior_window > 0:
-        # Audit T-5 (owner, 2026-11-22). The prior shifts the stored win values of pool games (and the value loss's
-        # current ones) by the opponent's prior; every mechanism below reads or trains the raw, unshifted critic
-        # against those shifted targets, or treats pool games another way.
-        if not opponent_per_game:
-            raise ValueError("--critic-prior-window needs --opponent-per-game: the prior is per opponent, so a game "
-                             "must have one")
-        if float(opponent_frac) <= 0.0:
-            raise ValueError("--critic-prior-window needs an opponent pool (--opponent-frac > 0): the prior is the pool "
-                             "opponent's, so without one it shifts nothing (and a learned gain has no pool to read)")
-        _cp_clash = [n for n, on in (
-            ("--afterstate-value-coef (its rows are read and trained unshifted against shifted returns)",
-             float(afterstate_value_coef) > 0.0),
-            ("--predeal-value-coef (its rows are trained unshifted against shifted returns)",
-             float(predeal_value_coef) > 0.0),
-            ("--same-perspective-bootstrap (its V(s_t+1, p_t) is never shifted)", bool(same_perspective_bootstrap)),
-            ("--value-selfplay-only (an alternative treatment of pool games)", bool(value_selfplay_only)),
-            ("--value-learner-only (an alternative treatment of pool games)", bool(value_learner_only)),
-        ) if on]
-        if _cp_clash:
-            raise ValueError(f"--critic-prior-window cannot be combined with {'; '.join(_cp_clash)}")
+        check_critic_prior(opponent_per_game=bool(opponent_per_game), opponent_frac=float(opponent_frac),
+                           afterstate_value_coef=float(afterstate_value_coef),
+                           predeal_value_coef=float(predeal_value_coef), per_player_gae=bool(per_player_gae),
+                           same_perspective_bootstrap=bool(same_perspective_bootstrap),
+                           value_selfplay_only=bool(value_selfplay_only), value_learner_only=bool(value_learner_only))
     if ladder_config and ladder_config.get("head_center") and merged_influence:
         raise ValueError(
             "--ladder-head-center removes the common shift of the country logits, which is "
@@ -2287,6 +2680,39 @@ def train_pipeline(
     if setup_block_lambda and block_lambda not in ("off", "setup"):
         raise ValueError(f"--setup-block-lambda is --block-lambda setup; it conflicts with "
                          f"--block-lambda {block_lambda}.")
+    if int(rollouts_per_update) < 1:
+        raise ValueError(f"--rollouts-per-update must be >= 1, got {rollouts_per_update}")
+    # P64: games at pairs of temperatures; the value heads read the pair (built into the network below).
+    _temp_pairs = parse_temperature_pairs(temperature_pairs)
+    if _temp_pairs is not None and arch != "ladder":
+        raise ValueError("--temperature-pairs gives the value heads temperature inputs: --arch ladder only")
+    # P64 3c: exploring windows -- each turn's explorer, the critic told who explores this turn (the same head inputs).
+    _explore = (make_explore_windows(explore_temps, explore_shares, explore_headline) if explore_windows else None)
+    if _explore is not None and _temp_pairs is not None:
+        raise ValueError("--explore-windows draws each turn's temperatures; --temperature-pairs each game's: give one")
+    if _explore is not None and arch != "ladder":
+        raise ValueError("--explore-windows gives the value heads temperature inputs: --arch ladder only")
+    if _explore is not None and float(predeal_value_coef) <= 0.0:
+        raise ValueError("--explore-windows redraws each turn's explorer at the turn's pre-deal park: it needs the "
+                         "pre-deal capture (--predeal-value-coef > 0)")
+    _row_temps = _temp_pairs is not None or _explore is not None
+    if explore_cut and _explore is None:
+        raise ValueError("--explore-cut cuts the returns at each turn boundary of --explore-windows and reads the "
+                         "pre-deal value at nobody's inputs: it needs --explore-windows")
+    if explore_cut and not per_player_gae:
+        raise ValueError("--explore-cut is a cut of each side's own chain: it needs --per-player-gae")
+    if zero_avoid_temp1_only and (not _row_temps or zero_avoid_coef <= 0.0):
+        raise ValueError("--zero-avoid-temp1-only restricts the zero-avoiding term to the temperature-1 rows of "
+                         "--temperature-pairs / --explore-windows: it needs one of them and --zero-avoid-coef > 0")
+    if policy_temp1_only and not _row_temps:
+        raise ValueError("--policy-temp1-only keeps the rows sampled at temperature 1: it needs each row's temperature "
+                         "(--explore-windows or --temperature-pairs)")
+    if policy_temp1_only and zero_avoid_coef > 0.0:
+        # The zero-avoiding term is one of the policy terms: recorded as it runs, on the temperature-1 rows.
+        zero_avoid_temp1_only = True
+    if int(rollouts_per_update) > 1 and inject_dataset and inject_every > 0:
+        raise ValueError("--inject-every counts iterations, and with --rollouts-per-update > 1 an iteration is K "
+                         "rollouts: the injection would run K times rarer per game; not defined together")
     if inject_setup_only and not (inject_dataset and inject_every > 0):
         raise ValueError("--inject-setup-only filters --inject-dataset; give it a dataset and "
                          "--inject-every.")
@@ -2299,6 +2725,8 @@ def train_pipeline(
     if league_dirs and opponent_checkpoints:
         raise ValueError("--league-dirs grows the pool from other runs; it is not combined with a "
                          "fixed --opponent-checkpoints pool.")
+    _fixed_seats = fixed_member_seats(opponent_checkpoints or [], opponent_seat, opponent_lock_side, opponent_frac,
+                                      opponent_self_pool, league_dirs, seat_balance, opponent_fixed_env_sides)
     if int(pool_every_steps) <= 0:
         raise ValueError(
             f"pool_every_steps must be positive, got {pool_every_steps}. It sets the rate the "
@@ -2401,6 +2829,16 @@ def train_pipeline(
         if not resume:
             raise ValueError("--resume-add-rules is for a branch: it needs --resume")
         add_rule_bits |= OBS_FEATURE_BITS[_name]
+    # 2026-11-26: --resume-add-features names observation bits (ADDABLE_OBS_FEATURES) the branch reads and its resume
+    # state does not, on the same terms: in --obs-features too, the weights unchanged (last_play, P59: widened by zero
+    # input columns).
+    for _name in resume_add_features or []:
+        if _name not in ADDABLE_OBS_FEATURES:
+            raise ValueError(f"--resume-add-features takes the observation bits a branch can add "
+                             f"({', '.join(ADDABLE_OBS_FEATURES)}), not {_name!r}; rule bits go in --resume-add-rules")
+        if not resume:
+            raise ValueError("--resume-add-features is for a branch: it needs --resume")
+        add_rule_bits |= OBS_FEATURE_BITS[_name]
     # P42: the same record for the macro view. A base lineage continued in it is grown at its resume step
     # (ai/models/grow.py); a macro run resumed keeps its source's switch step.
     macro_from_step = 0
@@ -2420,6 +2858,11 @@ def train_pipeline(
                 grow_macro = True
     if resume_weights and macro_influence:
         raise ValueError("--resume-weights into the macro view is not supported; branch with --resume")
+    # Owner 2026-11-26: a new A39 run updates its two networks as independent models; a resumed run keeps what its
+    # state recorded (off for every state written before the option), whatever the default.
+    side_independent_update = resolve_side_independent_update(
+        side_independent_update, bool(ladder_config and ladder_config.get("side_nets")),
+        resolve_resume(resume) if resume else None)
 
     metadata_path = os.path.join(out_dir, "metadata.json")
     metadata_info = {
@@ -2444,7 +2887,11 @@ def train_pipeline(
                           or aux_vp_coef > 0.0) else {}),
                           **({"card_aux": True} if aux_card_coef > 0.0 else {}),
                           **({"opp_legal_aux": True} if aux_opp_legality > 0.0 else {}),
+                          **({"opp_card_aux": True} if aux_opp_card > 0.0 else {}),
+                          **({"opp_hand_aux": True} if aux_opp_hand > 0.0 else {}),
                           **({"prior_gain": True} if critic_prior_gain == "learned" else {}),
+                          # P64: the value heads' temperature inputs, built from --temperature-pairs / --explore-windows
+                          **({"value_temp_inputs": True} if _row_temps else {}),
                           **({"obs_features": int(obs_features)} if obs_features else {})} if ladder_config else None),
         # Each defaults to `seed`; recorded resolved so a run says which streams it actually used.
         "seed_init": (seed if seed_init is None else int(seed_init)),
@@ -2465,6 +2912,8 @@ def train_pipeline(
         "vp_potential": float(vp_potential),
         "train_steps": int(train_steps),
         "snapshot_every_steps": int(snapshot_every_steps),
+        # None: every snapshot is evaluated (every run before 2026-12-05). Reporting only, like the snapshot interval.
+        "snapshot_eval_every_steps": (None if snapshot_eval_every_steps is None else int(snapshot_eval_every_steps)),
         "pool_every_steps": int(pool_every_steps),
         "tf32": bool(tf32),
         "search_ce_coef": float(search_ce_coef),
@@ -2494,10 +2943,18 @@ def train_pipeline(
         "region_loss_share": float(region_loss_share),
         "region_scale_ussr": region_scale_ussr,
         "region_control_win": float(region_control_win),
+        "region_dense_share": None if region_dense_share is None else float(region_dense_share),
         "region_floor": float(region_floor),
         "region_cap": float(region_cap),
         "region_weight": float(region_weight),
         "region_win_bonus": float(region_win_bonus),
+        "target_takes": target_takes,
+        "takes_scale": float(takes_scale),
+        "takes_weight": float(takes_weight),
+        "takes_win_bonus": float(takes_win_bonus),
+        "takes_loss_weight": float(takes_loss_weight),
+        "takes_cap": float(takes_cap),
+        "learner_rule": learner_rule,
         "searched_games_workers": int(searched_games_workers),
         "searched_games_envs": int(searched_games_envs),
         "searched_value_coef": float(searched_value_coef),
@@ -2526,6 +2983,7 @@ def train_pipeline(
         "resume_grow_sphere": bool(resume_grow_sphere),
         "resume_grow_tokens": bool(resume_grow_tokens),
         "resume_add_rules": list(resume_add_rules or []),
+        "resume_add_features": list(resume_add_features or []),
         "resume_reset_policy_head": bool(resume_reset_policy_head),
         "resume_fresh_optimizer": bool(resume_fresh_optimizer),
         "teacher_checkpoint": teacher_checkpoint,
@@ -2573,6 +3031,8 @@ def train_pipeline(
         # ever receives a gradient; the warm start decides what the run began from; the
         # eval opponents decide whether the in-run trace can rate the arm at all.
         "opponent_lock_side": opponent_lock_side,
+        # The seat every fixed member plays (--opponent-seat; the learner the other in their games); None unseated.
+        **({"opponent_seat": opponent_seat} if opponent_seat is not None else {}),
         "warmup_checkpoint": warmup_checkpoint,
         "eval_opponents": list(eval_opponents or []),
         "ent_coef": entropy_coef,
@@ -2624,6 +3084,9 @@ def train_pipeline(
         "aux_opp_legality": float(aux_opp_legality),
         "aux_opp_legality_frac": float(aux_opp_legality_frac),
         "aux_opp_legality_min_batch": int(aux_opp_legality_min_batch),
+        "aux_opp_card": float(aux_opp_card),
+        "aux_opp_hand": float(aux_opp_hand),
+        "aux_opp_hand_frac": float(aux_opp_hand_frac),
         "mode_cf_coef": float(mode_cf_coef),
         "mode_cf_subsample": int(mode_cf_subsample),
         "mode_cf_playouts": int(mode_cf_playouts),
@@ -2675,6 +3138,34 @@ def train_pipeline(
         "head_l2_init_coef": float(head_l2_init_coef),
         "value_selfplay_only": bool(value_selfplay_only),
         "value_learner_only": bool(value_learner_only),
+        "update_learner_rows_only": bool(update_learner_rows_only),
+        # Recorded only when on: every run before it (and every A8 run) did the pooled update.
+        **({"side_independent_update": True} if side_independent_update else {}),
+        # 2026-11-30: the win head's loss ("mse" every run before; "bce" its cross-entropy on sigmoid(2x)).
+        "win_value_loss": str(win_value_loss),
+        # 2026-11-30: --adv-filter-quantile's threshold over both seats ("pooled", every run before) or each seat's own.
+        "adv_filter_scope": str(adv_filter_scope),
+        # P61 (2026-12-01): rollouts collected before each update (1 every run before).
+        "rollouts_per_update": int(rollouts_per_update),
+        # P64 (2026-12-07): each game's (US, USSR) temperatures and their shares, "us,ussr:share" (None: no pairs, every
+        # run before); the sharp pair is the one the value heads are read at in play.
+        "temperature_pairs": None if _temp_pairs is None else _temp_pairs.canonical(),
+        # P64 (2026-12-08): the zero-avoiding term on the pairs' temperature-1 rows only (False: on every learner row,
+        # the tempered ones too -- R220 and every run before).
+        "zero_avoid_temp1_only": bool(zero_avoid_temp1_only),
+        # P64 3c (2026-12-08): exploring windows -- each turn's explorer (nobody / US / USSR by explore_shares) samples at
+        # explore_temps[1], every other move at explore_temps[0], headline choices per explore_headline (False: none,
+        # every run before; the other three are then inert at their defaults) -- and the policy terms on the rows
+        # sampled at temperature 1 only (False: on every row, every run before; with --zero-avoid-coef it sets
+        # zero_avoid_temp1_only above).
+        "explore_windows": _explore is not None,
+        "explore_temps": [float(x) for x in explore_temps],
+        "explore_shares": [float(x) for x in explore_shares],
+        "explore_headline": str(explore_headline),
+        "policy_temp1_only": bool(policy_temp1_only),
+        # P64 3c part 2 (2026-12-08): every return cut at each turn boundary, continued from the side's pre-deal value at
+        # nobody's inputs (False: no cut, every run before).
+        "explore_cut": bool(explore_cut),
         "opponent_per_game": bool(opponent_per_game),
         "critic_prior_window": int(critic_prior_window),
         "critic_prior_turn_weight": [float(x) for x in critic_prior_turn_weight],
@@ -2688,6 +3179,8 @@ def train_pipeline(
         "block_lambda": str(block_lambda),
         "inject_setup_only": bool(inject_setup_only),
         "cuda_graphs": bool(cuda_graphs),
+        "fast_host_copies": bool(fast_host_copies),
+        "overlap_rollout": bool(overlap_rollout),
         # P28 step 2. lr_schedule_start None means "where this run starts", i.e. the resume point.
         "lr_schedule": str(lr_schedule),
         "lr_schedule_start": None if lr_schedule_start is None else int(lr_schedule_start),
@@ -2760,16 +3253,28 @@ def train_pipeline(
         model = create_ladder_net(dev, categorical_value=categorical_value,
                                   **{**ladder_config, "aux_heads": _aux, "card_aux": aux_card_coef > 0.0,
                                      "opp_legal_aux": aux_opp_legality > 0.0,
+                                     **({"opp_card_aux": True} if aux_opp_card > 0.0 else {}),
+                                     **({"opp_hand_aux": True} if aux_opp_hand > 0.0 else {}),
                                      "prior_gain": critic_prior_gain == "learned",
+                                     **({"value_temp_inputs": True} if _row_temps else {}),
                                      "obs_features": int(obs_features)})
         if token_chunk:
             if not getattr(model, "token_layers", 0):
                 raise ValueError("--ladder-token-chunk needs --ladder-token-layers")
-            setattr(model, "token_chunk", int(token_chunk))
+            set_on_every_copy(model, "token_chunk", int(token_chunk))     # a --ladder-side-nets copy reads its own
         if token_compile:
             if not getattr(model, "token_main", False):
                 raise ValueError("--ladder-token-compile needs --ladder-token-main")
-            setattr(getattr(model, "tok_main"), "compiled", True)
+            for _m in model.modules():
+                if isinstance(_m, TokenTransformer):
+                    _m.compiled = True
+        if is_side_split(model):
+            _shared_n = sum(p.numel() for n, p in model.named_parameters()
+                            if not n.startswith(tuple(f"{c}." for c in SIDE_COPIES)))
+            _ussr_n = sum(p.numel() for p in model.parameters()) - _shared_n
+            print(f"[side split] {'every head' if getattr(model, 'side_heads', False) else 'the whole network'} per side, "
+                  f"routed by I_AM_US (global 61): {_ussr_n:,} parameters in the USSR copy beside {_shared_n:,} "
+                  f"(--ladder-side-{'heads' if getattr(model, 'side_heads', False) else 'nets'})", flush=True)
     elif arch == "mlp":
         model = create_coldwar_net_mlp(dev, categorical_value=categorical_value,
                                        drop_static=drop_static)
@@ -2831,14 +3336,28 @@ def train_pipeline(
                                            win_bonus=float(region_win_bonus), loss_share=float(region_loss_share),
                                            floor=float(region_floor), cap=float(region_cap),
                                            scale_ussr=None if region_scale_ussr is None else float(region_scale_ussr),
-                                           control_win=float(region_control_win))
+                                           control_win=float(region_control_win),
+                                           dense_share=None if region_dense_share is None else float(region_dense_share),
+                                           per_side=bool(per_player_gae))
         _seat = (f"the {opponent_lock_side} seat's" if opponent_lock_side else
                  "the exploiter's (both seats, drawn per game; US / USSR scale "
                  f"{region_scale:g} / {region_scale_ussr})")
         print(f"[reward] region-targeted ({target_region}): x = {_seat} net VP from it (in game "
               f"and final scoring) / {region_scale:g}, clipped to [{region_floor:g}, {region_cap:g}]; a win pays "
               f"{region_win_bonus:g} + {region_weight:g}x, a loss -1 + {region_loss_share * region_weight:g}x, a draw "
-              f"{region_loss_share * region_weight:g}x", flush=True)
+              f"{region_loss_share * region_weight:g}x; {reward_calc.dense_share * region_weight:g} x the change in x "
+              f"paid at each scoring, the rest at the end"
+              + ("; paid to the learner's seat alone, each side's rewards on its own per-player chain (per_side)"
+                 if reward_calc.per_side else ""), flush=True)
+    elif target_takes:
+        reward_calc = TakeTargetedReward({"us": 1, "ussr": -1}[str(opponent_lock_side)], float(takes_scale),
+                                         int(num_envs), weight=float(takes_weight), win_bonus=float(takes_win_bonus),
+                                         loss_weight=float(takes_loss_weight), cap=float(takes_cap),
+                                         target=str(target_takes))
+        print(f"[reward] take-targeted ({target_takes}): x = the {opponent_lock_side} seat's takes (a battleground the "
+              f"opponent held turned to its control by its own step; once per battleground and turn) / "
+              f"{takes_scale:g}, clipped to [0, {takes_cap:g}]; a win pays {takes_win_bonus:g} + {takes_weight:g}x, a "
+              f"loss -1 + {takes_loss_weight:g}x, a draw {takes_loss_weight:g}x (terminal only)", flush=True)
     elif target_endings:
         reward_calc = EndingTargetedReward(list(target_endings), {"us": 1, "ussr": -1}.get(str(opponent_lock_side), 0))
         print(f"[reward] ending-targeted: +1 for the {opponent_lock_side or 'exploiter (both seats, drawn per game)'} seat's wins by {sorted(target_endings)}, "
@@ -3084,6 +3603,9 @@ def train_pipeline(
         aux_opp_legality=aux_opp_legality,
         aux_opp_legality_frac=aux_opp_legality_frac,
         aux_opp_legality_min_batch=aux_opp_legality_min_batch,
+        aux_opp_card=aux_opp_card,
+        aux_opp_hand=aux_opp_hand,
+        aux_opp_hand_frac=aux_opp_hand_frac,
         mode_cf_coef=mode_cf_coef,
         mode_cf_subsample=mode_cf_subsample,
         mode_cf_playouts=mode_cf_playouts,
@@ -3127,6 +3649,10 @@ def train_pipeline(
         head_l2_init_coef=head_l2_init_coef,
         value_selfplay_only=value_selfplay_only,
         value_learner_only=value_learner_only,
+        update_learner_rows_only=update_learner_rows_only,
+        side_independent_update=bool(side_independent_update),
+        win_value_loss=win_value_loss,
+        adv_filter_scope=adv_filter_scope,
         critic_prior=critic_prior_window > 0,
         critic_prior_gain=critic_prior_gain,
         critic_prior_gain_init=critic_prior_gain_init,
@@ -3135,10 +3661,35 @@ def train_pipeline(
         setup_block_lambda=setup_block_lambda,
         block_lambda=block_lambda,
         phase_lock_path=phase_lock,
+        rollouts_per_update=int(rollouts_per_update),
+        temperature_pairs=_temp_pairs,
+        zero_avoid_temp1_only=bool(zero_avoid_temp1_only),
+        explore=_explore,
+        policy_temp1_only=bool(policy_temp1_only),
+        explore_cut=bool(explore_cut),
+        overlap_rollout=bool(overlap_rollout),
         cuda_graphs=cuda_graphs,
         device=dev,
     )
+    trainer.fast_host_copies = bool(fast_host_copies)
     trainer.restart_pool = restart_pool
+    if learner_rule:
+        # P58 (owner, 2026-11-29): a rule imposed on the learner as a restriction of its mask (tools/lib/learner_rules.py).
+        # Nothing may force the learner's moves around it: a forced move outside the restricted mask would be stored
+        # with a log-prob the restricted policy never gives.
+        _lr = [n for n, on in (("--force-applicable-events", bool(force_applicable_events)),
+                               ("--seed-scenarios", bool(seed_scenarios)),
+                               ("--active-search-spec", bool(active_search_spec))) if on]
+        if _lr:
+            raise ValueError(f"--learner-rule {learner_rule} does not combine with {', '.join(_lr)}: they force the "
+                             f"learner's moves around the restricted mask")
+        trainer.learner_rule = RuleTracker(int(num_envs), str(learner_rule))
+        print(f"[learner rule] {learner_rule}: at the learner's Ops influence placements of its own action round, a "
+              f"battleground it held at the start of the opponent's last action round, now contested and back within "
+              f"the points left (<= 3), is where the points go (the cheapest; the policy chooses among equals)"
+              + ("; and Ops for influence / a card whose Ops cover it, at its play-mode and card choices"
+                 if learner_rule == "repair_strong" else "")
+              + " -- a mask restriction on every row the learner decides", flush=True)
     if active_search_spec:
         # P36's gated active search: the search CE weight is its own, so no queued searcher may be on.
         if search_ce_coef > 0.0 or search_value_beta > 0.0 or search_rollout_horizon > 0:
@@ -3219,6 +3770,11 @@ def train_pipeline(
             _seed_merged = [checkpoint_merged_influence(p) for p in opponent_checkpoints]
             _seed_macro = [_is_macro(n) for n in _seed_nets]
             _src = f"{len(opponent_checkpoints)} fixed snapshot(s)"
+            if _fixed_seats is not None:
+                # --opponent-seat: each member plays its seat only, the learner the other in all their games.
+                _seed_seats = list(_fixed_seats)
+                _lock = -_fixed_seats[0]
+                _src += f" seated {opponent_seat} (the learner plays {'ussr' if opponent_seat == 'us' else 'us'} in their games)"
         elif not opponent_self_pool:
             # P24: a pool made only of other runs' snapshots -- the main exploiter's, which plays
             # nothing but the main agent's newest. Everything already on disk is marked seen, so
@@ -3313,10 +3869,10 @@ def train_pipeline(
             if _seed_paths:
                 _seed_nets = load_pool(_seed_paths, dev)
                 if add_rule_bits:
-                    # --resume-add-rules: the run's own past selves play the branch's rules too, so the pool keeps
-                    # the learner's exact feature set (a rule bit has no width; the weights are untouched).
-                    for _n in _seed_nets:
-                        add_rule_bits_to(_n, add_rule_bits)
+                    # --resume-add-rules / --resume-add-features: the run's own past selves play the branch's rules
+                    # and read its view too, so the pool keeps the learner's exact feature set (the weights are
+                    # untouched, or for last_play widened by zero columns: each plays what it did).
+                    _seed_nets = [add_feature_bits(_n, add_rule_bits) for _n in _seed_nets]
                 # Each member keeps the action view it was trained in (P23): E4-era snapshots of
                 # a lineage continued as E4.1 go on being shown E4 masks.
                 _seed_merged = [checkpoint_merged_influence(p) for p in _seed_paths]
@@ -3348,7 +3904,9 @@ def train_pipeline(
                           "is deliberate; otherwise check that the resume path names a run "
                           "directory that holds snapshot_<n>steps.pt files.", flush=True)
         # A fixed opponent trained under other rule bits (e.g. an E8 network against an E8.1 learner) keeps
-        # its own rules in its seat; OpponentPool refuses any difference in observation bits.
+        # its own rules in its seat. One that reads other observation bits (2026-11-28: J1 / B6, 0x4 / 0xc, against
+        # R185's 0x380c) is observed in its own set only under --per-player-gae --update-learner-rows-only, where no
+        # learner target reads a value at its rows; OpponentPool refuses it otherwise.
         _opp_features: Optional[int] = None
         if opponent_checkpoints and not opponent_self_pool:
             _fs = {model_obs_features(n) for n in _seed_nets}
@@ -3379,16 +3937,32 @@ def train_pipeline(
             prior_turn_weight=(float(critic_prior_turn_weight[0]), float(critic_prior_turn_weight[1])),
             eviction=str(opponent_pool_eviction),
             opponent_obs_features=_opp_features,
+            opponent_own_view=bool(per_player_gae and update_learner_rows_only),
         )
         if _opp_features is not None:
-            trainer.env.set_obs_features(*trainer.opponent_pool.seat_features())
-            print(f"[opponent pool] the fixed opponent's seat plays its own rule bits: features "
-                  f"{_opp_features:#x} against the learner's {trainer.obs_features:#x}", flush=True)
+            trainer.seat_env(*trainer.opponent_pool.seat_features())
+            _own = trainer.opponent_pool.observation_bits_differ
+            print(f"[opponent pool] the fixed opponent's seat plays its own rule bits"
+                  f"{' and is observed in its own observation bits' if _own else ''}: features "
+                  f"{_opp_features:#x} against the learner's {trainer.obs_features:#x}"
+                  + (f" (observation bits {_own:#x} differ; each seat's rows are built in its own set)" if _own else ""),
+                  flush=True)
         if any(_seed_merged) or any(_seed_macro) or merged_influence or macro_influence:
             print(f"[opponent pool] action views (P23 / P42): learner "
                   f"{'E4.1' if merged_influence else 'macro' if macro_influence else 'E4'}, members "
                   f"{sum(_seed_merged)} E4.1 / {sum(_seed_macro)} macro / "
                   f"{len(_seed_merged) - sum(_seed_merged) - sum(_seed_macro)} E4", flush=True)
+        if opponent_checkpoints and not opponent_self_pool:
+            # The fixed members' files, recorded so a resume of this run finds the same members and keeps their
+            # critic-prior table (OpponentPool.restore_prior; 2026-11-28).
+            trainer.opponent_pool.paths = [os.path.abspath(q) for q in opponent_checkpoints]
+            if critic_prior_window > 0 and resume:
+                _pb = torch.load(resolve_resume(resume), map_location="cpu", weights_only=False).get("opponent_pool")
+                _restored = _pb is not None and trainer.opponent_pool.restore_prior(_pb)
+                _how_prior = ("restored from the resume state" if _restored else
+                              "not in the resume state for these members: every member starts at 50%")
+                print(f"[critic prior] the running scores per member and seat, and self-play's: {_how_prior}",
+                      flush=True)
         if opponent_self_pool and not opponent_checkpoints and _saved_pool:
             trainer.opponent_pool.load_state_dict(_saved_pool, _seed_steps, _seed_paths)
         elif _seed_groups is not None:
@@ -3404,11 +3978,17 @@ def train_pipeline(
                   "deliberately.", flush=True)
         print(f"[opponent pool] {_src}, frac={opponent_frac}, capacity={opponent_pool_size}, "
               f"self-growing={bool(opponent_self_pool)}, learner side="
-              f"{opponent_lock_side or 'alternating'}, "
+              f"{opponent_lock_side or ({1: 'us', -1: 'ussr'}[_lock] if _lock is not None else 'alternating')}, "
               f"draw={'PFSP-' + opponent_pfsp_weighting if opponent_pfsp else 'uniform'}"
               + (f" (uniform floor {opponent_pfsp_uniform_mix})" if opponent_pfsp else "")
               + (f", eviction={opponent_pool_eviction}" if opponent_pool_eviction != "spread" else "")
               + (f", seat-balance=on (max frac {seat_balance_max_frac})" if seat_balance else ""))
+        if _fixed_seats is not None:
+            _pool = trainer.opponent_pool
+            for _k, (_oid, _path) in enumerate(zip(_pool.ids, opponent_checkpoints or [])):
+                print(f"[opponent pool] member m{_oid}: {_path} seat={opponent_seat} "
+                      f"(features {model_obs_features(_pool.nets[_k]):#x}, the learner's {trainer.obs_features:#x})",
+                      flush=True)
         if league_dirs:
             print(f"[league] dirs={', '.join(league_dirs)}, capacity={league_pool_size}, "
                   f"share of draws={'by size' if league_frac is None else league_frac}", flush=True)
@@ -3429,6 +4009,12 @@ def train_pipeline(
             raise ValueError("a both-seat exploiter (no --opponent-lock-side) needs --adv-norm-learner-only: both seats "
                              "against a frozen opponent collapse without it")
         reward_calc.attach_sides(lambda: trainer.opponent_pool.learner_side)
+    if isinstance(reward_calc, TakeTargetedReward):
+        # Seat-locked: the pool's learner seat is checked against the lock at every step.
+        _take_pool = trainer.opponent_pool
+        if _take_pool is None:
+            raise ValueError("--target-takes needs the fixed opponent (--opponent-frac 1.0 --opponent-checkpoints)")
+        reward_calc.attach_sides(lambda: _take_pool.learner_side)
     if searched_opponent_spec:
         # P40 Arm S. Its block of envs sits after the pool's mixed ones, and nothing else may move
         # those games or reassign them: forced plays, the active search, seat balancing (which
@@ -3459,7 +4045,11 @@ def train_pipeline(
               f"elsewhere; envs {int(trainer.searched_opp.envs[0])}-{int(trainer.searched_opp.envs[-1])} of "
               f"{num_envs} (share {searched_opponent_share:g}); games held until {searched_opponent_batch} wait "
               f"or one has waited {searched_opponent_max_wait} steps", flush=True)
-    if per_seat_adv_norm:
+    if side_independent_update:
+        print("[side-independent update] the two side networks as independent models: advantages normalised per "
+              "seat, every loss a mean over its own side's rows, gradients clipped per network "
+              "(--side-independent-update)", flush=True)
+    elif per_seat_adv_norm:
         print("[advantages] normalised per seat (--per-seat-adv-norm)", flush=True)
     if adv_norm_learner_only:
         print("[advantages] mean and spread from the learner's own transitions "
@@ -3504,6 +4094,19 @@ def train_pipeline(
         print(f"[zero-avoiding] coef {zero_avoid_coef:g} on KL(uniform || pi) over the legal moves, "
               f"{'the learner' + chr(39) + 's rows' if zero_avoid_scope == 'all' else 'only the learner' + chr(39) + 's setup placements'} "
               f"(--zero-avoid-coef / --zero-avoid-scope, P41)", flush=True)
+        if zero_avoid_temp1_only:
+            print("[zero-avoiding] on the rows sampled at temperature 1 only, its mean over them (each side's); rows "
+                  "sampled below 1 carry no term (--zero-avoid-temp1-only, P64)", flush=True)
+    if explore_cut:
+        print("[explore cut] every return cut at each turn boundary that does not end the game (the step its pre-deal "
+              "park is filed at) and continued from each side's pre-deal win / VP value at nobody's inputs, whatever "
+              "the next turn's draw: the win and VP returns, the node chain and the afterstate / pre-deal targets "
+              "(--explore-cut, P64 3c)", flush=True)
+    if policy_temp1_only:
+        print("[policy rows] the PPO surrogate, the KL to pi_ref, the --target-kl stop's measurement, the zero-avoiding "
+              "term and the entropy bonus on the rows sampled at temperature 1 only, each a mean over each side's own "
+              "such rows; the advantages normalised over them; the critic on every row (--policy-temp1-only, P64 3c)",
+              flush=True)
     if logit_gap_coef > 0.0:
         print(f"[logit gap] coef {logit_gap_coef:g} on legal logits more than {logit_gap:g} below the "
               f"top (--logit-gap-coef / --logit-gap)", flush=True)
@@ -3555,8 +4158,16 @@ def train_pipeline(
     # The denominators of the head-norm trajectory logged every iteration (P38), from a fresh network of the
     # model's shape; the caller's random stream is untouched.
     fresh_head_norms: Dict[str, float] = (fresh_policy_head_norms(model) if isinstance(model, ColdWarNetV2) else {})
-    eval_every_steps = int(snapshot_every_steps)
-    next_eval_steps = eval_every_steps
+    snap_every_steps = int(snapshot_every_steps)
+    next_snap_steps = snap_every_steps
+    # --snapshot-eval-every-steps: the snapshot evaluation (the probe suite and the matches against the eval opponents)
+    # runs at the first snapshot at or past each multiple of this many steps, and only there; everything else a
+    # snapshot does (the file, resume_state.pt, the tagged resume states, the start pool) keeps the snapshot interval.
+    # The evaluated model joins the eval-opponent list, so with a coarser grid the recent snapshots each evaluation
+    # faces are the previous evaluations' (--eval-max-snapshot-opponents of them, one eval interval apart). Unset:
+    # every snapshot is evaluated, exactly as before the flag (2026-12-05).
+    snap_eval_every: Optional[int] = None if snapshot_eval_every_steps is None else int(snapshot_eval_every_steps)
+    next_snap_eval_steps = snap_eval_every or 0
     # The pool grows on its own schedule (5M, as it always has), not the snapshot's: snapshots
     # moved to 10M on 2026-09-24 because evaluating one costs ~17% of a run's wall time at 5M
     # (research/log/P26_quick_screen.md), and tying the pool to them would have halved its growth
@@ -3567,6 +4178,8 @@ def train_pipeline(
     next_pool_steps = pool_every
     next_league_scan = 0
     it = 0
+    #: The learner's smoothed results against the opponent (vs_opp_win_rate_ema*), from the first iteration that has one.
+    vs_opp_smoother: Optional[opponent_games.ResultSmoother] = None
 
     injector = None
     if inject_dataset and inject_every > 0:
@@ -3580,7 +4193,9 @@ def train_pipeline(
 
     print("=" * 80, flush=True)
     print(f"STARTING GENERIC TRAINING PIPELINE ({train_steps:,} steps, "
-          f"snapshot every {eval_every_steps:,} steps, pool member every {pool_every:,})",
+          f"snapshot every {snap_every_steps:,} steps"
+          + (f", evaluated every {snap_eval_every:,}" if snap_eval_every is not None else "")
+          + f", pool member every {pool_every:,})",
           flush=True)
     num_baselines = len(opponents)
     budget_desc = f"{train_steps:,} steps"
@@ -3620,16 +4235,28 @@ def train_pipeline(
                 env.set_game_rng_state(state["env_game_rng_state"])
             else:
                 env.reseed_games([int(env_base_seed), int(state["total_env_steps"])])
+        check_side_only(state.get("side_only"), model, opponent_lock_side, opponent_frac, update_learner_rows_only)
+        trainer.side_only = state.get("side_only")
         it = state["iteration"]
         resumed_elapsed = state["elapsed_seconds"]
         # Rewind the clock so elapsed keeps counting from where the run stopped rather than from
         # zero. Nothing is scheduled on it any more -- it is reporting and ETA only.
         t_start -= resumed_elapsed
         # Snapshots are due by step count, and those steps already happened.
-        next_eval_steps = ((state["total_env_steps"] // eval_every_steps) + 1) * eval_every_steps
+        next_snap_steps = ((state["total_env_steps"] // snap_every_steps) + 1) * snap_every_steps
+        if snap_eval_every is not None:
+            # The evaluation grid likewise: a resume mid-grid next evaluates at the grid's next multiple.
+            next_snap_eval_steps = ((state["total_env_steps"] // snap_eval_every) + 1) * snap_eval_every
         next_pool_steps = ((state["total_env_steps"] // pool_every) + 1) * pool_every
         print(f"Resumed from {src}: {state['total_env_steps']:,} steps, iteration {it}, "
               f"{resumed_elapsed:.0f}s of training already done", flush=True)
+        if not model_obs_features(model) & OBS_FEATURE_BITS["leaky_stop"]:
+            # 2026-12-15 (owner): the engine gates global 86 to the decider's view. A state trained before then read the
+            # decider's value in every view, so where this run reads a non-decider's side its rows now differ there.
+            print("[obs] global 86 (ALLOW_EARLY_STOP) is the decider's alone since 2026-12-15: rows read from a side "
+                  "that is not deciding (the afterstate and pre-deal critic rows, a searcher's leaves) read 0 there, where "
+                  "a state trained before then read the decider's value; --obs-features <the run's set> leaky_stop "
+                  "--resume-add-features leaky_stop continues in that earlier view", flush=True)
         if resume_weights:
             # Continue a run's training state (step count, optimizer, opponent pool, RNG) from other
             # weights of the same architecture -- e.g. RL resumed from a soup, which has no state of its own.
@@ -3640,6 +4267,14 @@ def train_pipeline(
             model.load_state_dict(_sd)
             trainer.reference_net.load_state_dict(_sd)
             print(f"[resume weights] the network and pi_ref start from {resume_weights}", flush=True)
+        if trainer.temp_pairs is not None:
+            # P64: the pair the value heads are read at outside the training rows is this launch's sharp pair (under
+            # --explore-windows nobody's), whatever the restored state recorded.
+            _was = value_temp_play(model)
+            trainer.set_play_pair()
+            if max(abs(a - b) for a, b in zip(_was, trainer.temp_pairs.sharp)) > 1e-6:
+                print(f"[temperature pairs] play pair {_was} in the restored state -> {trainer.temp_pairs.sharp}",
+                      flush=True)
         record_start_steps(metadata_path, int(state["total_env_steps"]))
         if trainer.active_search is not None:
             trainer.active_search.restore(state.get("active_search"), int(state["total_env_steps"]))
@@ -3653,8 +4288,15 @@ def train_pipeline(
     # this run's starting point, and an eval of it costs real time, so both have to see
     # the resumed policy rather than a fresh initialisation.
     # P28 step 2. The schedule counts from where this run starts unless told otherwise, so a
-    # schedule switched on at a resume point leaves the steps already trained as they were.
-    _lr_start = int(trainer.total_env_steps) if lr_schedule_start is None else int(lr_schedule_start)
+    # schedule switched on at a resume point leaves the steps already trained as they were; an
+    # unchanged continuation in place keeps counting from where its schedule began.
+    try:
+        with open(metadata_path, encoding="utf-8") as f:
+            _legs = list(json.load(f).get("legs") or [])
+    except (OSError, ValueError):
+        _legs = []
+    _lr_start = resolve_lr_schedule_start(lr_schedule_start, int(trainer.total_env_steps), _legs, bool(in_place))
+    record_lr_schedule_start(metadata_path, _lr_start)
 
     def _lr_now(steps: int) -> float:
         return scheduled_lr(steps, lr, lr_schedule, start=_lr_start, every=int(lr_schedule_every),
@@ -3797,9 +4439,11 @@ def train_pipeline(
     prev_steps = int(trainer.total_env_steps)
     prev_elapsed = time.time() - t_start - overhead_seconds
 
-    # Step count of the most recent step-tagged resume file, so the interval is
-    # measured from what was actually written rather than from the loop counter.
-    last_tagged_resume: Optional[int] = None
+    # The step-tagged resume files sit on a grid of `resume_every_steps` (owner, 2026-11-27: branches are taken at
+    # multiples of 800M, so a resume state must exist at each grid step): one is written at the first snapshot at or
+    # past each multiple. `tag_from` is the step the grid is counted from -- this leg's start, so a resumed run does not
+    # re-tag the step it resumed at.
+    tag_from: int = int(trainer.total_env_steps)
 
     _refresh_start_pool("initial")
 
@@ -3839,6 +4483,17 @@ def train_pipeline(
             iteration_metrics["inject_loss"] = injector.maybe_step(it)
         total_env_steps = trainer.total_env_steps
         episode_stats = summarize_completed_episodes(iteration_metrics.get("completed_episodes", []))
+        # The learner's games against an opponent (pool, fixed exploit target, searched root), per learner seat:
+        # vs_opp_* (ai/training/opponent_games.py). episode_stats above stays the self-play games alone.
+        vs_opp_stats: Dict[str, float] = {}
+        if trainer.has_opponent:
+            if vs_opp_smoother is None:
+                vs_opp_smoother = opponent_games.ResultSmoother()
+                print("[metrics] the learner's games against the opponent: vs_opp_* in the JSONL, vs_opponent/* in "
+                      "TensorBoard (lines per chart: pooled + learner_us + learner_ussr); endgame/* is self-play "
+                      "games only", flush=True)
+            vs_opp_stats = opponent_games.opponent_iteration_stats(
+                iteration_metrics.get("opponent_episodes", []), vs_opp_smoother, target_endings)
 
         # Log training step metrics
         step_metrics: Dict[str, Any] = {
@@ -3851,9 +4506,17 @@ def train_pipeline(
             # throughput is looking at. The lifetime figure is kept beside it, named for what it is.
             "steps_per_sec": int((total_env_steps - prev_steps) / max(1e-6, elapsed - prev_elapsed)),
             "steps_per_sec_avg": int(total_env_steps / max(1.0, elapsed)),
+            # Where an iteration's time goes (P61): its rollouts' (stepping the games and the rollout forwards), its
+            # update's, and under --rollouts-per-update > 1 the store's (the extra rows' targets, copies to the host).
+            **{_tk: float(iteration_metrics[_tk]) for _tk in ("rollout_time", "update_time", "rollout_store_time")
+               if _tk in iteration_metrics},
             "loss": iteration_metrics["loss"],
             "policy_loss": iteration_metrics["policy_loss"],
             "value_loss": iteration_metrics["val_loss"],
+            # Under --win-value-loss bce value_loss is the cross-entropy; this is the win value's squared error on the
+            # same rows, the number value_loss is under mse.
+            **({"win_value_mse": float(iteration_metrics["win_value_mse"])}
+               if "win_value_mse" in iteration_metrics else {}),
             # P33's pre-deal critic: its value loss on the turn-end park rows, and how many it had.
             **({"predeal_value_loss": float(iteration_metrics["predeal_value_loss"]),
                 "predeal_rows": int(iteration_metrics["predeal_rows"])}
@@ -3895,7 +4558,9 @@ def train_pipeline(
             # P48b: the restart pool's (restart/...) by prefix as well.
             if (_ok.startswith("opp_") or _ok.startswith("prior_") or _ok.startswith("restart/")
                     or _ok.startswith("afterstate") or _ok.startswith("setup_random")
-                    or _ok.startswith("region/")) \
+                    or _ok.startswith("region/") or _ok.startswith("takes/")
+                    or _ok.startswith("side_rewards/") or _ok.startswith("rule/") or _ok.startswith("tpair/")
+                    or _ok.startswith("explore_")) \
                     and isinstance(_ov, (int, float)):
                 step_metrics[_ok] = float(_ov)
         # Per-seat learning signal, by name pattern for the same reason: the buffer computed
@@ -3904,6 +4569,19 @@ def train_pipeline(
         # not be answered from any run's log.
         for _sk in ("adv_mean_us", "adv_mean_ussr", "adv_std_us", "adv_std_ussr",
                     "adv_n_us", "adv_n_ussr", "entropy_us", "entropy_ussr",
+                    # P64 --temperature-pairs: the entropy each seat's moves were drawn at, and the update's (2026-12-07)
+                    "entropy_tempered_us", "entropy_tempered_ussr", "entropy_tempered",
+                    # P64 3c --policy-temp1-only: the update's share of rows in the policy terms, their clip fraction
+                    "policy_rows_frac", "clip_frac_policy",
+                    # with an opponent: the learner's rows in each seat (2026-11-26)
+                    "clip_frac_us", "clip_frac_ussr", "kl_div_us", "kl_div_ussr",
+                    # --adv-filter-quantile > 0: each seat's share of learner rows kept, and their mean |A| (2026-11-30)
+                    "adv_filter_kept_frac_us", "adv_filter_kept_frac_ussr",
+                    "adv_filter_kept_absadv_us", "adv_filter_kept_absadv_ussr",
+                    "explained_variance_us", "explained_variance_ussr",
+                    # each seat's learner rows alone, before and after normalisation (2026-11-26, R175)
+                    *(f"adv_learner_{_q}_{_t}" for _q in ("mean", "std", "n", "mean_norm", "std_norm")
+                      for _t in ("us", "ussr")),
                     "wolf_sp_ussr", "wolf_w_us", "wolf_w_ussr",
                     # P25 3j-3l. approx_kl_* is always present; the rest only with their lever.
                     "approx_kl_us", "approx_kl_ussr", "kl_stop_frac_us", "kl_stop_frac_ussr",
@@ -3919,6 +4597,9 @@ def train_pipeline(
                     "forced_openings_moves", "seed_forced_subs", "seed_forced_chernobyl", "seed_forced_cmc_combo",
                     "opp_legal_n", "opp_legal_ready", "opp_legal_pending", "opp_legal_loss",
                     "opp_legal_acc", "opp_legal_copy_acc", "opp_legal_changed_frac",
+                    # P59: the opponent heads (J2 / J3)
+                    "opp_card_choices", "opp_card_targets", "opp_card_loss", "opp_card_acc", "opp_card_rows",
+                    "opp_hand_loss", "opp_hand_prior_loss", "opp_hand_rows",
                     "mode_cf_n", "mode_cf_options", "mode_cf_spread", "mode_cf_taken_beaten_frac",
                     "mode_cf_plies", "mode_cf_seconds", "mode_cf_loss",
                     "tc_queue", "tc_priced", "tc_nested_found", "tc_nested_priced", "tc_narrow",
@@ -3940,7 +4621,14 @@ def train_pipeline(
         for _aux in active_aux_losses:
             step_metrics[_aux] = float(iteration_metrics.get(_aux, 0.0))
 
-        step_metrics.update(episode_stats)
+        if trainer.has_opponent and episode_stats["episodes_completed"] == 0.0:
+            # No self-play game finished (every game of a --opponent-frac 1.0 run): the self-play endgame figures are
+            # placeholders, which read as a 0% win rate. Only the counts are kept.
+            _held = episode_dependent_in(episode_stats)
+            step_metrics.update({k: v for k, v in episode_stats.items() if k not in _held})
+        else:
+            step_metrics.update(episode_stats)
+        step_metrics.update(vs_opp_stats)
         # P38: the policy heads' weight norms over a fresh head's of the same shape, every iteration -- P37a's
         # plasticity signature (20-50x at the A13+R48 plateau), as a trajectory instead of a probe.
         for _hn, _hv in policy_head_norms(model).items():
@@ -4000,13 +4688,18 @@ def train_pipeline(
             print(
                 f"[{_progress_label(elapsed, total_env_steps)}] It {it:4d} | Steps: {total_env_steps:,} ({step_metrics['steps_per_sec']:,} st/s) | "
                 f"Loss: {step_metrics['loss']:.3f} | KL: {step_metrics['kl_div']:.4f} | Ent: {step_metrics['entropy']:.3f} | Clip: {step_metrics['clip_frac']*100:.1f}% | "
-                f"EV: {step_metrics['explained_variance']:+.3f} | Turn: {step_metrics['mean_turn']:.1f} "
-                f"| Ply: {step_metrics['mean_ply']:.0f}/154",
+                f"EV: {step_metrics['explained_variance']:+.3f} | Turn: {step_metrics.get('mean_turn', 0.0):.1f} "
+                f"| Ply: {step_metrics.get('mean_ply', 0.0):.0f}/154"
+                + (f" | vs opp: win {step_metrics['vs_opp_win_rate_ema']:.3f} (smoothed)"
+                   if "vs_opp_win_rate_ema" in step_metrics else ""),
                 flush=True,
             )
 
         # Snapshot Evaluation
-        due = total_env_steps >= next_eval_steps
+        due = total_env_steps >= next_snap_steps
+        # The snapshot evaluation: at every snapshot, or under --snapshot-eval-every-steps at the first snapshot at or
+        # past each multiple of it.
+        eval_due = due and (snap_eval_every is None or total_env_steps >= next_snap_eval_steps)
         snap_path = ""
         t_eval0 = time.time()
         if due:
@@ -4065,29 +4758,31 @@ def train_pipeline(
             # resume files become 80% of the directory. Branch points are wanted every tens of
             # millions of steps; snapshots are wanted far more often than that, because they
             # are what tournaments and probes read.
-            if resume_every_snapshot and (
-                    last_tagged_resume is None
-                    or total_env_steps - last_tagged_resume >= resume_every_steps):
+            if resume_every_snapshot and tagged_resume_due(tag_from, total_env_steps, resume_every_steps):
                 save_resume_state(
                     os.path.join(out_dir, RESUME_AT_STEPS.format(steps=total_env_steps)),
                     model, trainer, it, total_env_steps, elapsed, seed=seed, ema=ema, seeds=_launch_seeds)
-                last_tagged_resume = total_env_steps
-            decisive = evaluate_and_log_snapshot(
-                model=rated,
-                merged_influence=merged_influence,
-                macro_influence=macro_influence,
-                forced_opening=forced_opening,
-                opponents=opponents,
-                elapsed_seconds=int(elapsed),
-                out_dir=out_dir,
-                report_path=report_path,
-                games_per_side=eval_games_per_side,
-                device=dev,
-                add_to_opponents_after=True,
-                arch=arch,
-                num_baselines=num_baselines,
-                max_snapshot_opponents=max_snapshot_opponents,
-            )
+                tag_from = total_env_steps
+            decisive: Dict[str, float] = {}
+            if eval_due:
+                decisive = evaluate_and_log_snapshot(
+                    model=rated,
+                    merged_influence=merged_influence,
+                    macro_influence=macro_influence,
+                    forced_opening=forced_opening,
+                    opponents=opponents,
+                    elapsed_seconds=int(elapsed),
+                    out_dir=out_dir,
+                    report_path=report_path,
+                    games_per_side=eval_games_per_side,
+                    device=dev,
+                    add_to_opponents_after=True,
+                    arch=arch,
+                    num_baselines=num_baselines,
+                    max_snapshot_opponents=max_snapshot_opponents,
+                )
+                if snap_eval_every is not None:
+                    next_snap_eval_steps = ((total_env_steps // snap_eval_every) + 1) * snap_eval_every
             pool_metrics = _refresh_start_pool(f"@{int(elapsed)}s")
             if pool_metrics:
                 decisive = {**(decisive or {}), **pool_metrics}
@@ -4096,7 +4791,7 @@ def train_pipeline(
                     f.write(json.dumps({"iteration": it, "elapsed_seconds": int(elapsed), **decisive}) + "\n")
                 if tb is not None:
                     tb.log_metrics(decisive, total_env_steps)
-            next_eval_steps += eval_every_steps
+            next_snap_steps += snap_every_steps
             overhead_seconds += time.time() - t_eval0
 
     if trainer.active_search is not None and trainer.active_search.pending is not None:

@@ -56,7 +56,7 @@ MAP_MD = os.path.join(_ROOT, "research", "run_name_map.md")
 CODES_MD = os.path.join(_ROOT, "research", "architectures_and_recipes.md")
 
 #: The network: its shape, what it reads and its policy heads. An auxiliary head trained only as a
-#: target (aux_card_events, aux_opp_legality) is recipe: the policy never reads it.
+#: target (aux_card_events, aux_opp_legality, P59's aux_opp_card / aux_opp_hand) is recipe: the policy never reads it.
 ARCH_FLAGS = frozenset({
     "arch", "identity_dim", "drop_static", "categorical_value", "obs_features", "self_transform",
     "graph_layers", "per_entity_heads", "attn_readout",
@@ -71,13 +71,15 @@ VIEW_FLAGS = frozenset({"macro_influence", "obs_view"})
 #: rule bits a network plays (E8.1 = E8 with opp_event_gated, ENG-9).
 BOOKKEEPING = frozenset({
     "mode", "resume", "resume_every_snapshot", "resume_every_steps", "snapshot_every_steps",
-    "train_steps", "eval_max_snapshot_opponents", "eval_opponents", "eval_games_per_side",
+    "snapshot_eval_every_steps", "train_steps", "eval_max_snapshot_opponents", "eval_opponents", "eval_games_per_side",
     "post_tournament", "post_tournament_models", "post_tournament_games", "output_dir",
     "run_name", "description", "device", "tensorboard", "seed", "seed_init", "seed_sampling",
     "seed_env", "seed_pool", "warmup_checkpoint", "warmup_dataset", "distill_dataset",
     "distill_epochs", "distill_lr", "bc_epochs", "curriculum_switch_fraction", "no_cuda_graphs",
+    # the rollout's host copies: the same rows bit for bit, the wall clock only
+    "no_fast_host_copies",
     "merged_influence", "obs_rules", "new_directory", "turn_credit_workers", "search_workers", "resume_widen", "resume_grow_sphere",
-    "resume_grow_tokens", "resume_add_rules",
+    "resume_grow_tokens", "resume_add_rules", "resume_add_features",
     # a value fit's shape change: the network it builds is recorded as ladder_config, the A code's
     "value_arch", "policy_arch",
     # two arms taking turns on one machine: the wall clock, not the training
@@ -120,12 +122,14 @@ _GATED: Tuple[Tuple[str, Any, Tuple[str, ...]], ...] = (
                                "turn_credit_nested_share", "turn_credit_narrow_share", "turn_credit_cap",
                                "turn_credit_steps", "turn_credit_batch", "turn_credit_buffer")),
     ("aux_opp_legality", 0.0, ("aux_opp_legality_frac", "aux_opp_legality_min_batch")),
+    ("aux_opp_hand", 0.0, ("aux_opp_hand_frac",)),
     ("league_dirs", None, ("league_frac", "league_pool_size")),
     ("opponent_pfsp", False, ("opponent_pfsp_weighting", "opponent_pfsp_uniform_mix")),
     ("aux_ownership", 0.0, ()),
     ("ladder_logit_cap", 0.0, ("ladder_logit_cap_grad", "ladder_logit_cap_leak",
                                      "ladder_logit_cap_leak_up")),
     ("logit_gap_coef", 0.0, ("logit_gap",)),
+    ("adv_filter_quantile", 0.0, ("adv_filter_scope",)),
 )
 #: A second switch that keeps a gate open: the searcher also runs for its values alone (P32 T2).
 _GATE_ALSO: Dict[str, Tuple[str, Any]] = {"search_ce_coef": ("search_value_beta", 0.0)}
@@ -282,6 +286,13 @@ def load_runs(root: str) -> List[Run]:
             pdir = os.path.basename(os.path.dirname(os.path.realpath(os.path.join(alias, "metadata.json"))))
         parent = by_dir.get(pdir)
         if parent is None:
+            if not os.path.exists(os.path.join(root, pdir)) and not os.path.exists(src_dir):
+                # The parent run was archived or deleted (owner, 2026-11-26: pre-E9 runs cleared from the tree): this
+                # run is read as a lineage root, its recorded start kept; a parent that exists but is no run is still
+                # an error.
+                print(f"run_codes: {os.path.basename(r.dir)} resumed from {src}, which is no longer on disk -- "
+                      "read as a lineage root", file=sys.stderr)
+                continue
             raise ValueError(f"{r.dir} resumed from {src}, which is not a run directory here")
         r.parent = parent
         m = _RESUME_STEP_RE.search(src_file)
@@ -527,6 +538,9 @@ def write_codes_md(codes: Dict[str, Any], names: Dict[str, RunPath], runs: List[
         "A default that changed at an engine epoch is read as the run's own epoch had it: since E8 a",
         "network reads `headline_reveal` unless its code lists `--obs-features`, so an A code names",
         "the same flags on E7 and E8 and the E letter says which view it reads.",
+        "`--side-independent-update` (owner 2026-11-26: an A39 network's two side networks updated as two independent",
+        "models) is on by default for a new `--ladder-side-nets` run, and read against the pooled update every earlier",
+        "run had: a recipe that lists it trained its sides apart; one that does not, together.",
         "A view (V, owner 2026-11-07) is how mechanically possible observations and actions are represented --",
         "an action view, a canonical placement order -- changing neither the network's shape nor any game that",
         "can be played; V0, no view flag, is the default and is never written in a name.",

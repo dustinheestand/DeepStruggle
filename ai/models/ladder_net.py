@@ -22,11 +22,17 @@ rebuilds a copy from that record rather than from a caller's argument list.
 
 `ColdWarNetMLP` already implements the M0 shape and predates this file; `input_mode="flat"`
 reproduces it. The older class is left alone so E3-era MLP checkpoints keep loading.
+
+**Per-side parameters** (owner, 2026-11-23; A38 / A39): `side_heads` gives every head after the trunk a USSR copy
+(`ussr_heads.*`), `side_nets` the whole network (`ussr_net.*`); each row goes through its own side's copy by I_AM_US
+(global 61). See the note where they are built, and `ai/models/head_registry.py` for how the tools see the copies.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple, cast
+import contextlib
+import copy
+from typing import Any, Callable, Dict, Iterator, Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -37,7 +43,7 @@ import ts_engine as ts
 from ai.models.coldwar_net_v2 import (STATIC_BOARD_SLOTS, STATIC_CARD_SLOTS,
                                       ColdWarNetV2, pad_mask, static_input_mask)
 from ai.models.token_transformer import TokenTransformer
-from ai.models.head_registry import NORM_HEADS
+from ai.models.head_registry import HEAD_NORMS, NORM_HEADS, SIDE_HEAD_MODULES, SIDE_HEADS_COPY, SIDE_NET_COPY
 from ai.models.hyperspherical import SphereTrunk
 from bindings.action_encoder import ActionEncoder
 
@@ -46,9 +52,49 @@ BRANCH_BLOCK = ActionEncoder.BASE_ACTION_SIZE - ActionEncoder.BRANCH_OFFSET
 #: The play-mode block (EVENT, SPACE, OPS_INFLUENCE, OPS_COUP, OPS_REALIGN).
 PLAY_MODE_BLOCK = 5
 #: Card-feature slot 13: 1.0 for the card the decision is about (engine/include/ts/game_state.hpp).
-ACTIVE_CARD_SLOT = 13
+ACTIVE_CARD_SLOT = ts.OBS_CARD_ACTIVE
 #: The card row's "in my hand" slot (card_slots::MY_HAND): the asymmetric token layout's hand slots read it.
-MY_HAND_SLOT = 1
+MY_HAND_SLOT = ts.OBS_CARD_MY_HAND
+#: Global feature 61, I_AM_US: 1.0 when the observation is the US's, 0.0 the USSR's (engine/src/observation.cpp).
+#: A side-split network (--ladder-side-heads / --ladder-side-nets) routes each row by it; tests/training check it
+#: against the engine.
+I_AM_US_GLOBAL = 61
+
+
+def static_routing() -> bool:
+    """Whether the forward is being traced or captured at fixed shapes -- torch.compile, torch.export / ONNX, a JIT
+    trace or a CUDA-graph capture -- where a side-split network cannot split its batch by side (a data-dependent
+    shape) and runs every row through both copies instead, keeping each row's own side's output."""
+    if torch.compiler.is_compiling() or torch.compiler.is_exporting() or torch.jit.is_tracing():
+        return True
+    if torch.onnx.is_in_onnx_export():
+        return True
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def select_rows(us: torch.Tensor, a: Any, b: Any) -> Any:
+    """Per row, `a`'s value where `us` (B,) is true and `b`'s elsewhere: for a tensor, or for a tuple of tensors and
+    Nones (the same structure in both)."""
+    if isinstance(a, tuple):
+        return tuple(select_rows(us, x, y) for x, y in zip(a, b))
+    if a is None:
+        return None
+    assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
+    return torch.where(us.view(-1, *([1] * (a.dim() - 1))), a, b)
+
+
+def merge_rows(a: Any, b: Any, order: torch.Tensor) -> Any:
+    """`a`'s rows then `b`'s, put back in batch order (`order[i]`: the stacked row that is batch row i)."""
+    if isinstance(a, tuple):
+        return tuple(merge_rows(x, y, order) for x, y in zip(a, b))
+    if a is None:
+        return None
+    assert isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
+    return torch.cat([a, b], dim=0).index_select(0, order)
+
+
+#: The one-network implementations a side-split network routes each side's rows through (`LadderNet._routed`).
+RowFn = Callable[["LadderNet", torch.Tensor, "torch.Tensor | None"], Any]
 
 #: Countries the ownership head predicts: all 84 (P29 bet 2).
 #: Width of each optional observation block, by ts.OBS_FEATURE_* bit (engine/include/ts/game_state.hpp,
@@ -64,7 +110,24 @@ OBS_FEATURE_WIDTHS: Dict[int, int] = {1 << 1: 3, 1 << 2: 0,   # OPS_BUDGET, HEAD
                                       1 << 7: 0,             # PLACEMENT_LEGAL (edits base slot 19, no width)
                                       1 << 8: 0,             # PLACEMENT_ORDER (edits base slot 19, no width)
                                       1 << 9: 0,             # OWN_EVENT_GATED (a person's rule bit, no width)
-                                      1 << 10: 0}            # ALWAYS_ASK_DISCARD (a person's rule bit, no width)
+                                      1 << 10: 0,            # ALWAYS_ASK_DISCARD (retired 2026-12-14; reserved, no width)
+                                      1 << 11: 0,            # UNCAPPED_DEFICIT (base slots 24-25 uncapped, no width)
+                                      1 << 12: 0,            # HONEST_CONTEXT (base globals 80-82, 86, 87; no width)
+                                      1 << 13: 0,            # RELATIVE_EFFECTS (base globals 12-56; no width)
+                                      1 << 14: 176,          # LAST_PLAY (P59: 84 + 84 per country, 8 global)
+                                      1 << 15: 0,            # OWN_KNOWN (P60: card slot 2 on my public cards; no width)
+                                      1 << 16: 0,            # COUP_LOSS_SLOT (board slot 7 as the coup plays it; no width)
+                                      1 << 17: 192 * 14 + 2,  # TURN_RECORD (P65; no network reads it yet)
+                                      1 << 18: 0}            # LEAKY_STOP (global 86 in every view, the pre-2026-12-15 view; no width)
+
+#: P59 (owner, 2026-11-29): the LAST_PLAY block (ts.OBS_FEATURE_LAST_PLAY), the opponent's last completed card play.
+#: Its two per-country parts -- the change of the opponent's Influence and of the decider's, / 4 -- join each country's
+#: row (26 -> 28 slots) wherever the rows are read (the grouped board projection, the per-country head, the token
+#: path's country tokens); its eight global floats join the global group after the 100 base globals and any OPS_BUDGET.
+#: The observation keeps the engine's layout; `LadderNet._split_input` regroups it.
+LAST_PLAY_BIT = 1 << 14
+LAST_PLAY_COUNTRY = 2
+LAST_PLAY_GLOBAL = 8
 
 
 def _obs_extra(features: int) -> int:
@@ -72,6 +135,11 @@ def _obs_extra(features: int) -> int:
     if unknown:
         raise ValueError(f"unknown observation feature bits {unknown:#x}")
     return sum(w for bit, w in OBS_FEATURE_WIDTHS.items() if int(features) & bit)
+
+
+def _obs_global_extra(features: int) -> int:
+    """The appended floats the global group reads: every block's, less LAST_PLAY's per-country part (the rows')."""
+    return _obs_extra(features) - (84 * LAST_PLAY_COUNTRY if int(features) & LAST_PLAY_BIT else 0)
 
 
 AUX_OWN_COUNTRIES = 84
@@ -176,6 +244,86 @@ class RegionAttention(nn.Module):
         return x + self.out(torch.cat(outs, dim=1))
 
 
+#: P64: the value heads' temperature inputs, (1 - own temperature, 1 - the opponent's), given as this many columns after
+#: the observation.
+VALUE_TEMP_INPUTS = 2
+#: The state-dict prefixes of those inputs (the network's, and --ladder-side-nets' USSR network's): what a resume grows.
+VALUE_TEMP_PREFIXES: tuple[str, ...] = ("value_temp.", f"{SIDE_NET_COPY}.value_temp.")
+
+
+class ValueTempInputs(nn.Module):
+    """P64's temperature inputs to the win and VP heads: each head's first layer reads them through its own (width, 2)
+    weights, zero at the start (no random numbers drawn); `play` is the inputs at which the network reads a row given
+    without them, (1 - the US's, 1 - the USSR's) play temperature -- the run's sharp pair (`set_value_temp_play`)."""
+
+    play: torch.Tensor
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.win = nn.Parameter(torch.zeros(int(width), VALUE_TEMP_INPUTS))
+        self.vp = nn.Parameter(torch.zeros(int(width), VALUE_TEMP_INPUTS))
+        self.register_buffer("play", torch.zeros(VALUE_TEMP_INPUTS))
+
+
+def has_value_temp_inputs(net: Any) -> bool:
+    """Whether `net` is a LadderNet whose value heads read P64's temperature inputs."""
+    return isinstance(net, LadderNet) and net.value_temp is not None
+
+
+def value_input_width(net: Any) -> int:
+    """The columns a caller adds after the observation to give `net` its value inputs: 2 with P64's, else 0."""
+    return VALUE_TEMP_INPUTS if has_value_temp_inputs(net) else 0
+
+
+def with_value_inputs(obs: torch.Tensor, vin: torch.Tensor) -> torch.Tensor:
+    """`obs` (B, W) with each row's value inputs `vin` (B, 2) as two columns after it: what a network with P64's
+    temperature inputs reads them from. Not an observation: the network strips them before its trunk."""
+    return torch.cat([obs, vin.to(device=obs.device, dtype=obs.dtype)], dim=1)
+
+
+def temperature_value_inputs(t_own: torch.Tensor, t_opp: torch.Tensor) -> torch.Tensor:
+    """(B, 2): P64's value inputs (1 - own temperature, 1 - the opponent's) from each row's two temperatures."""
+    return torch.stack([1.0 - t_own, 1.0 - t_opp], dim=1).float()
+
+
+def value_temp_play(net: Any) -> tuple[float, float]:
+    """The (US, USSR) temperatures a network with P64's inputs reads a row without them at -- its play pair."""
+    if not has_value_temp_inputs(net):
+        raise ValueError("this network has no temperature inputs")
+    play = cast(LadderNet, net).value_temp.play.detach().cpu()           # type: ignore[union-attr]
+    return 1.0 - float(play[0]), 1.0 - float(play[1])
+
+
+@torch.no_grad()
+def set_value_temp_play(net: Any, t_us: float, t_ussr: float) -> None:
+    """Record (t_us, t_ussr) as the pair `net` reads a row given without inputs at, in the network and in a
+    --ladder-side-nets network's USSR copy alike."""
+    if not has_value_temp_inputs(net):
+        raise ValueError("this network has no temperature inputs")
+    for m in net.modules():
+        if isinstance(m, ValueTempInputs):
+            m.play.copy_(torch.tensor([1.0 - float(t_us), 1.0 - float(t_ussr)], dtype=m.play.dtype))
+
+
+def play_value_inputs(net: Any, obs: torch.Tensor) -> torch.Tensor:
+    """(B, 2): each row's value inputs at `net`'s recorded play pair, from its side (I_AM_US): a US row (1 - t_US,
+    1 - t_USSR), a USSR row the two swapped."""
+    vt = cast(LadderNet, net).value_temp
+    if vt is None:
+        raise ValueError("this network has no temperature inputs")
+    us = cast(LadderNet, net).is_us(obs).unsqueeze(1)
+    p = vt.play.to(obs.dtype)
+    return torch.where(us, p.unsqueeze(0), p.flip(0).unsqueeze(0))
+
+
+def play_obs(net: Any, obs: torch.Tensor) -> torch.Tensor:
+    """`obs` as a searcher or an agent gives it to `net` at play (P64): with the value inputs of the network's recorded
+    play pair -- the run's sharp pair -- appended explicitly where it reads them, else unchanged."""
+    if not has_value_temp_inputs(net) or obs.shape[-1] != cast(LadderNet, net).TOTAL_OBS_SIZE:
+        return obs
+    return with_value_inputs(obs, play_value_inputs(net, obs))
+
+
 class LadderNet(ColdWarNetV2):
     """A P21 rung. All structural axes are explicit; see the module docstring."""
 
@@ -183,6 +331,8 @@ class LadderNet(ColdWarNetV2):
     # (`head_context`), so these are optional here where the base class always builds them.
     pe_trunk: nn.Linear | None          # type: ignore[assignment]
     pe_country: nn.Sequential | None    # type: ignore[assignment]
+    #: P59: where the LAST_PLAY block starts in the engine's observation (set only for a network that reads it).
+    LAST_PLAY_OFFSET: int
     pe_card: nn.Sequential | None       # type: ignore[assignment]
 
     def __init__(self, *,
@@ -235,6 +385,11 @@ class LadderNet(ColdWarNetV2):
                  macro_influence: bool = False,
                  region_attn_dim: int = 0,
                  region_attn_heads: int = 4,
+                 side_heads: bool = False,
+                 side_nets: bool = False,
+                 opp_card_aux: bool = False,
+                 opp_hand_aux: bool = False,
+                 value_temp_inputs: bool = False,
                  **kwargs: Any) -> None:
         if input_mode not in INPUT_MODES:
             raise ValueError(f"input_mode must be one of {INPUT_MODES}; got {input_mode!r}")
@@ -316,8 +471,23 @@ class LadderNet(ColdWarNetV2):
                          # The view spec (owner, 2026-10-01): optional observation blocks are
                          # appended right after the 100 globals, so they widen the global slice
                          # that `global_proj` reads and nothing else moves.
-                         global_features=ColdWarNetV2.GLOBAL_SIZE + _obs_extra(obs_features),
+                         global_features=ColdWarNetV2.GLOBAL_SIZE + _obs_global_extra(obs_features),
                          **kwargs)
+        # P59: LAST_PLAY's per-country floats are not in the global group but in the observation, which keeps the
+        # engine's layout: the width a caller hands in is the engine's. Each country's row is 28 slots wide for every
+        # reader of the rows (`row_features`), the base's 26 then the opponent's change and the decider's.
+        self.last_play = bool(int(obs_features) & LAST_PLAY_BIT)
+        self.row_features = self.board_features + (LAST_PLAY_COUNTRY if self.last_play else 0)
+        if self.last_play:
+            if input_mode != "grouped":
+                raise ValueError("the last_play block joins each country's row in the grouped input; the "
+                                 f"{input_mode!r} input mode reads no rows it could join (refused rather than read "
+                                 "as something else)")
+            self.TOTAL_OBS_SIZE += 84 * LAST_PLAY_COUNTRY
+            self.HIST_OFFSET += 84 * LAST_PLAY_COUNTRY
+            #: Where the block starts in the engine's observation: after the 100 globals and any OPS_BUDGET block.
+            self.LAST_PLAY_OFFSET = (self.GLOBAL_OFFSET + ColdWarNetV2.GLOBAL_SIZE
+                                     + _obs_global_extra(int(obs_features) & ~LAST_PLAY_BIT))
 
         self.input_mode = str(input_mode)
         self.aggregation = str(aggregation)
@@ -370,7 +540,7 @@ class LadderNet(ColdWarNetV2):
         p = self.entity_proj_dim
         # The trunk reads raw slots in tokenless modes; identity, when present, goes to the
         # head alone. In `entity` mode it is concatenated before the shared encoder as usual.
-        board_in = self.board_features + (0 if tokenless else self.identity_dim)
+        board_in = self.row_features + (0 if tokenless else self.identity_dim)
         card_in = self.card_features + (0 if tokenless else self.identity_dim)
 
         if self.input_mode == "flat":
@@ -382,14 +552,14 @@ class LadderNet(ColdWarNetV2):
             fused_width = p
 
         elif self.input_mode == "grouped":
+            # Over the rows as `_split_input` hands them over: 84 x row_features, then the cards.
+            rows = 84 * self.row_features
             if self.drop_static:
-                keep = ~static_input_mask(self.board_features, self.card_features,
-                                          self.TOTAL_OBS_SIZE)
+                keep = ~static_input_mask(self.row_features, self.card_features, rows + self.CARD_SIZE)
             else:
-                keep = torch.ones(self.TOTAL_OBS_SIZE, dtype=torch.bool)
-            b_keep = torch.nonzero(keep[:self.BOARD_SIZE]).squeeze(-1)
-            c_keep = torch.nonzero(
-                keep[self.CARD_OFFSET:self.CARD_OFFSET + self.CARD_SIZE]).squeeze(-1)
+                keep = torch.ones(rows + self.CARD_SIZE, dtype=torch.bool)
+            b_keep = torch.nonzero(keep[:rows]).squeeze(-1)
+            c_keep = torch.nonzero(keep[rows:rows + self.CARD_SIZE]).squeeze(-1)
             self.register_buffer("board_keep_idx", b_keep, persistent=False)
             self.register_buffer("card_keep_idx", c_keep, persistent=False)
             if self.token_main:
@@ -484,7 +654,7 @@ class LadderNet(ColdWarNetV2):
         self.token_dim = int(token_dim) if self.token_layers else 0
         if self.token_layers:
             t = self.token_dim
-            self.tok_country_in = nn.Linear(self.board_features, t)
+            self.tok_country_in = nn.Linear(self.row_features, t)
             self.tok_card_in = nn.Linear(self.card_features, t)
             self.tok_global_in = nn.Linear(self.GLOBAL_SIZE, t)
             self.tok_country_id = nn.Parameter(torch.randn(84, t) * 0.02)
@@ -737,61 +907,266 @@ class LadderNet(ColdWarNetV2):
             assert isinstance(_last, nn.Linear)
             nn.init.zeros_(_last.weight)
             nn.init.zeros_(_last.bias)
+        # P59's second arm (owner, 2026-11-29; P41's J2 and J3): two training-only heads about the opponent, read off the
+        # trunk and used by their losses only -- forward() never reads them, so the policy and the value are unchanged.
+        #   --aux-opp-card (J2): at a card choice, the card the opponent plays at its next card choice (110 logits).
+        #   --aux-opp-hand (J3): for every card the decider has not seen, whether the opponent holds it -- a correction
+        #     to the logit of hand size / pool size (P33f's prior), so the last layer starts at zero and the head at the
+        #     prior. The true hand is a training target only.
+        # Registered last (before the side copies), so a state written without them resumes into them
+        # (generic_trainer._ADDABLE); recovered from the weights (`opp_card_head.*`, `opp_hand_head.*`).
+        self.opp_card_aux = bool(opp_card_aux)
+        self.opp_hand_aux = bool(opp_hand_aux)
+        for _name, _on in (("opp_card_head", self.opp_card_aux), ("opp_hand_head", self.opp_hand_aux)):
+            if _on:
+                _head = nn.Sequential(nn.Linear(hidden_dim, 256), nn.GELU(), nn.Linear(256, 110))
+                _out = _head[2]
+                assert isinstance(_out, nn.Linear)
+                nn.init.zeros_(_out.weight)
+                nn.init.zeros_(_out.bias)
+                setattr(self, _name, _head)
 
-    def _head_norm(self, name: str) -> nn.Module | None:
-        norms = self.head_norms
+        # Per-side parameters (owner, 2026-11-23; research/log/E9_base_regression.md sections 7-8: the two sides share
+        # their region preferences through the shared weights, mostly pe_country, and barely read I_AM_US). Each row is
+        # routed by the side it is observed from (global 61, I_AM_US), so the observation and the action space are
+        # unchanged. Both copies start as copies of the one network the same configuration builds without the option
+        # (deep copies; no random numbers drawn), so at step 0 the split network computes exactly the shared one and
+        # the two differ only in what they learn. The US copy keeps the plain names, so every key of the shared
+        # network keeps its name and meaning; the USSR copy sits under one prefix (ai/models/head_registry.py).
+        #   --ladder-side-heads: every head after the trunk -- the head registry's policy and value heads, the head
+        #     norms and the training-only heads -- has a USSR copy in `ussr_heads`; the trunk and the input
+        #     projections stay shared. One trunk pass, then the batch is split by side and each half runs through its
+        #     own heads (`_per_side`).
+        #   --ladder-side-nets: a complete second LadderNet of the same configuration, `ussr_net`, for the USSR rows.
+        #     The batch is split by side and each half runs through its own network (`_routed`).
+        #   Where shapes must be static (`static_routing`: torch.compile, CUDA-graph capture, ONNX export) a split is a
+        #   data-dependent shape, so every row runs through both copies instead and keeps its own side's output: the
+        #   same function, at the cost of the copied part twice. The compiled update avoids that cost by splitting the
+        #   batch itself, outside the compiled region, and running each side's rows, padded to a bucket size, through
+        #   `side_net(s)` under `fixed_side(s)` (ai/training/side_split.py): one copy per row, the same outputs and
+        #   gradients. The rollout's CUDA graph keeps both copies: it is launch-bound, and a per-side pair was slower.
+        # P64 (owner, 2026-12-07; research/plans/P64_europe_and_late_war.md, "Games at pairs of temperatures"): the
+        # critic told the pair of temperatures its game is played at -- two extra inputs to the win and VP heads,
+        # (1 - own temperature, 1 - the opponent's), added to each head's first layer through weights that start at
+        # zero (no random numbers drawn), so a network trained at (1, 1) gives exactly the same values there. A head
+        # input, not an observation: the engine and the observation are unchanged. A caller gives a row's inputs as
+        # two columns after the observation (`with_value_inputs`); a row without them is read at the network's
+        # recorded play pair (`value_temp.play`, the run's sharp pair; `set_value_temp_play`). Registered last
+        # (before the side copies), so --ladder-side-nets' USSR network has its own; recovered from the weights
+        # (`value_temp.win`).
+        self.value_temp: ValueTempInputs | None = None
+        if value_temp_inputs:
+            if self.categorical_value:
+                raise ValueError("value_temp_inputs (P64) are built for the scalar win and VP heads, not the "
+                                 "categorical value")
+            if side_heads:
+                raise ValueError("value_temp_inputs (P64) are not defined with --ladder-side-heads (its heads split the "
+                                 "trunk's rows by side, not the inputs')")
+            _win = self.val_win_head
+            assert isinstance(_win, nn.Sequential)
+            _first = _win[0]
+            assert isinstance(_first, nn.Linear)
+            self.value_temp = ValueTempInputs(int(_first.out_features))
+        if side_heads and side_nets:
+            raise ValueError("side_heads and side_nets are alternatives: side_nets already gives each side its own heads")
+        self.side_heads = bool(side_heads)
+        self.ussr_heads: nn.ModuleDict | None = None
+        self.ussr_net: LadderNet | None = None
+        #: Under --ladder-side-heads, the head copy every row goes through regardless of its I_AM_US (`fixed_side`), or
+        #: None to route each row by its side. A plain attribute: torch.compile guards on its value.
+        self._fixed_side: int | None = None
+        if self.side_heads:
+            copies: Dict[str, nn.Module] = {}
+            for name in SIDE_HEAD_MODULES:
+                head = getattr(self, name, None)
+                if isinstance(head, nn.Module):
+                    copies[name] = copy.deepcopy(head)
+            self.ussr_heads = nn.ModuleDict(copies)
+        if side_nets:
+            with torch.random.fork_rng(devices=[]):       # the copy's own initialisation is overwritten below
+                twin = LadderNet(**self.ladder_config())
+            twin.load_state_dict(self.state_dict())
+            self.ussr_net = twin
+
+    # ------------------------------------------------------------------ per side
+
+    def is_us(self, obs: torch.Tensor) -> torch.Tensor:
+        """(B,) bool: which rows are observed from the US seat (I_AM_US, global 61)."""
+        return obs[:, self.GLOBAL_OFFSET + I_AM_US_GLOBAL] > 0.5
+
+    def side_net(self, s: int) -> LadderNet:
+        """The network side `s`'s rows (0 US, 1 USSR) run through: under --ladder-side-nets this one (US) or `ussr_net`,
+        else this one -- whose head copy, under --ladder-side-heads, `fixed_side(s)` chooses."""
+        if s not in (0, 1):
+            raise ValueError(f"side must be 0 (US) or 1 (USSR), got {s!r}")
+        if self.ussr_net is None:
+            return self
+        return self if s == 0 else self.ussr_net
+
+    @contextlib.contextmanager
+    def fixed_side(self, s: int) -> Iterator[None]:
+        """Every row through side `s`'s head copy (--ladder-side-heads) while the context is open, whatever its I_AM_US:
+        for a caller that split the batch by side itself (ai/training/side_split.py). Nothing for any other network."""
+        if s not in (0, 1):
+            raise ValueError(f"side must be 0 (US) or 1 (USSR), got {s!r}")
+        if self.ussr_heads is None:
+            yield
+            return
+        prev, self._fixed_side = self._fixed_side, s
+        try:
+            yield
+        finally:
+            self._fixed_side = prev
+
+    def side_forward(self, s: int, fn: RowFn, obs: torch.Tensor, mask: torch.Tensor | None) -> Any:
+        """`fn` (a one-network implementation, `SIDE_ROW_FNS`) with every row taken as side `s`'s, whatever its I_AM_US:
+        its own side's network or head copy only, so no static-routing double pass. The caller keeps only side `s`'s rows."""
+        with self.fixed_side(s):
+            return fn(self.side_net(s), obs, mask)
+
+    def _hd(self, name: str, s: int = 0) -> Any:
+        """The head module `name` of side copy `s` (0: the plain module, the US rows' under --ladder-side-heads;
+        1: the USSR rows' copy), or None when the network has no such head."""
+        if s == 0:
+            return getattr(self, name, None)
+        copies = self.ussr_heads
+        if copies is None:
+            raise ValueError("this network has no per-side head copies (--ladder-side-heads)")
+        return copies[name] if name in copies else None
+
+    def _per_side(self, obs: torch.Tensor, one: Callable[..., Any], h: torch.Tensor,
+                  tokens: tuple[torch.Tensor, ...] | None = None, mask: torch.Tensor | None = None) -> Any:
+        """`one(s, h, tokens, mask)` with each row's own side's head copy under --ladder-side-heads: the batch split by
+        side and each half through its copy, or, where shapes must be static (`static_routing`), every row through
+        both copies and each row's own side's output kept."""
+        if self.ussr_heads is None:
+            return one(0, h, tokens, mask)
+        if self._fixed_side is not None:
+            return one(self._fixed_side, h, tokens, mask)
+        us = self.is_us(obs)
+        if static_routing():
+            return select_rows(us, one(0, h, tokens, mask), one(1, h, tokens, mask))
+        i_us = torch.nonzero(us).squeeze(1)
+        i_ussr = torch.nonzero(~us).squeeze(1)
+        n_us = int(i_us.numel())
+        if n_us == obs.shape[0]:
+            return one(0, h, tokens, mask)
+        if n_us == 0:
+            return one(1, h, tokens, mask)
+
+        def part(s: int, i: torch.Tensor) -> Any:
+            return one(s, h.index_select(0, i), None if tokens is None else tuple(t.index_select(0, i) for t in tokens),
+                       None if mask is None else mask.index_select(0, i))
+
+        return merge_rows(part(0, i_us), part(1, i_ussr), torch.argsort(torch.cat([i_us, i_ussr])))
+
+    def _routed(self, obs: torch.Tensor, mask: torch.Tensor | None, fn: RowFn) -> Any:
+        """`fn(net, obs, mask)` -- a one-network implementation -- with each row through its side's network under
+        --ladder-side-nets, else through this one."""
+        twin = self.ussr_net
+        if twin is None:
+            return fn(self, obs, mask)
+        us = self.is_us(obs)
+        if static_routing():
+            return select_rows(us, fn(self, obs, mask), fn(twin, obs, mask))
+        i_us = torch.nonzero(us).squeeze(1)
+        i_ussr = torch.nonzero(~us).squeeze(1)
+        n_us = int(i_us.numel())
+        if n_us == obs.shape[0]:
+            return fn(self, obs, mask)
+        if n_us == 0:
+            return fn(twin, obs, mask)
+
+        def rows(i: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            return obs.index_select(0, i), (None if mask is None else mask.index_select(0, i))
+
+        a = fn(self, *rows(i_us))
+        b = fn(twin, *rows(i_ussr))
+        return merge_rows(a, b, torch.argsort(torch.cat([i_us, i_ussr])))
+
+    def forward(self, obs: torch.Tensor, mask: torch.Tensor | None = None
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._routed(obs, mask, _forward_one)
+
+    def forward_with_risk(self, obs: torch.Tensor, mask: torch.Tensor | None = None
+                          ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._routed(obs, mask, _forward_with_risk_one)
+
+    def forward_with_value_logits(self, obs: torch.Tensor, mask: torch.Tensor | None = None
+                                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        return self._routed(obs, mask, _forward_with_value_logits_one)
+
+    def forward_value(self, obs: torch.Tensor) -> torch.Tensor:
+        return self._routed(obs, None, _forward_value_one)
+
+    @torch.no_grad()
+    def defcon_risk(self, obs: torch.Tensor) -> torch.Tensor:
+        return self._routed(obs, None, _defcon_risk_one)
+
+    def _head_norm(self, name: str, s: int = 0) -> nn.Module | None:
+        norms = self._hd(HEAD_NORMS, s)
         if norms is None or name not in norms:
             return None
         return norms[name]
 
-    def _mlp_head(self, name: str, x: torch.Tensor) -> torch.Tensor:
+    def _mlp_head(self, name: str, x: torch.Tensor, s: int = 0) -> torch.Tensor:
         """A Linear -> GELU -> Linear head, with --ladder-head-norm's LayerNorm before the GELU when there is one."""
-        head = getattr(self, name)
+        head = self._hd(name, s)
         assert isinstance(head, nn.Sequential)
-        norm = self._head_norm(name)
+        norm = self._head_norm(name, s)
         if norm is None:
             return head(x)                         # exactly the head as it was, hooks and all
         return head[2](head[1](norm(head[0](x))))
+
+    def _trunk_heads(self, obs: torch.Tensor, *heads: Tuple[str, Tuple[int, ...]]) -> tuple[torch.Tensor, ...]:
+        """Training-only heads read off one trunk pass, each (name, shape) viewed as (B, *shape), each row from its own
+        side's copy."""
+        h, _attn, _tokens = self._encode(obs)
+        ctx, h, _tokens = self._heads_in(h, None)      # fix verification V-6.4: every head honours --bf16-fp32-heads
+        with ctx:
+            return self._per_side(obs, lambda s, h_, _t, _m: tuple(self._hd(name, s)(h_).view(-1, *shape)
+                                                                   for name, shape in heads), h)
 
     def forward_card_aux(self, obs: torch.Tensor) -> torch.Tensor:
         """The card-event predictions, (B, 110, CARD_AUX_DIM): per card, the standardised
         ops-arithmetic and event-outcome targets of `ai.training.card_event_targets`."""
         if not self.card_aux:
             raise RuntimeError("this network was built without the card-event head (--aux-card-events)")
-        h, _attn, _tokens = self._encode(obs)
-        ctx, h, _tokens = self._heads_in(h, None)      # fix verification V-6.4: every head honours --bf16-fp32-heads
-        with ctx:
-            return self.card_aux_head(h).view(-1, 110, CARD_AUX_DIM)
+        return self._routed(obs, None, lambda n, o, _m: n._trunk_heads(o, ("card_aux_head", (110, CARD_AUX_DIM)))[0])
 
     def forward_opp_legal(self, obs: torch.Tensor) -> torch.Tensor:
         """The opponent-legality logits, (B, 84, 2): per country, may the opponent place influence
         there (0) and coup there (1) at its next decision."""
         if not self.opp_legal_aux:
             raise RuntimeError("this network was built without the opponent-legality head (--aux-opp-legality)")
-        h, _attn, _tokens = self._encode(obs)
-        ctx, h, _tokens = self._heads_in(h, None)
-        with ctx:
-            return self.opp_legal_head(h).view(-1, 84, 2)
+        return self._routed(obs, None, lambda n, o, _m: n._trunk_heads(o, ("opp_legal_head", (84, 2)))[0])
+
+    def forward_opponent_heads(self, obs: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """P59's second arm: (the opponent's next card, (B, 110) logits -- --aux-opp-card; the hidden-hand correction,
+        (B, 110) logits added to the prior's -- --aux-opp-hand), from one trunk pass, each row from its own side's
+        network; None for a head the network was built without."""
+        names = [(n, (110,)) for n, on in (("opp_card_head", self.opp_card_aux), ("opp_hand_head", self.opp_hand_aux))
+                 if on]
+        if not names:
+            raise RuntimeError("this network was built without the opponent heads (--aux-opp-card / --aux-opp-hand)")
+        outs = iter(self._routed(obs, None, lambda n, o, _m: n._trunk_heads(o, *names)))
+        card = next(outs) if self.opp_card_aux else None
+        hand = next(outs) if self.opp_hand_aux else None
+        return card, hand
 
     def forward_prior_gain(self, obs: torch.Tensor) -> torch.Tensor:
         """P46c: the learned part of the prior's gain, (B, 1), read off the trunk."""
         if not self.prior_gain:
             raise RuntimeError("this network was built without the prior-gain head (--critic-prior-gain learned)")
-        h, _attn, _tokens = self._encode(obs)
-        ctx, h, _tokens = self._heads_in(h, None)
-        with ctx:
-            return self.prior_gain_head(h)
+        return self._routed(obs, None, lambda n, o, _m: n._trunk_heads(o, ("prior_gain_head", (1,)))[0])
 
     def forward_aux(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The auxiliary predictions: ownership logits (B, 84, 3) -- mine / opponent's / neither --
         and the final VP margin (B, 1) in the mover's frame, VP / 20."""
         if not self.aux_heads:
             raise RuntimeError("this network was built without aux heads (--aux-ownership / --aux-vp-margin)")
-        h, _attn, _tokens = self._encode(obs)
-        ctx, h, _tokens = self._heads_in(h, None)
-        with ctx:
-            own = self.aux_own_head(h).view(-1, AUX_OWN_COUNTRIES, 3)
-            return own, self.aux_vp_head(h)
+        return self._routed(obs, None, lambda n, o, _m: n._trunk_heads(o, ("aux_own_head", (AUX_OWN_COUNTRIES, 3)),
+                                                                       ("aux_vp_head", (1,))))
 
 
     def _card_lookup(self, card_raw: torch.Tensor, pre: torch.Tensor,
@@ -851,7 +1226,7 @@ class LadderNet(ColdWarNetV2):
         # fusion. Off the GPU (CPU tournaments, ONNX export) it runs in fp32.
         with torch.autocast(device_type=board_raw.device.type, dtype=torch.bfloat16,
                             enabled=board_raw.is_cuda):
-            c = self.tok_country_in(board_raw.view(b, 84, self.board_features)) + self.tok_country_id
+            c = self.tok_country_in(board_raw.view(b, 84, self.row_features)) + self.tok_country_id
             k = self.tok_card_in(card_raw.view(b, 110, self.card_features)) + self.tok_card_id
             g = self.tok_global_in(glob).unsqueeze(1)
             if self.token_card_memory:
@@ -978,6 +1353,11 @@ class LadderNet(ColdWarNetV2):
                if self.token_main else {}),
             **({"token_card_memory": self.token_card_memory} if self.token_card_memory else {}),
             **({"macro_influence": True} if self.macro_influence else {}),
+            **({"side_heads": True} if self.side_heads else {}),
+            **({"side_nets": True} if self.ussr_net is not None else {}),
+            **({"opp_card_aux": True} if self.opp_card_aux else {}),
+            **({"opp_hand_aux": True} if self.opp_hand_aux else {}),
+            **({"value_temp_inputs": True} if self.value_temp is not None else {}),
         )
 
 
@@ -1010,10 +1390,10 @@ class LadderNet(ColdWarNetV2):
         return capped.to(logits.dtype)
 
     def _policy_logits(self, h: torch.Tensor,
-                       tokens: tuple[torch.Tensor, ...] | None) -> torch.Tensor:
+                       tokens: tuple[torch.Tensor, ...] | None, s: int = 0) -> torch.Tensor:
         """The per-entity logits (`_entity_policy_logits`), plus the branch head's correction on the
-        branch block when the network has one."""
-        logits = self._entity_policy_logits(h, tokens)
+        branch block when the network has one; every head from side copy `s`."""
+        logits = self._entity_policy_logits(h, tokens, s)
         if not (self.branch_head or self.play_mode_head):
             return logits
         assert tokens is not None
@@ -1024,23 +1404,23 @@ class LadderNet(ColdWarNetV2):
             # "Event or Ops for this card" reads this card's own token (zero when no card is active).
             x = torch.cat([x, (tokens[2] * active.unsqueeze(-1)).sum(dim=1)], dim=-1)
         zero = logits.new_zeros(())
-        pm = (self._mlp_head("play_mode_head_net", x).to(logits.dtype) if self.play_mode_head
+        pm = (self._mlp_head("play_mode_head_net", x, s).to(logits.dtype) if self.play_mode_head
               else zero.expand(logits.shape[0], PLAY_MODE_BLOCK))
-        br = (self._mlp_head("branch_head_net", x).to(logits.dtype) if self.branch_head
+        br = (self._mlp_head("branch_head_net", x, s).to(logits.dtype) if self.branch_head
               else zero.expand(logits.shape[0], BRANCH_BLOCK))
         a, b, e = ActionEncoder.PLAY_MODE_OFFSET, ActionEncoder.BRANCH_OFFSET, ActionEncoder.BASE_ACTION_SIZE
         return torch.cat([logits[:, :a], logits[:, a:a + PLAY_MODE_BLOCK] + pm,
                           logits[:, a + PLAY_MODE_BLOCK:b], logits[:, b:e] + br, logits[:, e:]], dim=-1)
 
     def _entity_policy_logits(self, h: torch.Tensor,
-                              tokens: tuple[torch.Tensor, ...] | None) -> torch.Tensor:
+                              tokens: tuple[torch.Tensor, ...] | None, s: int = 0) -> torch.Tensor:
         """The dense logits plus a per-entity correction, honouring the M2-family axes.
 
         The inherited version assumes both heads exist and that a trunk context is always fed.
         Here `head_entities` may switch one head off and `head_context` may remove the only path
         from the trunk into the correction -- so the concatenation is built rather than fixed.
         """
-        base = self.policy_head(h)
+        base = self._hd("policy_head", s)(h)
         if not self.per_entity_heads or tokens is None:
             return base
 
@@ -1054,8 +1434,11 @@ class LadderNet(ColdWarNetV2):
         # sample rather than concatenating it onto every entity.
         ctx: torch.Tensor | None = None
         if self.head_context:
-            assert self.pe_trunk is not None
-            ctx = self.pe_trunk(h)
+            pe_trunk = self._hd("pe_trunk", s)
+            assert pe_trunk is not None
+            ctx = pe_trunk(h)
+        pe_card, pe_country, pe_macro = self._hd("pe_card", s), self._hd("pe_country", s), self._hd("pe_macro", s)
+        region_attn = self._hd("region_attn", s)
 
         _A = ActionEncoder
         card_block = base[:, :_A.PLAY_MODE_OFFSET]
@@ -1063,25 +1446,63 @@ class LadderNet(ColdWarNetV2):
         country_block = base[:, _A.NODE_OFFSET:_A.BRANCH_OFFSET]
         gap_end = base[:, _A.BRANCH_OFFSET:_A.BASE_ACTION_SIZE] * 0.0
 
-        card_corr = (self._entity_out(self.pe_card, torch.cat([h_cards, card_nodes], dim=-1), ctx,
-                                      self._head_norm("pe_card"))
-                     if self.pe_card is not None else card_block * 0.0)
+        card_corr = (self._entity_out(pe_card, torch.cat([h_cards, card_nodes], dim=-1), ctx,
+                                      self._head_norm("pe_card", s))
+                     if pe_card is not None else card_block * 0.0)
         country_in = torch.cat([h_board, board_nodes], dim=-1)
-        if self.region_attn is not None:
-            country_in = self.region_attn(country_in)
-        country_corr = (self._entity_out(self.pe_country, country_in, ctx, self._head_norm("pe_country"))
-                        if self.pe_country is not None else country_block * 0.0)
+        if region_attn is not None:
+            country_in = region_attn(country_in)
+        country_corr = (self._entity_out(pe_country, country_in, ctx, self._head_norm("pe_country", s))
+                        if pe_country is not None else country_block * 0.0)
         parts = [card_corr, gap_mid, country_corr, gap_end]
         if base.shape[-1] > _A.BASE_ACTION_SIZE:      # P42's until-control slots
             macro_block = base[:, _A.BASE_ACTION_SIZE:]
-            parts.append(self._entity_out(self.pe_macro, country_in, ctx, self._head_norm("pe_macro"))
-                         if self.pe_macro is not None else macro_block * 0.0)
+            parts.append(self._entity_out(pe_macro, country_in, ctx, self._head_norm("pe_macro", s))
+                         if pe_macro is not None else macro_block * 0.0)
         return base + torch.cat(parts, dim=-1)
 
     # ----------------------------------------------------------------- encoder
 
+    def _split_input(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The engine's observation as the grouped readers take it: the country rows (B, 84 * row_features), the card
+        rows and the global group. Without LAST_PLAY these are plain slices; with it (P59) each country's row gains the
+        block's two changes in that country and the global group its eight floats."""
+        card_raw = obs[:, self.CARD_OFFSET:self.CARD_OFFSET + self.CARD_SIZE]
+        if not self.last_play:
+            return obs[:, :self.BOARD_SIZE], card_raw, obs[:, self.GLOBAL_OFFSET:self.GLOBAL_OFFSET + self.GLOBAL_SIZE]
+        b = obs.shape[0]
+        at = self.LAST_PLAY_OFFSET
+        n = 84 * LAST_PLAY_COUNTRY
+        per = obs[:, at:at + n].reshape(b, LAST_PLAY_COUNTRY, 84).transpose(1, 2)        # (B, 84, 2)
+        rows = torch.cat([obs[:, :self.BOARD_SIZE].reshape(b, 84, self.board_features), per], dim=-1)
+        glob = torch.cat([obs[:, self.GLOBAL_OFFSET:at], obs[:, at + n:at + n + LAST_PLAY_GLOBAL]], dim=-1)
+        return rows.reshape(b, 84 * self.row_features), card_raw, glob
+
+    # ------------------------------------------------- P64's temperature inputs
+
+    def _value_in(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """(the observation, the value heads' temperature inputs): the two columns after the observation where a caller
+        gave them (`with_value_inputs`), else each row's at the recorded play pair; None without the inputs."""
+        if self.value_temp is None:
+            return obs, None
+        n = self.TOTAL_OBS_SIZE
+        if obs.shape[-1] == n + VALUE_TEMP_INPUTS:
+            # A contiguous copy, not the strided view: the trunk then runs on exactly the memory layout it has without
+            # the inputs (a matmul over rows of another stride rounds differently on the CPU), so at inputs 0 every
+            # bit is what the network without them computes. The copy costs one pass over the batch's observations.
+            return obs[:, :n].contiguous(), obs[:, n:]
+        return obs, play_value_inputs(self, obs)
+
+    def _vin_term(self, head: str, vin: torch.Tensor) -> torch.Tensor:
+        vt = self.value_temp
+        if vt is None:
+            raise ValueError("this network has no temperature inputs")
+        return F.linear(vin, vt.win if head == "win" else vt.vp)
+
     def _encode(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None,
                                                   tuple[torch.Tensor, ...] | None]:
+        if self.value_temp is not None and obs.shape[-1] == self.TOTAL_OBS_SIZE + VALUE_TEMP_INPUTS:
+            obs = obs[:, :self.TOTAL_OBS_SIZE].contiguous()   # a training-only head's pass over rows with the inputs
         if obs.shape[-1] != self.TOTAL_OBS_SIZE:
             raise ValueError(
                 f"observation is {obs.shape[-1]} floats wide; this model reads "
@@ -1096,9 +1517,7 @@ class LadderNet(ColdWarNetV2):
                 torch.index_select(obs, 1, cast(torch.Tensor, self.keep_idx))))
 
         elif self.input_mode == "grouped":
-            board_raw = obs[:, :self.BOARD_SIZE]
-            card_raw = obs[:, self.CARD_OFFSET:self.CARD_OFFSET + self.CARD_SIZE]
-            glob = obs[:, self.GLOBAL_OFFSET:self.GLOBAL_OFFSET + self.GLOBAL_SIZE]
+            board_raw, card_raw, glob = self._split_input(obs)
             tok_country = tok_cards = None
             if self.token_main:
                 t_out = self._token_path(board_raw, card_raw, glob, b)
@@ -1121,7 +1540,7 @@ class LadderNet(ColdWarNetV2):
                 # The tokens are the raw slots themselves. `_policy_logits` concatenates
                 # (token, raw, trunk context); with raw tokens the first two would be the same
                 # vector, so an empty token slice is passed and the head is sized for it.
-                b_nodes = board_raw.view(b, 84, self.board_features)
+                b_nodes = board_raw.view(b, 84, self.row_features)
                 c_nodes = card_raw.view(b, 110, self.card_features)
                 if self.country_identity is not None and self.card_identity is not None:
                     tok_b = self.country_identity.weight.unsqueeze(0).expand(b, -1, -1)
@@ -1179,12 +1598,49 @@ class LadderNet(ColdWarNetV2):
         """The sphere trunk's weight rows back to unit norm (no-op without one); run after every optimiser step."""
         if self.sphere is not None:
             self.sphere.project()
+        if self.ussr_net is not None:
+            self.ussr_net.project_weights()
 
     def extract_features(self, obs: torch.Tensor, return_attn_weights: bool = False):
+        if self.ussr_net is not None:
+            # Each row's trunk from its side's network; the attention maps of two networks are not one map.
+            if return_attn_weights:
+                raise ValueError("a --ladder-side-nets network has two trunks; it returns no single attention map")
+            return self._routed(obs, None, lambda n, o, _m: n._encode(o)[0])
         h, attn, _tokens = self._encode(obs)
         if return_attn_weights:
             return h, attn
         return h
+
+
+def _forward_one(net: LadderNet, obs: torch.Tensor, mask: torch.Tensor | None) -> Any:
+    return ColdWarNetV2.forward(net, obs, mask)
+
+
+def _forward_with_risk_one(net: LadderNet, obs: torch.Tensor, mask: torch.Tensor | None) -> Any:
+    return ColdWarNetV2.forward_with_risk(net, obs, mask)
+
+
+def _forward_with_value_logits_one(net: LadderNet, obs: torch.Tensor, mask: torch.Tensor | None) -> Any:
+    return ColdWarNetV2.forward_with_value_logits(net, obs, mask)
+
+
+def _forward_value_one(net: LadderNet, obs: torch.Tensor, _mask: torch.Tensor | None) -> Any:
+    return ColdWarNetV2.forward_value(net, obs)
+
+
+def _defcon_risk_one(net: LadderNet, obs: torch.Tensor, _mask: torch.Tensor | None) -> Any:
+    h, _attn, _tokens = net._encode(obs)
+    ctx, h, _tokens = net._heads_in(h, None)
+    with ctx:
+        return net._per_side(obs, lambda s, h_, _t, _m: torch.sigmoid(net._hd("defcon_risk_head", s)(h_)), h)
+
+
+#: The one-network implementation of each forward a side-split network's caller may run per side (`side_forward`), by
+#: the name of the LadderNet method it implements.
+SIDE_ROW_FNS: Dict[str, RowFn] = {"forward": _forward_one, "forward_with_risk": _forward_with_risk_one,
+                                  "forward_with_value_logits": _forward_with_value_logits_one,
+                                  "forward_value": _forward_value_one}
 
 
 #: Slots 0..7 of a card row are the location one-hot; 8..13 are ops, rel_side, era, one_time,
@@ -1252,6 +1708,9 @@ def ladder_config_from_state_dict(sd: Dict[str, Any]) -> Dict[str, Any] | None:
             in_width = 0
 
     drop_static = False
+    # P59: a LAST_PLAY network's country rows are 28 slots wide (row_features).
+    row_features = ColdWarNetV2.BOARD_FEATURES + (
+        LAST_PLAY_COUNTRY if "obs_features" in sd and int(sd["obs_features"]) & LAST_PLAY_BIT else 0)
     if input_mode in ("flat", "grouped"):
         mask = static_input_mask()
         static = int(mask.sum())
@@ -1259,7 +1718,7 @@ def ladder_config_from_state_dict(sd: Dict[str, Any]) -> Dict[str, Any] | None:
         # block goes through `global_proj`. Comparing a grouped width against the full-observation
         # total reported drop_static=False for a run that had it on.
         full = (int(mask.numel()) if input_mode == "flat"
-                else ColdWarNetV2.BOARD_SIZE + ColdWarNetV2.CARD_SIZE)
+                else 84 * row_features + ColdWarNetV2.CARD_SIZE)
         drop_static = (in_width == full - static) and (in_width != full)
 
     # The M2-family head axes, all recovered from the weights like everything else here.
@@ -1314,7 +1773,7 @@ def ladder_config_from_state_dict(sd: Dict[str, Any]) -> Dict[str, Any] | None:
         ctx_w = per_entity_heads if head_context else 0
         if has_country:
             raw_w = int(sd["pe_country.0.weight"].shape[1]) - tok_w - ctx_w
-            head_static = raw_w == ColdWarNetV2.BOARD_FEATURES
+            head_static = raw_w == row_features
         else:
             raw_w = int(sd["pe_card.0.weight"].shape[1]) - tok_w - ctx_w
             head_static = raw_w == ColdWarNetV2.CARD_FEATURES
@@ -1367,6 +1826,13 @@ def ladder_config_from_state_dict(sd: Dict[str, Any]) -> Dict[str, Any] | None:
         **({"token_card_memory": int(sd["tok_mem_slots_buf"])} if "tok_mem_slots_buf" in sd else {}),
         **({"macro_influence": True}
            if int(sd["policy_head.3.weight"].shape[0]) > ActionEncoder.BASE_ACTION_SIZE else {}),
+        # Per-side parameters: the USSR copy of the heads, or of the whole network, under its own prefix. Every key
+        # read above is the US copy's (the plain names), which has the same shape as the USSR one.
+        **({"side_heads": True} if any(k.startswith(SIDE_HEADS_COPY + ".") for k in sd) else {}),
+        **({"side_nets": True} if any(k.startswith(SIDE_NET_COPY + ".") for k in sd) else {}),
+        **({"opp_card_aux": True} if any(k.startswith("opp_card_head.") for k in sd) else {}),
+        **({"opp_hand_aux": True} if any(k.startswith("opp_hand_head.") for k in sd) else {}),
+        **({"value_temp_inputs": True} if "value_temp.win" in sd else {}),
     )
 
 def create_ladder_net(device: torch.device | str, **config: Any) -> LadderNet:

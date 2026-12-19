@@ -93,7 +93,7 @@ Value display_state(const GameState& state);
 // The named-field save of a position, mid-game included (format "ts_save_v2"): scalars, RNG,
 // card locations, influence, headline owners, the die-roll record and the decision-context
 // stack. Round-trips through load_save exactly (the observation and the legal mask included).
-// Does not carry action_history or turn_aggregates, which are diagnostics no rule reads.
+// Carries the turn record (P65) when it holds anything.
 Value save(const GameState& state);
 
 // Rebuild a position from a save. Missing keys take their default and unknown keys are ignored,
@@ -103,7 +103,9 @@ Value save(const GameState& state);
 bool load_save(const Value& save, GameState& out, std::string* error);
 
 // Why a finished game ended, from the canonical list: "20 VP", "Europe Control",
-// "DEFCON 1 (own decision)", "DEFCON 1 (opponent decision)", "final scoring", "wargames".
+// "DEFCON 1 (own decision)", "DEFCON 1 (opponent decision)", "DEFCON 1 (headline)" (a headlined
+// Missile Envy's player lost while it resolved; owner, 2026-12-08), "held scoring card",
+// "final scoring", "wargames".
 // The one definition: tools/lib/tournament_evaluator.classify_game_ending_reason calls this, and
 // so does the browser workbench, so a report and the page cannot name a different cause.
 const char* ending_reason(const GameState& state);

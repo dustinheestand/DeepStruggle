@@ -533,14 +533,32 @@ TEST(RegressionTest, ForcedPlayBindsOnlyMissileEnvyAndOnlyInAnActionRound) {
         ASSERT_TRUE(mask[card_ids::THE_CHINA_CARD - 1] == 0);
     }
 
-    // A headline is unconstrained: the card says "on their next action round".
+    // A headline is not forced -- the card says "on their next action round" -- but Missile Envy
+    // itself may not be headlined: it is owed for Operations (owner, 2026-12-03).
     {
         GameState s = base;
         give(s, card_ids::MISSILE_ENVY, p);
         s.forced_card_player = p;
         s.forced_card_id = card_ids::MISSILE_ENVY;
         s.current_phase = Phase::HEADLINE;
+        uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+        ActionMask::generate_flat_mask_212(s, mask);
         ASSERT_TRUE(count_selectable_cards(s) > 1);
+        ASSERT_TRUE(mask[card_ids::MISSILE_ENVY - 1] == 0);
+        ASSERT_FALSE(Engine::step(s, ActionMask::decode_flat_action_212(s, card_ids::MISSILE_ENVY - 1)));
+    }
+
+    // Holding Missile Envy with no obligation (the player's own card, or one the opponent owes),
+    // it may be headlined as usual.
+    {
+        GameState s = base;
+        give(s, card_ids::MISSILE_ENVY, p);
+        s.forced_card_player = get_opponent(p);
+        s.forced_card_id = card_ids::MISSILE_ENVY;
+        s.current_phase = Phase::HEADLINE;
+        uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+        ActionMask::generate_flat_mask_212(s, mask);
+        ASSERT_TRUE(mask[card_ids::MISSILE_ENVY - 1] != 0);
     }
 
     // A stale force -- the flag set, the card gone -- must restrict nothing. 21 positions in
@@ -618,6 +636,80 @@ TEST(RegressionTest, HeldScoringOutranksTheForceAndDefersIt) {
     ASSERT_TRUE(mask[card_ids::MISSILE_ENVY - 1] == 0);
     // Deferred, not discharged.
     ASSERT_EQ(static_cast<int>(s.forced_card_id), static_cast<int>(card_ids::MISSILE_ENVY));
+}
+
+// The China Card may not be played when the scoring cards held need every action round left: it
+// would strand one, and the player loses at the turn's end (owner's ruling, 2026-12-02). It was
+// offered without a condition, and on the last round with a scoring card in hand the play was
+// accepted and lost the game.
+TEST(RegressionTest, ChinaCardIsNotOfferedWhenItStrandsAScoringCard) {
+    GameState base{};
+    ASSERT_TRUE(advance_to_action_round_card(base, 4242));
+    const Player p = base.ctx().decision_player;
+    base.china_card_holder = p;
+    base.china_card_playable = 1;
+    base.turn = 10;
+    for (uint8_t c = 1; c <= 110; ++c) {
+        if (CardData::is_scoring_card(c) && in_hand_of(base.card_locations[c], p)) {
+            base.card_locations[c] = CardLocation::DRAW_DECK;
+        }
+    }
+
+    auto china_offered = [](GameState s) {
+        uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+        ActionMask::generate_flat_mask_212(s, mask);
+        return mask[card_ids::THE_CHINA_CARD - 1] != 0;
+    };
+
+    GameState s = base;
+    s.action_round = 7;          // the last round
+    ASSERT_TRUE(china_offered(s));
+    give(s, 1, p);               // Asia Scoring: needs this round
+    ASSERT_FALSE(china_offered(s));
+    uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+    ActionMask::generate_flat_mask_212(s, mask);
+    ASSERT_TRUE(mask[0] != 0);   // the scoring card itself still is
+
+    s.action_round = 6;          // two rounds for one scoring card: China, then Asia Scoring
+    ASSERT_TRUE(china_offered(s));
+    give(s, 2, p);               // Europe Scoring: two cards, two rounds
+    ASSERT_FALSE(china_offered(s));
+}
+
+// Missile Envy with nothing to take -- the opponent's hand empty, or only scoring cards: the player
+// gets nothing, but the card still goes to the opponent, who must play it on their next action
+// round (owner's ruling, 2026-12-02). It used to stay in the player's own hand, where
+// keeps_own_card_location kept it, playable as an Event again every round.
+TEST(RegressionTest, MissileEnvyWithNothingToTakeIsStillHandedOver) {
+    GameState base{};
+    ASSERT_TRUE(advance_to_action_round_card(base, 4242));
+    const Player p = base.ctx().decision_player;
+    const Player opp = get_opponent(p);
+    for (uint8_t c = 1; c <= 110; ++c) {
+        if (in_hand_of(base.card_locations[c], opp)) base.card_locations[c] = CardLocation::DRAW_DECK;
+    }
+    give(base, card_ids::MISSILE_ENVY, p);
+    base.forced_card_player = Player::NONE;
+    base.forced_card_id = 0;
+
+    for (const bool scoring_only : {false, true}) {
+        GameState s = base;
+        if (scoring_only) give(s, 1, opp);   // Asia Scoring, which Missile Envy may not take
+        ASSERT_TRUE(Engine::step(s, ActionMask::decode_flat_action_212(
+            s, static_cast<uint16_t>(flat_slots::CARD + card_ids::MISSILE_ENVY - 1))));
+        ASSERT_TRUE(Engine::step(s, ActionMask::decode_flat_action_212(
+            s, static_cast<uint16_t>(flat_slots::RESOLUTION + static_cast<uint16_t>(Resolution::EVENT)))));
+
+        ASSERT_TRUE(in_hand_of(s.card_locations[card_ids::MISSILE_ENVY], opp));
+        ASSERT_EQ(static_cast<int>(s.forced_card_player), static_cast<int>(opp));
+        ASSERT_EQ(static_cast<int>(s.forced_card_id), static_cast<int>(card_ids::MISSILE_ENVY));
+        // The opponent's round: Missile Envy is the one card they may play.
+        ASSERT_EQ(static_cast<int>(s.ctx().decision_player), static_cast<int>(opp));
+        uint8_t mask[FLAT_ACTION_SPACE_SIZE];
+        ActionMask::generate_flat_mask_212(s, mask);
+        ASSERT_EQ(count_selectable_cards(s), 1);
+        ASSERT_TRUE(mask[card_ids::MISSILE_ENVY - 1] != 0);
+    }
 }
 
 // Influence Ops must all be spent (owner's ruling, 2026-09-26). An influence play used to open
@@ -1028,14 +1120,16 @@ TEST(RegressionTest, OwnEventGatedHidesOurManInTehranWithoutAMiddleEastCountry) 
     ASSERT_FALSE(event_offered(state, Player::US, card_ids::OUR_MAN_IN_TEHRAN));
 }
 
-// ALWAYS_ASK_DISCARD (a rule bit, owner 2026-11-11): Blockade asks the US even with no card of 3+ Ops,
-// so the USSR does not learn it had none. Either seat's bit asks; the only answer is "done", the one
-// legal action auto-advance takes, and West Germany is cleared as it was at once without the bit.
-TEST(RegressionTest, AlwaysAskDiscardAsksBlockadeWithNothingToDiscard) {
-    for (const Player seat : {Player::US, Player::USSR}) {
+// Blockade asks the US even with no card of 3+ Ops, so the USSR does not learn it had none: a person's rule
+// bit from 2026-11-11 (ALWAYS_ASK_DISCARD), every seat's rule since 2026-12-14 (owner: "Delete shortcuts").
+// The only answer is "done", the one legal action auto-advance takes, and West Germany is cleared as it
+// used to be at once. The retired bit is accepted and changes nothing.
+TEST(RegressionTest, BlockadeAsksWithNothingToDiscard) {
+    for (const bool seated : {false, true}) {
         GameState state{};
         state.countries[countries::WEST_GERMANY].us_influence = 4;
-        seat_obs_features(state, seat, obs_features::ALWAYS_ASK_DISCARD);
+        if (seated) seat_obs_features(state, Player::US, obs_features::ALWAYS_ASK_DISCARD);
+        ASSERT_EQ(state.seat_rules[0], 0u);                            // retired: not a rule any more
         ASSERT_FALSE(CardHandlers::trigger_event(state, card_ids::BLOCKADE, Player::USSR));
         ASSERT_EQ(state.ctx().decision_player, Player::US);
         ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_CARD);
@@ -1056,9 +1150,8 @@ TEST(RegressionTest, AlwaysAskDiscardAsksBlockadeWithNothingToDiscard) {
     }
 }
 
-TEST(RegressionTest, AlwaysAskDiscardAsksLatinAmericanDebtCrisisWithNothingToDiscard) {
+TEST(RegressionTest, LatinAmericanDebtCrisisAsksWithNothingToDiscard) {
     GameState state{};
-    seat_obs_features(state, Player::USSR, obs_features::ALWAYS_ASK_DISCARD);
     ASSERT_FALSE(CardHandlers::trigger_event(state, card_ids::LATIN_AMERICAN_DEBT_CRISIS, Player::USSR));
     ASSERT_EQ(state.ctx().decision_player, Player::US);
     ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_CARD);
@@ -1071,51 +1164,36 @@ TEST(RegressionTest, AlwaysAskDiscardAsksLatinAmericanDebtCrisisWithNothingToDis
     ASSERT_EQ(state.ctx().decision_type, DecisionType::POINT_NODE);
 }
 
-// ALWAYS_ASK_DISCARD also asks Missile Envy's giver when only one card qualifies, so the player of
-// Missile Envy does not learn there was no tie. Either seat's bit asks; the one legal answer is that
-// card (no "done": choosing is not optional), and answering it makes the exchange the unseated engine
-// makes at once.
-TEST(RegressionTest, AlwaysAskDiscardAsksMissileEnvyWithOneCandidate) {
-    const auto deal = [](GameState& s) {
-        s.card_locations[card_ids::DUCK_AND_COVER] = hand_of(Player::US);  // 3 Ops, the only highest
-        s.card_locations[card_ids::FIDEL] = hand_of(Player::US);           // 2 Ops
-        s.card_locations[card_ids::MISSILE_ENVY] = hand_of(Player::USSR);
-        s.phasing_player = Player::USSR;
-        s.current_phase = Phase::ACTION_ROUND;
-    };
-    {
-        GameState state{};                                                 // unseated: at once, as before
-        deal(state);
-        ASSERT_FALSE(CardHandlers::trigger_event(state, card_ids::MISSILE_ENVY, Player::USSR));
-        ASSERT_EQ(state.ctx().decision_player, Player::USSR);
-        ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_OP_MODE);
-        ASSERT_EQ(state.ctx().pending_op_card, card_ids::DUCK_AND_COVER);
-    }
-    for (const Player seat : {Player::US, Player::USSR}) {
-        GameState state{};
-        deal(state);
-        seat_obs_features(state, seat, obs_features::ALWAYS_ASK_DISCARD);
-        ASSERT_FALSE(CardHandlers::trigger_event(state, card_ids::MISSILE_ENVY, Player::USSR));
-        ASSERT_EQ(state.ctx().decision_player, Player::US);
-        ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_CARD);
-        ASSERT_EQ(state.ctx().resolving_card, card_ids::MISSILE_ENVY);
-        ASSERT_EQ(state.card_locations[card_ids::DUCK_AND_COVER], hand_of(Player::US));
+// Missile Envy's giver is asked even when only one card qualifies, so the player of Missile Envy does not
+// learn there was no tie (a person's rule bit from 2026-11-18, every seat's since 2026-12-14). The one legal
+// answer is that card (no "done": choosing is not optional), and answering it makes the exchange.
+TEST(RegressionTest, MissileEnvyAsksWithOneCandidate) {
+    GameState state{};
+    state.card_locations[card_ids::DUCK_AND_COVER] = hand_of(Player::US);  // 3 Ops, the only highest
+    state.card_locations[card_ids::FIDEL] = hand_of(Player::US);           // 2 Ops
+    state.card_locations[card_ids::MISSILE_ENVY] = hand_of(Player::USSR);
+    state.phasing_player = Player::USSR;
+    state.current_phase = Phase::ACTION_ROUND;
+    ASSERT_FALSE(CardHandlers::trigger_event(state, card_ids::MISSILE_ENVY, Player::USSR));
+    ASSERT_EQ(state.ctx().decision_player, Player::US);
+    ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_CARD);
+    ASSERT_EQ(state.ctx().resolving_card, card_ids::MISSILE_ENVY);
+    ASSERT_EQ(state.card_locations[card_ids::DUCK_AND_COVER], hand_of(Player::US));
 
-        uint8_t flat[FLAT_ACTION_SPACE_SIZE]{};
-        ActionMask::generate_flat_mask_212(state, flat);
-        int legal = 0;
-        for (size_t i = 0; i < FLAT_ACTION_SPACE_SIZE; ++i) legal += flat[i];
-        ASSERT_EQ(legal, 1);
-        ASSERT_EQ(flat[flat_slots::CONFIRM_DONE], 0);
+    uint8_t flat[FLAT_ACTION_SPACE_SIZE]{};
+    ActionMask::generate_flat_mask_212(state, flat);
+    int legal = 0;
+    for (size_t i = 0; i < FLAT_ACTION_SPACE_SIZE; ++i) legal += flat[i];
+    ASSERT_EQ(legal, 1);
+    ASSERT_EQ(flat[flat_slots::CONFIRM_DONE], 0);
 
-        ASSERT_FALSE(CardHandlers::handle_event_step(
-            state, MicroAction(DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0)));
-        ASSERT_EQ(state.ctx().decision_player, Player::USSR);
-        ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_OP_MODE);
-        ASSERT_EQ(state.ctx().pending_op_card, card_ids::DUCK_AND_COVER);
-        ASSERT_TRUE(in_hand_of(state.card_locations[card_ids::MISSILE_ENVY], Player::US));
-        ASSERT_EQ(state.forced_card_id, card_ids::MISSILE_ENVY);
-    }
+    ASSERT_FALSE(CardHandlers::handle_event_step(
+        state, MicroAction(DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0)));
+    ASSERT_EQ(state.ctx().decision_player, Player::USSR);
+    ASSERT_EQ(state.ctx().decision_type, DecisionType::SELECT_OP_MODE);
+    ASSERT_EQ(state.ctx().pending_op_card, card_ids::DUCK_AND_COVER);
+    ASSERT_TRUE(in_hand_of(state.card_locations[card_ids::MISSILE_ENVY], Player::US));
+    ASSERT_EQ(state.forced_card_id, card_ids::MISSILE_ENVY);
 }
 
 // ENG-10: a target is offered only if its cost fits the budget that spending there keeps.

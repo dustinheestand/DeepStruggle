@@ -1,8 +1,8 @@
 """ai/search/rollout_root.py: legal and reproducible picks, the network's own move with one
 candidate, rollouts that spend rows only with a horizon, the measured player as the defaults, a
 model read in its own observation feature set, a stuck rollout refused, the spec, a leaf network
-(P33a) that reads the leaves in place of the root's own critic, racing, and two searchers deciding side
-by side in a tournament with the games they play in turn."""
+(P33a) that reads the leaves in place of the root's own critic, racing, two searchers deciding side
+by side in a tournament with the games they play in turn, and the sampled headline (P64)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,9 +16,11 @@ import ts_engine as ts
 import ai.search.rollout_root as rollout_root
 from ai.models.coldwar_net_v2 import create_coldwar_net_v2
 from ai.models.ladder_net import create_ladder_net
-from ai.search.rollout_root import (RolloutConfig, RolloutRoot, RolloutRootAgent, RolloutTeacher, parse_rule,
-                                   rollout_spec_config, rollout_spec_leaf)
+from ai.search.pimcts import acting_player
+from ai.search.rollout_root import (RolloutConfig, RolloutRoot, RolloutRootAgent, RolloutTeacher, is_headline_choice,
+                                   parse_rule, rollout_spec_config, rollout_spec_leaf)
 from bindings.action_encoder import ActionEncoder
+from tools.lib import player_spec
 from tools.lib.batch_tournament import BatchMatchRunner
 from tools.lib.player_agent import load_agent
 
@@ -206,6 +208,121 @@ def test_cuda_graphs_agree_with_the_eager_root() -> None:
     assert root.choose(states) == eager
 
 
+def test_the_eager_field_in_the_spec() -> None:
+    _, cfg, label = rollout_spec_config("rollout:m.pt:4:64:4:z2:earlier:own:keyed:aligned:box4:race16:eager")
+    assert cfg.eager and cfg.race == 16
+    assert label == rollout_spec_config("rollout:m.pt:4:64:4:z2:earlier:own:keyed:aligned:box4:race16")[2]
+    assert not rollout_spec_config("rollout:m.pt:4:64")[1].eager
+    assert RolloutRoot(_model(), RolloutConfig())._exact is None          # the CPU root is the eager forward
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("net,rows", [("side_nets", 4096), ("side_nets", 64), ("ladder", 64), ("side_heads", 4096),
+                                      ("coldwar", 4096)])
+def test_the_exact_plies_are_the_eager_root_bit_for_bit(net: str, rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """_ExactPlies (the default on a GPU) runs every ply's rows as the eager forward does -- coded observations, the
+    host's side split, CUDA graphs at the exact batch sizes -- so the picks and every candidate's statistics are the
+    eager root's exactly, through enough batches that the graphs are captured and replayed -- also when a ply's rows
+    span several network calls (`rows`, the eager forward's chunk)."""
+    monkeypatch.setattr(rollout_root, "_ROWS", rows)
+    dev = torch.device("cuda")
+    torch.manual_seed(5)
+    model = (create_coldwar_net_v2("cpu") if net == "coldwar" else
+             create_ladder_net("cpu", **_LADDER, **({net: True} if net.startswith("side") else {}))).to(dev).eval()
+    states = _states(24, advance=80)
+    cfg = dict(k=3, worlds=8, horizon=2, rule="z2", stop="earlier", leaf_side="own", keyed=True, aligned=True,
+               race=4)
+    runs = {}
+    for eager in (True, False):
+        root = RolloutRoot(model, RolloutConfig(**cfg, eager=eager), device=dev)
+        assert (root._exact is None) == eager
+        out = []
+        for seed in range(4):
+            root.reseed(seed)
+            out.append((root.choose(states), root.last_stats, root.rows))
+        runs[eager] = out
+        if not eager:
+            ex = root._exact
+            assert ex is not None and ex.split == (net == "side_nets")
+            assert (ex.captures > 0 and ex.replays > 0) == (net in ("side_nets", "ladder"))
+    assert runs[False] == runs[True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_exact_plies_with_a_leaf_network_are_the_eager_root_bit_for_bit() -> None:
+    """A leaf network (P33a) reads the leaves through its own coded rows and side split, exactly as eagerly."""
+    dev = torch.device("cuda")
+    torch.manual_seed(6)
+    model = create_ladder_net("cpu", **_LADDER, side_nets=True).to(dev).eval()
+    leaf = create_ladder_net("cpu", **_LADDER, side_nets=True).to(dev).eval()
+    states = _states(24, advance=80)
+    out = []
+    for eager in (True, False):
+        root = RolloutRoot(model, RolloutConfig(k=3, worlds=8, horizon=2, seed=2, leaf_side="own", eager=eager),
+                           device=dev, leaf_model=leaf)
+        assert eager or (root._exact_leaf is not None and root._exact_leaf.model is leaf)
+        out.append([(root.choose(states), root.last_stats, root.rows) for _ in range(3)])
+    assert out[0] == out[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_chunks_that_overflow_the_codebook_take_the_float_path_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chunk whose values would overflow the 256-value codebook goes through fill_listed's floats and the eager
+    forward, and leaves that would go through the plain eager read: every other chunk and leaf read is made to
+    overflow here, and the picks and statistics are still the eager root's exactly."""
+    monkeypatch.setattr(rollout_root, "_ROWS", 64)
+    dev = torch.device("cuda")
+    torch.manual_seed(7)
+    model = create_ladder_net("cpu", **_LADDER, side_nets=True).to(dev).eval()
+    states = _states(16, advance=80)
+    cfg = dict(k=3, worlds=8, horizon=2, rule="z2", stop="earlier", leaf_side="own", keyed=True, race=4, seed=1)
+    eager = RolloutRoot(model, RolloutConfig(**cfg, eager=True), device=dev)
+    want = [(eager.choose(states), eager.last_stats) for _ in range(2)]
+    calls = {"fill": 0, "leaves": 0}
+    plain_fill, plain_leaves = rollout_root._ExactPlies._fill_codes, rollout_root._ExactPlies.leaves
+
+    def fill(self: Any, *a: Any) -> bool:
+        calls["fill"] += 1
+        return plain_fill(self, *a) if calls["fill"] % 2 else False
+
+    def leaves(self: Any, batch: Any) -> Any:
+        calls["leaves"] += 1
+        return plain_leaves(self, batch) if calls["leaves"] % 2 else None
+
+    monkeypatch.setattr(rollout_root._ExactPlies, "_fill_codes", fill)
+    monkeypatch.setattr(rollout_root._ExactPlies, "leaves", leaves)
+    root = RolloutRoot(model, RolloutConfig(**cfg), device=dev)
+    got = [(root.choose(states), root.last_stats) for _ in range(2)]
+    assert got == want
+    assert root._exact is not None and root._exact.overflows > 0 and calls["leaves"] > 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("limit", ["cap", "memory"])
+def test_a_graph_cap_or_a_memory_floor_changes_only_the_speed(limit: str) -> None:
+    """At the graph cap the least used graph makes way for a size used more than twice as often; below the free-memory
+    floor nothing is captured. Either way the picks and statistics are the eager root's."""
+    dev = torch.device("cuda")
+    torch.manual_seed(8)
+    model = create_ladder_net("cpu", **_LADDER, side_nets=True).to(dev).eval()
+    states = _states(16, advance=80)
+    cfg = dict(k=3, worlds=8, horizon=2, rule="z2", stop="earlier", leaf_side="own", keyed=True, race=4, seed=4)
+    eager = RolloutRoot(model, RolloutConfig(**cfg, eager=True), device=dev)
+    want = [(eager.choose(states), eager.last_stats) for _ in range(4)]
+    root = RolloutRoot(model, RolloutConfig(**cfg), device=dev)
+    ex = root._exact
+    assert ex is not None
+    if limit == "cap":
+        ex.max_graphs = 3
+    else:
+        ex.min_free_bytes = 1 << 60
+    assert [(root.choose(states), root.last_stats) for _ in range(4)] == want
+    if limit == "cap":
+        assert 0 < len(ex.graphs) <= 3 and ex.evictions > 0 and ex.replays > 0
+    else:
+        assert ex.memory_capped and not ex.graphs and ex.captures == 0
+
+
 def test_racing_spends_fewer_rows_and_picks_only_candidates_left_in_the_race() -> None:
     states = _states(24)
     whole = RolloutRoot(_model(), RolloutConfig(k=4, worlds=8, horizon=1, rule="argmax", seed=5))
@@ -268,3 +385,106 @@ def test_two_searchers_side_by_side_play_the_games_they_play_in_turn(tmp_path: P
         logs[together] = log.read_text()
     assert logs[False] and logs[True] == logs[False]
     assert all(picks[False]) and picks[True] == picks[False]
+
+
+# -- P64: the sampled headline (RolloutConfig.headline_sample) --------------------------------------------------------
+
+def _headline_states(n: int = 6) -> List[ts.GameState]:
+    """`n` games at each side's turn-1 headline choice (first legal setup placements, then turn 1's headline):
+    2n positions, the first side's n then the second's."""
+    runner = ts.VectorizedBatchRunner(n, 4242)
+    out: List[ts.GameState] = []
+    for _ in range(40):
+        sts = [runner.get_state(i) for i in range(n)]
+        if all(is_headline_choice(s) for s in sts):
+            out += [s.clone() for s in sts]
+            if len(out) == 2 * n:
+                assert {acting_player(s) for s in out} == {ts.Player.US, ts.Player.USSR}
+                return out
+        masks = np.asarray(runner.get_action_masks())
+        runner.step_flat_all([int(np.flatnonzero(m)[0]) for m in masks], True)
+    raise AssertionError("no headline choice reached")
+
+
+def test_a_headline_choice_is_recognised() -> None:
+    assert all(is_headline_choice(s) for s in _headline_states())
+    others = _states()
+    assert all(not is_headline_choice(s) for s in others if s.current_phase != ts.Phase.HEADLINE)
+    assert not all(is_headline_choice(s) for s in others)
+
+
+def test_the_default_root_is_unchanged_and_the_option_moves_only_headlines() -> None:
+    """Without the option the agent plays the root's picks; with it, on a batch mixing headline choices and
+    action-round decisions, every non-headline pick is the default's (the root's generator advanced alike) and the
+    headline picks are the logged samples, with the root's own pick logged beside each."""
+    states = _headline_states() + _states(8)
+    cfg = dict(k=3, worlds=4, horizon=1, rule="argmax", seed=5)
+    root = RolloutRoot(_model(), RolloutConfig(**cfg)).choose([s.clone() for s in states])
+    plain = RolloutRootAgent(_model(), "plain", RolloutConfig(**cfg))
+    sampled = RolloutRootAgent(_model(), "hl", RolloutConfig(**cfg, headline_sample=True))
+    default_picks, sampled_picks = [], []
+    for _ in range(2):   # a second batch: the generators still agree
+        default_picks.append(plain.select_actions_batch([s.clone() for s in states]))
+        sampled_picks.append(sampled.select_actions_batch([s.clone() for s in states]))
+    assert default_picks[0] == root
+    assert plain.headline_log == []
+    hl = [is_headline_choice(s) for s in states]
+    for d, s in zip(default_picks, sampled_picks):
+        assert [a for a, h in zip(d, hl) if not h] == [a for a, h in zip(s, hl) if not h]
+    log = sampled.headline_log
+    assert len(log) == 2 * sum(hl)
+    assert [r["root"] for r in log] == [a for d in default_picks for a, h in zip(d, hl) if h]
+    assert [r["sampled"] for r in log] == [a for s in sampled_picks for a, h in zip(s, hl) if h]
+    # The draw is keyed by the game, not the agent's generator: the same positions draw the same cards.
+    assert [r["sampled"] for r in log[:sum(hl)]] == [r["sampled"] for r in log[sum(hl):]]
+    assert sampled.headline_summary()["headlines"] == len(log)
+
+
+def test_a_sampled_headline_follows_the_policy() -> None:
+    """One headline position, its game generator varied over n copies: the sampled cards' frequencies are the
+    network's policy at temperature 1 over the legal headline cards."""
+    base = _headline_states(1)[1]   # the second side's, after the first's choice
+    n = 4000
+    states = []
+    for j in range(n):
+        st = base.clone()
+        st.rng_state = (0x9E3779B97F4A7C15 * (j + 1)) % (1 << 64)
+        states.append(st)
+    agent = RolloutRootAgent(_model(), "hl", RolloutConfig(k=1, worlds=1, horizon=0, headline_sample=True))
+    picks = agent.select_actions_batch(states)
+    lg, masks, _ = agent.root.last_forward
+    probs = rollout_root.policy_probs(lg[0], masks[0])
+    legal = np.flatnonzero(masks[0])
+    assert len(legal) > 2 and set(picks) <= set(int(a) for a in legal)
+    freq = np.bincount(picks, minlength=len(probs)) / n
+    sd = np.sqrt(probs * (1 - probs) / n)
+    assert np.all(np.abs(freq - probs) <= 5 * sd + 1e-9), (freq[legal], probs[legal])
+    assert 0.5 * np.abs(freq - probs).sum() < 0.04
+    # The root alone (k=1: the network's argmax) would have played one card every time.
+    assert len(set(picks)) > 2 and {r["root"] for r in agent.headline_log} == {int(np.argmax(np.where(
+        masks[0].astype(bool), lg[0], -np.inf)))}
+    # Reproducible: the same games draw the same cards.
+    again = RolloutRootAgent(_model(), "hl", RolloutConfig(k=1, worlds=1, horizon=0, headline_sample=True))
+    assert again.select_actions_batch([s.clone() for s in states]) == picks
+
+
+def test_the_sampled_headline_in_the_specs(tmp_path: Path) -> None:
+    path = tmp_path / "m.pt"
+    torch.save(_model().state_dict(), str(path))
+    _, cfg, label = rollout_spec_config(f"rollout:{path}:4:64:4:z2:earlier:own:keyed:aligned:box4:race16:hlsample")
+    assert cfg.headline_sample and label.endswith("-race16-hlsample-z2")
+    _, plain, plain_label = rollout_spec_config(f"rollout:{path}:4:64:4:z2:earlier:own:keyed:aligned:box4:race16")
+    assert not plain.headline_sample and "hlsample" not in plain_label
+    ames = ("N~rollout(k=4,worlds=64,horizon=4,rule=z2,stop=earlier,leaf=own,chance=keyed,aligned=true,box4=true,"
+            "race=16)")
+    net, spec = player_spec.parse_player_id(ames)
+    assert isinstance(spec, player_spec.Rollout) and spec.headline == "root"
+    assert player_spec.player_id(net, spec) == ames
+    assert player_spec.workbench_search(spec) == "rollout:4:64:4:z2:earlier:own:keyed:aligned:box4:race16"
+    hl = player_spec.parse_player_id(ames[:-1] + ",headline=sample)")[1]
+    assert player_spec.player_id(net, hl) == ames[:-1] + ",headline=sample)"
+    assert player_spec.load_spec(hl, "c.pt").endswith(":race16:hlsample")
+    assert player_spec.workbench_search(hl) is None
+    assert player_spec.spec_from_dict(player_spec.spec_to_dict(hl)) == hl
+    with pytest.raises(player_spec.PlayerSpecError):
+        player_spec.parse_player_id(ames[:-1] + ",headline=greedy)")

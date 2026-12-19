@@ -12,6 +12,45 @@
 
 namespace ts {
 
+namespace {
+
+// An Ops coup's targets for p: can_coup, and a region-locked free coup (Junta, Tear Down This Wall) kept to its region.
+// The mask's and ActionMask::coup_choice_targets' one statement of them.
+void ops_coup_targets(const GameState& state, Player p, uint8_t* mask_out) noexcept {
+    const auto& ctx = state.ctx();
+    Operations::get_coup_target_mask(state, p, mask_out);
+    if (free_action::region_locked(ctx.pending_op_card, ctx.event_granted_ops)) {
+        for (uint8_t i = 0; i < 84; ++i) {
+            const auto& c = MapData::get_country(i);
+            if (ctx.pending_op_card == card_ids::JUNTA) {
+                if (c.region != Region::CENTRAL_AMERICA && c.region != Region::SOUTH_AMERICA) mask_out[i] = 0;
+            } else if (c.region != Region::EUROPE) {
+                mask_out[i] = 0;
+            }
+        }
+    }
+}
+
+// The action rounds `p` has left this turn, this one included (StateMachine::action_rounds_this_turn).
+uint8_t action_rounds_left(const GameState& state, Player p) noexcept {
+    const uint8_t cap = StateMachine::action_rounds_this_turn(state, p);
+    return (state.action_round <= cap) ? static_cast<uint8_t>(cap - state.action_round + 1) : 0;
+}
+
+// Whether `p` holds scoring cards enough to need every action round left, this one included, to
+// play them. Holding a scoring card past the turn's end loses the game outright, so then nothing
+// that spends a round on anything else is offered: not the Missile Envy force, not a trap's
+// discard, and not the China Card (owner's ruling, 2026-12-02).
+bool scoring_cards_need_every_round(const GameState& state, Player p) noexcept {
+    uint8_t held = 0;
+    for (uint8_t i = 1; i <= 110; ++i) {
+        if (in_hand_of(state.card_locations[i], p) && CardData::is_scoring_card(i)) held++;
+    }
+    return held > 0 && held >= action_rounds_left(state, p);
+}
+
+}  // namespace
+
 void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t* out_size) noexcept {
     if (!mask_out || !out_size) return;
 
@@ -80,9 +119,10 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
             // branch fired 0 times over 20,000 fuzz games (3.57M steps) and all 300 corpus games.
 
             // 3. Forced play (Missile Envy). Action rounds only: the card must be used "during
-            // their next action round", so it constrains no headline. At turn 6's headline of
+            // their next action round", so it does not force the headline. At turn 6's headline of
             // ts-replayer game 114 the USSR held Missile Envy from a turn 5 exchange and the
-            // engine would let them headline nothing else.
+            // engine would let them headline nothing else. It does keep Missile Envy itself out
+            // of that headline (block 5): owed for Operations, it may not be headlined as an Event.
             //
             // Held scoring outranks the force and DEFERS it: holding scoring cards past the end
             // of the turn loses the game outright, so the obligation that can lose it wins, and
@@ -110,24 +150,9 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
                 state.forced_card_player == p &&
                 !envy_defers_to_trap &&
                 in_hand_of(state.card_locations[card_ids::MISSILE_ENVY], p)) {
-                uint8_t held = 0;
-                for (uint8_t i = 1; i <= 110; ++i) {
-                    if (in_hand_of(state.card_locations[i], p) && CardData::is_scoring_card(i)) {
-                        held++;
-                    }
-                }
-                uint8_t cap = (state.turn <= 3) ? 6 : 7;
-                const bool ar8 = (p == Player::US)
-                    ? (state.has_flag(effect_bits::NORTH_SEA_OIL_ACTIVE) ||
-                       SpaceRace::has_space_station_ar8(state, Player::US))
-                    : SpaceRace::has_space_station_ar8(state, Player::USSR);
-                if (state.turn >= 4 && ar8) cap = 8;
-                const uint8_t left = (state.action_round <= cap)
-                    ? static_cast<uint8_t>(cap - state.action_round + 1) : 0;
-
                 // The eighth action round is still theirs to leave, forced card or not (audit E-12).
                 const bool ar8_optional = state.action_round == 8;
-                if (held > 0 && held >= left) {
+                if (scoring_cards_need_every_round(state, p)) {
                     for (uint8_t i = 1; i <= 110; ++i) {
                         if (in_hand_of(state.card_locations[i], p) && CardData::is_scoring_card(i)) {
                             mask_out[i] = 1;
@@ -177,23 +202,7 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
                 // the USSR has spent two rounds discarding to Bear Trap and plays Central
                 // America Scoring on the last one; at turn 7 AR7 of game 237 the USSR lays
                 // Quagmire and the US plays Africa Scoring on the very next round.
-                uint8_t scoring_held = 0;
-                for (uint8_t i = 1; i <= 110; ++i) {
-                    if (in_hand_of(state.card_locations[i], p) && CardData::is_scoring_card(i)) {
-                        scoring_held++;
-                    }
-                }
-                uint8_t max_ar = (state.turn <= 3) ? 6 : 7;
-                const bool us_ar8 = state.has_flag(effect_bits::NORTH_SEA_OIL_ACTIVE) ||
-                                    SpaceRace::has_space_station_ar8(state, Player::US);
-                const bool ussr_ar8 = SpaceRace::has_space_station_ar8(state, Player::USSR);
-                if (state.turn >= 4 && ((p == Player::US && us_ar8) ||
-                                        (p == Player::USSR && ussr_ar8))) {
-                    max_ar = 8;
-                }
-                const uint8_t rounds_left = (state.action_round <= max_ar)
-                    ? static_cast<uint8_t>(max_ar - state.action_round + 1) : 0;
-                if (!has_2ops || scoring_held >= rounds_left) {
+                if (!has_2ops || scoring_cards_need_every_round(state, p)) {
                     for (uint8_t i = 1; i <= 110; ++i) {
                         if (in_hand_of(state.card_locations[i], p) && CardData::is_scoring_card(i)) {
                             mask_out[i] = 1;
@@ -209,9 +218,18 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
             }
 
             // 5. Standard Hand Selection
+            //
+            // A player who owes Missile Envy (it was played against them and they still hold it)
+            // may not headline it: it is owed for Operations on their next action round, and a
+            // headline would play it as an Event instead. US Missile Envy on turn N AR7 leaves the
+            // USSR holding it through turn N+1's headline, so they headline something else and
+            // play it on AR1 (owner, 2026-12-03).
+            const bool owes_missile_envy = state.forced_card_player == p &&
+                in_hand_of(state.card_locations[card_ids::MISSILE_ENVY], p);
             for (uint8_t i = 1; i <= 110; ++i) {
                 if (i == card_ids::THE_CHINA_CARD) continue; // China card handled below
                 if (state.current_phase == Phase::HEADLINE && i == card_ids::UN_INTERVENTION) continue;
+                if (state.current_phase == Phase::HEADLINE && i == card_ids::MISSILE_ENVY && owes_missile_envy) continue;
                 if (in_hand_of(state.card_locations[i], p)) {
                     mask_out[i] = 1;
                 }
@@ -233,8 +251,10 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
                 mask_out[0] = 1;
             }
 
-            // The China Card
-            if (state.china_card_holder == p && state.china_card_playable && state.current_phase != Phase::HEADLINE) {
+            // The China Card -- but not when the scoring cards held need every action round left:
+            // played then, it strands one, and the player loses at the turn's end (owner, 2026-12-02).
+            if (state.china_card_holder == p && state.china_card_playable && state.current_phase != Phase::HEADLINE &&
+                !scoring_cards_need_every_round(state, p)) {
                 mask_out[card_ids::THE_CHINA_CARD] = 1;
             }
             break;
@@ -481,17 +501,7 @@ void ActionMask::generate_mask(const GameState& state, uint8_t* mask_out, size_t
 
             // Standard Op Mode Node Selection
             if (ctx.op_mode == OpMode::COUP) {
-                Operations::get_coup_target_mask(state, p, mask_out);
-                if (free_action::region_locked(ctx.pending_op_card, ctx.event_granted_ops)) {
-                    for (uint8_t i = 0; i < 84; ++i) {
-                        const auto& c = MapData::get_country(i);
-                        if (ctx.pending_op_card == card_ids::JUNTA) {
-                            if (c.region != Region::CENTRAL_AMERICA && c.region != Region::SOUTH_AMERICA) mask_out[i] = 0;
-                        } else if (c.region != Region::EUROPE) {
-                            mask_out[i] = 0;
-                        }
-                    }
-                }
+                ops_coup_targets(state, p, mask_out);
             } else if (ctx.op_mode == OpMode::REALIGN) {
                 Operations::get_realign_target_mask(state, p, mask_out);
                 Operations::mask_region_budget(state, p, /*influence=*/false, mask_out);
@@ -989,6 +999,22 @@ int16_t ActionMask::encode_micro_action_212(const GameState& state, const MicroA
         default:
             return -1;
     }
+}
+
+bool ActionMask::coup_choice_targets(const GameState& state, uint8_t* out_84) noexcept {
+    const auto& ctx = state.ctx();
+    if (ctx.decision_type != DecisionType::POINT_NODE || ctx.decision_player == Player::NONE) return false;
+    if (ctx.resolving_card == card_ids::CHE || ctx.resolving_card == card_ids::ORTEGA_ELECTED_IN_NICARAGUA) {
+        // The Event's own coup: its targets are what generate_mask's POINT_NODE asks the card for.
+        uint8_t buf[256] = {};
+        size_t n = 84;
+        CardHandlers::get_event_action_mask(state, buf, &n);
+        std::memcpy(out_84, buf, 84);
+        return true;
+    }
+    if (ctx.resolving_card != 0 || state.current_phase == Phase::SETUP || ctx.op_mode != OpMode::COUP) return false;
+    ops_coup_targets(state, ctx.decision_player, out_84);
+    return true;
 }
 
 } // namespace ts

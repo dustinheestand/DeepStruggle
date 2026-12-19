@@ -1,4 +1,5 @@
 #include "ts/card_handlers.hpp"
+#include "ts/turn_record.hpp"
 #include "ts/defcon.hpp"
 #include "ts/invariant.hpp"
 #include "ts/war_events.hpp"
@@ -144,80 +145,36 @@ bool trigger_missile_envy(GameState& state, Player p) noexcept {
     // so the event can otherwise find the very card in front of it.
     const uint8_t best_ops = CardHandlers::highest_takeable_ops(state, opp);
     uint8_t tied_cnt = 0;
-    uint8_t first_tied = 0;
     for (uint8_t i = 1; i <= 110; ++i) {
-        if (!CardHandlers::missile_envy_may_take(state, i, opp, best_ops)) continue;
-        if (tied_cnt == 0) first_tied = i;
-        tied_cnt++;
+        if (CardHandlers::missile_envy_may_take(state, i, opp, best_ops)) tied_cnt++;
     }
 
-    if (tied_cnt == 0) return true;
-
-    // Under ALWAYS_ASK_DISCARD the giver is asked even when one card qualifies (the mask then
-    // holds just that card): exchanging at once told the Missile Envy player there was no tie,
-    // which at a table nobody learns. Read on either seat, as for Blockade.
-    if (tied_cnt == 1 && !either_seat_plays_rule(state, obs_features::ALWAYS_ASK_DISCARD)) {
-        uint8_t chosen_card = first_tied;
-        // Exchange cards
-        // Both halves of the exchange are public: the opponent hands over a named card and
-        // receives Missile Envy in return, so each side has seen the other's new card.
-        state.card_locations[chosen_card] = hand_of(p, /*known=*/true);
+    // Nothing to take (an empty hand, or only scoring cards): the player gets nothing, but Missile
+    // Envy is still given to the opponent, who must play it on their next action round as usual
+    // (owner's ruling, 2026-12-02). Returning without the hand-over left the card in the player's
+    // own hand, where keeps_own_card_location kept it -- playable again every action round.
+    if (tied_cnt == 0) {
         state.card_locations[card_ids::MISSILE_ENVY] = hand_of(opp, /*known=*/true);
-        state.release_handed_over_card(card_ids::MISSILE_ENVY);   // fix verification V-1 / V-2
+        state.release_handed_over_card(card_ids::MISSILE_ENVY);
         state.forced_card_player = opp;
         state.forced_card_id = card_ids::MISSILE_ENVY;
-
-        const auto& c_info = CardData::get_card(chosen_card);
-        // UN Intervention "cannot be played during the Headline Phase": taken by a headlined Missile
-        // Envy it is used for its Ops, as Star Wars and Grain Sales already refuse it there (audit
-        // E-11, 2026-11-22; engine/AGENTS.md section 23).
-        const bool un_in_headline = chosen_card == card_ids::UN_INTERVENTION && state.current_phase == Phase::HEADLINE;
-        if ((c_info.side == p || c_info.side == Player::NONE) && !un_in_headline) {
-            // Event occurs immediately
-            if (!state.push_context()) {
-                invariant_failed("event chain too deep; card", static_cast<int>(chosen_card));
-            }
-            state.ctx().decision_player = p;
-            state.ctx().resolving_card = chosen_card;
-            const bool fired = CardHandlers::event_has_effect(state, chosen_card, p);
-            bool done = CardHandlers::trigger_event(state, chosen_card, p);
-            CardHandlers::relocate_played_card(state, chosen_card, fired,
-                                               CardHandlers::Handover::Respect);
-            if (done) state.pop_context();
-            return done;
-        } else {
-            // Use for Ops (opponent event does NOT occur)
-            state.ctx().pending_op_card = chosen_card;
-            Operations::grant_card_ops_to_ctx(state, chosen_card, p);
-            state.ctx().decision_player = p;
-            state.ctx().decision_type = DecisionType::SELECT_OP_MODE;
-            state.ctx().timing_branch = 255;
-            // Two different questions read two different fields, and 255 only answers one of
-            // them. It stops the Event *firing* -- the guard in advance_after_ops requires
-            // OPS_FIRST -- but event_occurred_on_ops_play, which decides whether a starred card
-            // is removed from the game or discarded, never looks at timing_branch: it asks
-            // is_opponent_card and this flag. Without it the taken card counted as an Event that
-            // occurred, so the USSR taking NATO and spending its 4 Ops removed NATO from the
-            // game for good. UN Intervention, the other card that plays an opponent's card
-            // without its Event, has always set this.
-            state.ctx().suppress_op_card_event = 1;
-            state.ctx().resolving_card = 0;
-            return false;
-        }
-    } else {
-        // Opponent selects which tied card to give (or, under ALWAYS_ASK_DISCARD, hands over
-        // the only one). Which cards those are is recomputed from
-        // their hand wherever it is asked -- the mask and the validation both do it -- so the
-        // tie is not written down anywhere it could go stale.
-        state.ctx().decision_player = opp;
-        state.ctx().decision_type = DecisionType::SELECT_CARD;
-        state.ctx().remaining_steps = 1;
-        // P17 6.1: set, not inherited. "If 2 or more cards are tied, opponent chooses" --
-        // choosing is not optional, and declining is not one of the things they may do.
-        state.ctx().allow_early_stop = 0;
-        state.ctx().resolving_card = card_ids::MISSILE_ENVY;
-        return false;
+        return true;
     }
+
+    // The giver is always asked which card to hand over, even when only one qualifies (the mask then holds
+    // just that card): exchanging at once told the Missile Envy player there was no tie, which at a table
+    // nobody learns -- a person's rule bit from 2026-11-18 (ALWAYS_ASK_DISCARD), the only path since
+    // 2026-12-14 (owner: "Delete shortcuts"). The answer makes the exchange (CardHandlers::handle_event_step).
+    // Which cards qualify is recomputed from the hand wherever it is asked -- the mask and the validation
+    // both do it -- so the tie is not written down anywhere it could go stale.
+    state.ctx().decision_player = opp;
+    state.ctx().decision_type = DecisionType::SELECT_CARD;
+    state.ctx().remaining_steps = 1;
+    // P17 6.1: set, not inherited. "If 2 or more cards are tied, opponent chooses" --
+    // choosing is not optional, and declining is not one of the things they may do.
+    state.ctx().allow_early_stop = 0;
+    state.ctx().resolving_card = card_ids::MISSILE_ENVY;
+    return false;
 }
 
 bool trigger_we_will_bury_you(GameState& state, Player p) noexcept {
@@ -440,6 +397,7 @@ bool trigger_grain_sales(GameState& state, Player p) noexcept {
 
     uint32_t chosen_idx = Prng::random_index(state.rng_state, cnt);
     uint8_t chosen_card = ussr_cards[chosen_idx];
+    turn_record::stage_draw(Player::US, card_ids::GRAIN_SALES, chosen_card);   // P65: drawn, public to both
     // Drawn out of the USSR hand and shown to the US, which is a location and not a note kept
     // beside one. PEEKED_TEMP is where the engine already puts a card someone is looking at,
     // and it is what the observation reads, so the player being asked to keep or return the

@@ -326,7 +326,11 @@ E8.1's rules plus every engine fix of the 2026-11-22 audit (`engine/AGENTS.md` �
 `ts.obs_size_for(features)` is the width, and the batch runner holds a set per env and side
 (`set_obs_features(us, ussr)`), zero-padding rows to the widest so models with different sets share
 a batch. Training pools require every member, including fixed and league opponents, to have the
-learner's exact feature bits; equal observation widths are insufficient. Blocks so far:
+learner's exact feature bits; equal observation widths are insufficient. The exception is one fixed opponent in
+every env with the learner's seat locked (`--opponent-frac 1.0 --opponent-lock-side`): it may differ in rule bits, and
+under `--per-player-gae --update-learner-rows-only` (no learner target reads a value at its rows) in observation bits
+too, each seat observed and ruled in its own set (`OpponentPool.opponent_own_view`; 2026-11-28, the J1 / B6 exploiters
+of R185). Blocks so far:
 `OPS_BUDGET` (bit 1, 3 floats; P30 C4) and `HEADLINE_REVEAL` (bit 2, no width:
 it shows the box-4 holder the opponent's revealed headline in the base's card rows, for models trained with it;
 2026-10-20). `OPP_EVENT_GATED` (bit 3, `opp_event_gated`, 2026-11-06) is a *rule bit*: no width and no
@@ -340,9 +344,37 @@ plays neither. Two observation bits of no width let a network see its run's orde
 the mask in the "I can place here" slot, made V1 worse) and `PLACEMENT_ORDER` (bit 8, that slot keeps access and
 marks only order-blocked countries 0.5). `OWN_EVENT_GATED` (bit 9) and `ALWAYS_ASK_DISCARD` (bit 10, 2026-11-11) are
 rule bits a person plays and no network does (no training name): no Event offered that would do nothing, and Blockade
-/ Latin American Debt Crisis always ask the US, Missile Envy its giver (`engine/AGENTS.md` §22). A seat plays the rule bits of the feature set it is observed in, a
+/ Latin American Debt Crisis always ask the US, Missile Envy its giver (`engine/AGENTS.md` §22). `LAST_PLAY` (bit 14,
+`last_play`, 176 floats, owner 2026-11-29, P59; opt-in, not a default) is the opponent's last completed card play: per
+country the change of its Influence and of the decider's / 4 (LadderNet joins them to each country's row), how the card
+was used, its Ops, whose Event, whether this turn; the engine keeps each side's record in the state (`engine/AGENTS.md`
+§25, no rule reads it: games and the digest unchanged), `--resume-add-features last_play` branches a trained state into
+it with zero new input columns, and A42 is A40 reading it. `OWN_KNOWN` (bit 15, `own_known`, no width, owner
+2026-11-30, P60 form A; opt-in, not a default) sets card slot 2 (KNOWN_OPPONENT_HAND) also on my own cards whose holder is
+public (a hand card the opponent knows, the China card I hold, my revealed headline), so such a row carries MY_HAND and
+KNOWN_OPPONENT_HAND together (`engine/AGENTS.md` §26). `COUP_LOSS_SLOT` (bit 16, `coup_loss_slot`, no width, owner
+2026-12-09) makes board slot 7 ("a coup here loses the game") the coup's own outcome (`Operations::coup_loses_game`)
+among the coups the mover may make now (at its own coup-target choice, only the targets that choice offers): every one
+under a Cuban Missile Crisis the mover cannot pay off, otherwise a DEFCON-lowering coup at DEFCON <= 2
+(Nuclear Subs spares the US's); without it the slot is the one every earlier network read, every battleground coup at
+DEFCON <= 2 (a3ca5c9 had changed the base in place; `engine/AGENTS.md` §28). **It joined the default `--obs-features`
+of new runs on 2026-12-09**; an A code names it, so earlier runs keep their codes, and `--resume-add-features
+coup_loss_slot` branches a trained state into it. An evaluation adds it to a trained network's view with the player
+spec `obsbits:+coup_loss_slot:<spec>` (`tools/lib/player_agent.py`). A seat plays the rule bits of the feature set it is observed in, a
 search both sides of its tree under its own network's, and a person in the web page every rule bit; an
 unseated side plays the rule from before every bit, so the unseated engine is E8's.
+Three observation bits of no width fix the base view (owner, 2026-11-26): `UNCAPPED_DEFICIT` (bit 11,
+`uncapped_deficit`: board slots 24-25 without their cap of 2.0, whose freeze past a 10-point margin let every network's
+placement probability climb back to ~1 at 40-80 influence), `HONEST_CONTEXT` (bit 12, `honest_context`: op mode 80-82
+only once chosen, ALLOW_EARLY_STOP 86 the mask's CONFIRM_DONE, TIMING_OPS_FIRST 87 only while an ops-first opponent Event
+is owed) and `RELATIVE_EFFECTS` (bit 13, `relative_effects`: the effect bits 12-56 in the observer's frame, mirrored
+pairs swapped for the USSR, the space-attempt slots the observer's own). **They are in the default `--obs-features` of
+every new run since 2026-11-26** (`headline_reveal opp_event_gated uncapped_deficit honest_context relative_effects`,
+plus `coup_loss_slot` since 2026-12-09); an A code names them, so earlier runs keep their codes, and continuing an
+earlier E9 run needs `--obs-features headline_reveal opp_event_gated` (or the run's own recorded set). A trained state is branched into them with
+`--resume-add-features uncapped_deficit honest_context relative_effects`: the network, pi_ref and the restored pool
+gain the bits, and for relative_effects an A39 state's USSR network's global input columns (and Adam moments) are
+permuted so it computes what it did (`ai/training/feature_branch.py`; refused for a network reading both sides).
 Adding a block still needs the owner.
 
 **AI (`ai/`):** the current lineage is LadderNet (`models/ladder_net.py`, `--arch ladder`), the

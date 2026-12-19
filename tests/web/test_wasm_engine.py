@@ -25,7 +25,7 @@ import torch
 
 import ts_engine as ts
 from ai.search.belief import _hypothesis_obs
-from tests.bindings.test_obs_features import _box4_headline
+from tests.bindings.test_obs_features import _box4_headline, _stacked
 from tools.lib.engine_fingerprint import fingerprint
 from tools.lib.game_step import drain_chance
 
@@ -72,6 +72,46 @@ def test_the_page_shows_a_reveal_model_the_box4_headline_as_python_does(tmp_path
     assert wasm["unknown_width"] == 0
 
 
+def test_the_page_shows_an_uncapped_model_the_margin_past_ten_as_python_does(tmp_path) -> None:
+    """UNCAPPED_DEFICIT (2026-11-26) edits base slots 24-25 at no width: with the USSR's 40 influence in West Germany
+    the page's observation under it is Python's, byte for byte, and differs from the capped base."""
+    state = _stacked()
+    path = tmp_path / "obs.json"
+    un = int(ts.OBS_FEATURE_UNCAPPED_DEFICIT)
+    path.write_text(json.dumps({"save": state.to_save_json(), "features": [0, un]}))
+    wasm = _node("obs", str(path))
+    assert "error" not in wasm, wasm.get("error")
+    for f in (0, un):
+        for p, side in ((1, ts.Player.US), (-1, ts.Player.USSR)):
+            want = hashlib.sha256(np.asarray(ts.extract_observation_features(state, side, f),
+                                             dtype=np.float32).tobytes()).hexdigest()
+            assert wasm["obs"][f"{f}:{p}"] == want, f"features {f}, side {p}"
+    assert wasm["obs"][f"{un}:1"] != wasm["obs"]["0:1"] and wasm["obs"][f"{un}:-1"] != wasm["obs"]["0:-1"]
+
+
+def test_the_page_reads_slot_7_under_nuclear_subs_as_python_does(tmp_path) -> None:
+    """COUP_LOSS_SLOT (owner, 2026-12-09) edits base board slot 7 at no width: under Nuclear Subs at DEFCON 2 a model
+    trained without it gets the old slot (every battleground coup loses) and one trained with it the coup's own rule, in
+    the page byte for byte as in Python; the two differ for the US only."""
+    state = ts.GameState()
+    ts.Engine.init_game(state, 3)
+    ng = next(i for i in range(84) if ts.MapData.get_country_info(i)["name"] == "Nigeria")
+    state.set_country(ng, 1, 1)
+    state.defcon = 2
+    state.set_flag(ts.EffectBits.NUCLEAR_SUBS_ACTIVE)
+    subs = int(ts.OBS_FEATURE_COUP_LOSS_SLOT)
+    path = tmp_path / "obs.json"
+    path.write_text(json.dumps({"save": state.to_save_json(), "features": [0, subs]}))
+    wasm = _node("obs", str(path))
+    assert "error" not in wasm, wasm.get("error")
+    for f in (0, subs):
+        for p, side in ((1, ts.Player.US), (-1, ts.Player.USSR)):
+            want = hashlib.sha256(np.asarray(ts.extract_observation_features(state, side, f),
+                                             dtype=np.float32).tobytes()).hexdigest()
+            assert wasm["obs"][f"{f}:{p}"] == want, f"features {f}, side {p}"
+    assert wasm["obs"][f"{subs}:1"] != wasm["obs"]["0:1"] and wasm["obs"][f"{subs}:-1"] == wasm["obs"]["0:-1"]
+
+
 def test_whole_games_match_the_native_engine() -> None:
     native_digest, native_steps = ts.selftest_digest(200)
     wasm = _node("selftest", "200")
@@ -81,8 +121,47 @@ def test_whole_games_match_the_native_engine() -> None:
         f"(digest {wasm['digest']:08x} vs {native_digest:08x})")
 
 
+def test_the_first_headline_alone_stands_on_no_decision(tmp_path) -> None:
+    """ts_first_headline_json stops a copy between the two headlines, where nobody decides. The pause left
+    the first headline's last frame open -- often a POINT_NODE with every point placed -- and the display
+    state built its masks, reporting a false "POINT_NODE with no legal target" anomaly (the whole state, on
+    stderr) for about a quarter of the headlines that paused (2026-12-02)."""
+    games = []
+    for seed in range(1, 31):
+        state = ts.GameState()
+        ts.Engine.init_game(state, seed)
+        drain_chance(state)
+        rng = random.Random(seed)
+        actions: List[List[int]] = []
+        while not ts.Engine.is_terminal(state) and len(actions) < 3000:
+            legal = [int(i) for i in np.nonzero(ts.get_flat_action_mask(state, False))[0]]
+            ma = ts.decode_flat_action(state, rng.choice(legal))
+            actions.append([int(ma.decision_type), int(ma.primary_id), int(ma.secondary_id), int(ma.flags)])
+            ts.Engine.step(state, ma)
+            drain_chance(state)
+        games.append({"seed": seed, "actions": actions})
+    path = tmp_path / "games.json"
+    path.write_text(json.dumps({"games": games}))
+
+    assert os.path.exists(MODULE), f"no WebAssembly engine at {MODULE}: build it with tools/scripts/build_web.sh --engine"
+    node = shutil.which("node")
+    assert node, "node is needed to run the WebAssembly engine"
+    out = subprocess.run([node, RUNNER, MODULE, "headlines", str(path)], capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert "error" not in got, got.get("error")
+    assert len(got["paused"]) >= 30, "too few headlines paused to tell anything"
+    assert all(p == ["NONE", 0] for p in got["paused"]), sorted({tuple(p) for p in got["paused"]})
+    assert "ts engine anomaly" not in out.stderr, out.stderr[:2000]
+
+
 #: The feature sets a model can read, each checked as the page builds it for such a model.
-FEATURE_SETS = [int(ts.OBS_FEATURE_OPS_BUDGET), int(ts.OBS_FEATURE_HEADLINE_REVEAL), int(ts.OBS_FEATURES_ALL)]
+FEATURE_SETS = [int(ts.OBS_FEATURE_OPS_BUDGET), int(ts.OBS_FEATURE_HEADLINE_REVEAL), int(ts.OBS_FEATURE_UNCAPPED_DEFICIT),
+                int(ts.OBS_FEATURE_HONEST_CONTEXT), int(ts.OBS_FEATURE_RELATIVE_EFFECTS), int(ts.OBS_FEATURE_LAST_PLAY),
+                int(ts.OBS_FEATURE_OWN_KNOWN), int(ts.OBS_FEATURE_COUP_LOSS_SLOT),
+                # 2026-12-15: HONEST_CONTEXT's global 86 is the decider's alone, and LEAKY_STOP its OFF switch.
+                int(ts.OBS_FEATURE_HONEST_CONTEXT) | int(ts.OBS_FEATURE_LEAKY_STOP),
+                int(ts.OBS_FEATURES_ALL)]
 
 
 @pytest.mark.parametrize("seed", [11, 58])

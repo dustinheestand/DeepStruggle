@@ -77,6 +77,12 @@ draw, from the run's own members only, and consume the pool's random stream exac
 league's draws use a stream of their own, so a pool without league members, or with `league_frac`
 0, plays the same sequence it did before this change. A member evicted mid-game hands its games to
 the own pool for the rest of the episode (`opp_league_orphaned_games`).
+
+**Seat-true fixed members (owner, 2026-11-27).** Fixed members given a seat (`seats` on own-group members, from
+`--opponent-checkpoints ... --opponent-seat us|ussr`) play that seat only: every one takes the same seat and the learner
+is locked to the other in every mixed env, so a single-side network (one side of a `--ladder-side-nets` run trained
+alone) is never asked to play the seat it was never trained in. With `per_game_own` each game keeps one member, drawn
+evenly from the game stream. `opp_m<id>_games` / `opp_m<id>_win_rate` report each, `opp_wrong_seat_games` must stay 0.
 """
 from __future__ import annotations
 
@@ -114,7 +120,8 @@ class OpponentPool:
                  league_frac: Optional[float] = None, obs_features: Optional[int] = None,
                  seats: Optional[Sequence[Optional[int]]] = None, per_game_own: bool = False,
                  prior_window: int = 0, prior_turn_weight: Tuple[float, float] = (1.0, 1.0),
-                 eviction: str = "spread", opponent_obs_features: Optional[int] = None) -> None:
+                 eviction: str = "spread", opponent_obs_features: Optional[int] = None,
+                 opponent_own_view: bool = False) -> None:
         if not nets:
             raise ValueError("OpponentPool needs at least one frozen network")
         if capacity < 1:
@@ -148,17 +155,25 @@ class OpponentPool:
         # alone do not imply equal semantics (HEADLINE_REVEAL changes existing slots).
         self.obs_features = model_obs_features(self.nets[0]) if obs_features is None else obs_features
         #: The feature set the frozen side is seated with. Normally the learner's. A fixed opponent may differ from
-        #: the learner in rule bits only (ts.OBS_FEATURES_RULES: no width, no observation content), so its rows read
-        #: the learner's observation unchanged while its seat plays its own rules -- as in a tournament. Only for a
-        #: fixed opponent in every environment with the learner's side locked, so each seat's rules never change.
+        #: the learner in rule bits (ts.OBS_FEATURES_RULES: no width, no observation content), so its seat plays its
+        #: own rules -- as in a tournament. Only for a fixed opponent in every environment with the learner's side
+        #: locked, so each seat's set never changes.
+        #:
+        #: `opponent_own_view` (2026-11-28, the per-seat exploiters of R185 from J1 / B6): it may then differ in
+        #: observation bits too. The runner builds every row in the set of the seat it is read for (the frozen seat's
+        #: decisions, afterstate moments and pre-deal rows in the opponent's set, the learner's in its own), so each
+        #: network reads its own view. The learner's critic still runs over the opponent's rows (one pass over the
+        #: batch) and misreads them, so the caller must guarantee no learner target reads a value there: per-player
+        #: GAE with the update on the learner's rows only (NashPGTrainer checks it before every rollout).
         self.opponent_obs_features = self.obs_features if opponent_obs_features is None else int(opponent_obs_features)
+        self.opponent_own_view = bool(opponent_own_view)
         if self.opponent_obs_features != self.obs_features:
             diff = self.opponent_obs_features ^ self.obs_features
-            if diff & ~int(ts.OBS_FEATURES_RULES):
+            if diff & ~int(ts.OBS_FEATURES_RULES) and not self.opponent_own_view:
                 raise ValueError(f"opponent observation features {self.opponent_obs_features:#x} differ from the "
                                  f"learner's {self.obs_features:#x} in observation bits, not only rule bits")
             if lock_learner_side is None or frac < 1.0:
-                raise ValueError("an opponent with its own rule bits needs the learner's side locked and every "
+                raise ValueError("an opponent with its own feature bits needs the learner's side locked and every "
                                  "environment mixed (--opponent-lock-side, --opponent-frac 1.0)")
         for net in self.nets:
             self._check_obs_features(net)
@@ -211,6 +226,14 @@ class OpponentPool:
             raise ValueError("seats must give one seat per seed net")
         self.seats: List[Optional[int]] = [self._check_seat(x) for x in seats] if seats is not None \
             else [None] * len(self.nets)
+        # Seat-true fixed members (--opponent-seat, 2026-11-27): an own-group member with a seat plays it in every one of
+        # its games, so the learner must be locked to the other seat in every mixed env.
+        _own_seats = {x for x, g in zip(self.seats, self.groups) if g == "self" and x is not None}
+        if _own_seats and (len(_own_seats) > 1 or lock_learner_side is None
+                           or int(lock_learner_side) != -next(iter(_own_seats))
+                           or any(x is None for x, g in zip(self.seats, self.groups) if g == "self")):
+            raise ValueError("seated own-pool members must all take one seat, with the learner locked to the other "
+                             f"(seats {self.seats}, learner side {lock_learner_side})")
         #: The league's own random stream: per-episode league draws never touch `self.rng`, so the
         #: own pool's sequence is unchanged whatever the league does.
         self.league_rng = random.Random((int(seed) * 1_000_003) ^ 0x1EA6)
@@ -337,7 +360,8 @@ class OpponentPool:
 
     def seat_features(self) -> Tuple[np.ndarray, np.ndarray]:
         """(US, USSR) feature set of each environment's seats: the learner's, and on the frozen side the
-        opponent's (which differs only in rule bits, and only under a locked side in every environment)."""
+        opponent's (which differs only under a locked side in every environment: in rule bits, or with
+        `opponent_own_view` in observation bits too)."""
         us = np.full(self.num_envs, self.obs_features, dtype=np.uint32)
         ussr = us.copy()
         if self.opponent_obs_features != self.obs_features:
@@ -346,6 +370,12 @@ class OpponentPool:
             us[frozen_us] = self.opponent_obs_features
             ussr[frozen_ussr] = self.opponent_obs_features
         return us, ussr
+
+    @property
+    def observation_bits_differ(self) -> int:
+        """The observation bits (not rule bits) in which the frozen seat's set differs from the learner's; 0 unless
+        `opponent_own_view`."""
+        return (self.opponent_obs_features ^ self.obs_features) & ~int(ts.OBS_FEATURES_RULES)
 
     def _register(self) -> int:
         """Give the newest net a stable id and zeroed statistics."""
@@ -649,25 +679,31 @@ class OpponentPool:
         w1, w10 = self.prior_turn_weight
         return w1 + (w10 - w1) * (t - 1) / 9.0
 
-    def prior_shift(self, decision_players: np.ndarray, turns: np.ndarray) -> np.ndarray:
+    def prior_shift(self, decision_players: np.ndarray, turns: np.ndarray,
+                    learner_rows_only: bool = False) -> np.ndarray:
         """Per env, the log-odds shift on the critic's win probability at the current decision: +w(turn) beta
         where the learner decides in a pool game with a whole-game member, -w(turn) beta where the member
-        decides (the critic reads from the decider's side), 0 in self-play and in games without a member."""
+        decides (the critic reads from the decider's side), 0 in self-play and in games without a member.
+        `learner_rows_only` (--update-learner-rows-only, 2026-11-28): 0 where the member decides too -- those rows are
+        out of every loss, and under --side-independent-update their value is the learner's OTHER network's, which
+        the learner's seat's statistics must not reach."""
         out = np.zeros(self.num_envs, dtype=np.float32)
         if not self.prior_window:
             return out
         dp = np.asarray(decision_players, dtype=np.int8)
         for i in np.flatnonzero(self.is_mixed & (self.env_member >= 0)):
             side = int(self.learner_side[i])
-            if dp[i] not in (side, -side):
+            if dp[i] not in ((side,) if learner_rows_only else (side, -side)):
                 continue
             b = self.prior_turn_w(int(turns[i])) * self.prior_beta(int(self.env_member[i]), side)
             out[i] = b if dp[i] == side else -b
         return out
 
-    def prior_terms(self, decision_players: np.ndarray, turns: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def prior_terms(self, decision_players: np.ndarray, turns: np.ndarray,
+                    learner_rows_only: bool = False) -> Tuple[np.ndarray, np.ndarray]:
         """Per env, beta signed by the decider (+ learner, - member, 0 in self-play and games without a member)
-        and the turn line w(turn): the two factors of `prior_shift`, for a gain the critic learns (P46, arms A/B)."""
+        and the turn line w(turn): the two factors of `prior_shift`, for a gain the critic learns (P46, arms A/B).
+        `learner_rows_only`: as `prior_shift`'s."""
         beta = np.zeros(self.num_envs, dtype=np.float32)
         wline = np.zeros(self.num_envs, dtype=np.float32)
         if not self.prior_window:
@@ -675,12 +711,47 @@ class OpponentPool:
         dp = np.asarray(decision_players, dtype=np.int8)
         for i in np.flatnonzero(self.is_mixed & (self.env_member >= 0)):
             side = int(self.learner_side[i])
-            if dp[i] not in (side, -side):
+            if dp[i] not in ((side,) if learner_rows_only else (side, -side)):
                 continue
             b = self.prior_beta(int(self.env_member[i]), side)
             beta[i] = b if dp[i] == side else -b
             wline[i] = self.prior_turn_w(int(turns[i]))
         return beta, wline
+
+    def prior_seat_beta(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Per env, (the learner's seat in its game against a whole-game member, +1 / -1, else 0; that member's beta in
+        that seat, else 0): read at a decision, the prior of every moment of that game's step -- the afterstate and
+        pre-deal rows the step files (2026-11-28) take it with the sign of their side, as decision rows do."""
+        seat = np.zeros(self.num_envs, dtype=np.int8)
+        beta = np.zeros(self.num_envs, dtype=np.float32)
+        if not self.prior_window:
+            return seat, beta
+        idx = np.flatnonzero(self.is_mixed & (self.env_member >= 0))
+        if not idx.size:
+            return seat, beta
+        sides = self.learner_side[idx].astype(np.int8)
+        members = self.env_member[idx]
+        seat[idx] = sides
+        cache: Dict[tuple, float] = {}
+        for j, (m, s_) in enumerate(zip(members.tolist(), sides.tolist())):
+            key = (int(m), int(s_))
+            if key not in cache:
+                cache[key] = self.prior_beta(*key)
+            beta[idx[j]] = cache[key]
+        return seat, beta
+
+    def restore_prior(self, blob: Dict[str, Any]) -> bool:
+        """A fixed pool's critic-prior table from a saved pool record (`state_dict`), when that record holds exactly
+        these members (the same files in the same order, so the same ids): a resume keeps the running scores instead
+        of starting every member at 50% again. Returns whether it restored."""
+        if not self.prior_window or list(blob.get("paths", [])) != list(self.paths) or not any(self.paths):
+            return False
+        if [int(x) for x in blob.get("ids", [])] != [int(x) for x in self.ids]:
+            return False
+        keep = set(self.ids)
+        self.prior_rate = {(int(o), int(s_)): float(v) for o, s_, v in blob.get("prior_rate", []) if int(o) in keep}
+        self.prior_sp_us = float(blob.get("prior_sp_us", 0.5))
+        return True
 
     def prior_selfplay(self, victory_points: float) -> None:
         """Fold one self-play game's result into the running US score (draws count half)."""
@@ -928,6 +999,15 @@ class OpponentPool:
             out["opp_league_frac_envs"] = float((self.env_member >= 0).mean())
             out["opp_league_wrong_seat_games"] = float(self.league_wrong_seat_games)
             out["opp_league_orphaned_games"] = float(self.league_orphaned_games)
+        seated = [i for i in self._members("self") if self.seats[i] is not None]
+        if seated:
+            # --opponent-seat: each seat-true member's games and the learner's whole-run score against it (Beta-
+            # smoothed, by exposure); and games in which a member sat in the learner's seat (must stay 0).
+            for i in seated:
+                oid = self.ids[i]
+                out[f"opp_m{oid}_games"] = float(self.games.get(oid, 0.0))
+                out[f"opp_m{oid}_win_rate"] = float(self.win_rate(oid))
+            out["opp_wrong_seat_games"] = float(self.league_wrong_seat_games)
         if self.per_game_own:
             mixed = self.is_mixed
             out["opp_per_game_frac"] = float((self.env_member[mixed] >= 0).mean()) if mixed.any() else 0.0
@@ -945,6 +1025,8 @@ class OpponentPool:
                         out[f"opp_prior_m{oid}_beta_{name}"] = float(b)
             if betas:
                 out["opp_prior_beta_abs_mean"] = float(sum(betas) / len(betas))
+        # The LEARNER's whole-run score against each member (Beta-smoothed toward 0.5), averaged over members: not the
+        # opponent's rate and not a recent one. The learner's recent results per seat: vs_opp_* (opponent_games.py).
         rates = [self.win_rate(oid) for oid in self.ids]
         played = [self.games.get(oid, 0.0) for oid in self.ids]
         if rates:

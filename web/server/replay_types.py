@@ -45,6 +45,16 @@ class EventTrackDict(TypedDict):
     defcon_delta: int
 
 
+class LastPlayDict(TypedDict):
+    """One side's last completed card play (P59, GameState::last_play): its card (0 before its first), how it was used
+    (EVENT, INFLUENCE, COUP, REALIGN, SPACE, or NONE for a trap's discard), the turn, and the countries whose Influence
+    it changed, each as [country id, the player's own change, the other side's change]."""
+    card_id: int
+    use: str
+    turn: int
+    changes: List[List[int]]
+
+
 class ChinaCardDict(TypedDict, total=False):
     """Serialization format for China card status."""
     holder: str
@@ -149,6 +159,8 @@ class GameStateDict(TypedDict, total=False):
     last_opp_die_roll: int
     die_roll: DieRollDict
     event_tracks: List[EventTrackDict]
+    # P59: each side's last completed card play, by side ("US", "USSR").
+    last_play: Dict[str, LastPlayDict]
     space_turns_used: Dict[str, int]
     china_card: ChinaCardDict
     flags: List[str]
@@ -188,6 +200,37 @@ class SaveEventTrackDict(TypedDict):
     card_id: int
     vp_delta: int
     defcon_delta: int
+
+
+class SaveLastPlayDict(TypedDict):
+    """One side's last completed card play in a save (`last_play`, US then USSR; P59): card, use (PlayUse's integer),
+    turn, and the change of the player's own and the other side's Influence in each of the 84 countries."""
+    card: int
+    use: int
+    turn: int
+    own_delta: List[int]
+    other_delta: List[int]
+
+
+class SaveOpenPlayDict(TypedDict):
+    """The card play in progress in a save (`open_play`; P59): its owner (0: none), card, use so far, turn, the second
+    headline committed with the first (recorded even when an Event cancels its card), and the board at its card choice."""
+    owner: int
+    card: int
+    use: int
+    turn: int
+    next_headline_card: int
+    next_headline_owner: int
+    us_start: List[int]
+    ussr_start: List[int]
+
+
+class SaveTurnRecordDict(TypedDict):
+    """The turn record in a save (`turn_record`; P65): its entries in order, each its 9 bytes (TurnRecordEntry's
+    layout: the head byte, then a little-endian 64-bit field of primary, secondary, card, the four influences,
+    country, DEFCON and VP), and whether the turn overflowed it (1)."""
+    entries: List[List[int]]
+    overflow: int
 
 
 class SaveDecisionFrameDict(TypedDict, total=False):
@@ -253,6 +296,11 @@ class SaveStateDict(TypedDict, total=False):
     last_opp_die_roll: int
     last_roll: SaveRollDict
     last_event_tracks: List[SaveEventTrackDict]
+    # P59: the last card plays and the play in progress, once there is one (a save before any play has neither).
+    last_play: List[SaveLastPlayDict]
+    open_play: SaveOpenPlayDict
+    # P65: the turn's public micro-actions, once the turn holds one (a save of a position before any has none).
+    turn_record: SaveTurnRecordDict
     ctx_stack: List[SaveDecisionFrameDict]
     ctx_stack_depth: int
     card_locations: List[int]
@@ -357,6 +405,10 @@ class ReplayStepDict(TypedDict, total=False):
     state_snapshot: GameStateDict
     policy: ReplayPolicyDict
     critic: ReplayCriticDict
+    # Written by the web workbench's export (web/ui/src/game/session.ts): every die the step's click rolled, in
+    # order (its snapshot keeps only the last), and what each Event it resolved did to VP and DEFCON.
+    rolls: List[DieRollDict]
+    event_tracks: List[EventTrackDict]
 
 
 class ReplayResultDict(TypedDict, total=False):
@@ -384,6 +436,8 @@ class ReplayMetadataDict(TypedDict, total=False):
     trace: ReplayTraceMetaDict
     # Present only for a game begun from a loaded position rather than from the seed.
     start_position: str
+    # The engine build that played the game (web/ui/src/game/session.ts's export; tools/lib/engine_fingerprint.py).
+    engine_fingerprint: str
 
 
 class ReplayInitialStateDict(TypedDict, total=False):

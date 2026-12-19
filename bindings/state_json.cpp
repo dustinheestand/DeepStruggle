@@ -7,6 +7,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "ts/turn_record.hpp"
 #include "ts/action_mask.hpp"
 #include "ts/card_data.hpp"
 #include "ts/card_handlers.hpp"
@@ -453,6 +454,31 @@ const char* card_location_name(CardLocation loc) {
 
 Value I(int v) { return Value(v); }
 
+// ---- P59: the last card plays ---------------------------------------------------------------------
+
+namespace {
+
+const char* play_use_name(PlayUse u) {
+    switch (u) {
+        case PlayUse::NONE: return "NONE";
+        case PlayUse::EVENT: return "EVENT";
+        case PlayUse::INFLUENCE: return "INFLUENCE";
+        case PlayUse::COUP: return "COUP";
+        case PlayUse::REALIGN: return "REALIGN";
+        case PlayUse::SPACE: return "SPACE";
+        case PlayUse::PENDING_OPS: return "PENDING_OPS";
+    }
+    return "NONE";
+}
+
+bool has_last_play(const GameState& s) {
+    return s.last_play[0].card != 0 || s.last_play[1].card != 0 || s.open_play.owner != Player::NONE ||
+           s.open_play.next_headline_card != 0;
+}
+
+}  // namespace
+
+
 }  // namespace
 
 // ---- the display state ----------------------------------------------------------------------
@@ -523,6 +549,29 @@ Value display_state(const GameState& state) {
         tracks.push(std::move(t));
     }
     d.set("event_tracks", std::move(tracks));
+
+    // P59: each side's last completed card play (GameState::last_play): its card, how it was used, its turn, and the
+    // countries whose Influence it changed, as [country, the player's own change, the other side's change].
+    Value plays = Value::object();
+    for (Player p : {Player::US, Player::USSR}) {
+        const LastPlayRecord& lp = state.last_play[seat_index(p)];
+        Value o = Value::object();
+        o.set("card_id", I(lp.card));
+        o.set("use", play_use_name(lp.use));
+        o.set("turn", I(lp.turn));
+        Value ch = Value::array();
+        for (int c = 0; c < 84; ++c) {
+            if (lp.own_delta[c] == 0 && lp.other_delta[c] == 0) continue;
+            Value row = Value::array();
+            row.push(I(c));
+            row.push(I(lp.own_delta[c]));
+            row.push(I(lp.other_delta[c]));
+            ch.push(std::move(row));
+        }
+        o.set("changes", std::move(ch));
+        plays.set(p == Player::US ? "US" : "USSR", std::move(o));
+    }
+    d.set("last_play", std::move(plays));
 
     // 3. Space turns used
     Value space_turns = Value::object();
@@ -816,6 +865,60 @@ Value save(const GameState& state) {
     }
     d.set("last_event_tracks", std::move(tracks));
 
+    // P59: the last card plays and the play in progress, only once there is one, so a save before any play is
+    // unchanged. A save without them loads with none (zeros).
+    if (has_last_play(state)) {
+        Value plays = Value::array();
+        for (const LastPlayRecord& lp : state.last_play) {
+            Value o = Value::object();
+            o.set("card", I(lp.card));
+            o.set("use", I(static_cast<int>(lp.use)));
+            o.set("turn", I(lp.turn));
+            Value own = Value::array(), other = Value::array();
+            for (int c = 0; c < 84; ++c) {
+                own.push(I(lp.own_delta[c]));
+                other.push(I(lp.other_delta[c]));
+            }
+            o.set("own_delta", std::move(own));
+            o.set("other_delta", std::move(other));
+            plays.push(std::move(o));
+        }
+        d.set("last_play", std::move(plays));
+        const OpenPlay& op = state.open_play;
+        Value o = Value::object();
+        o.set("owner", I(static_cast<int>(op.owner)));
+        o.set("card", I(op.card));
+        o.set("use", I(static_cast<int>(op.use)));
+        o.set("turn", I(op.turn));
+        o.set("next_headline_card", I(op.next_headline_card));
+        o.set("next_headline_owner", I(static_cast<int>(op.next_headline_owner)));
+        Value us = Value::array(), ussr = Value::array();
+        for (int c = 0; c < 84; ++c) {
+            us.push(I(op.start[c].us_influence));
+            ussr.push(I(op.start[c].ussr_influence));
+        }
+        o.set("us_start", std::move(us));
+        o.set("ussr_start", std::move(ussr));
+        d.set("open_play", std::move(o));
+    }
+
+    // P65: the turn record, only once it holds something, so a save of a position without one is unchanged: each
+    // entry its 9 bytes (TurnRecordEntry's layout), in order, and the overflow flag. A save without it loads with
+    // an empty record.
+    if (state.turn_record.count != 0 || state.turn_record.overflow != 0) {
+        Value tr = Value::object();
+        Value entries = Value::array();
+        for (uint8_t i = 0; i < state.turn_record.count && i < TurnRecord::CAPACITY; ++i) {
+            const TurnRecordEntry& e = state.turn_record.entries[i];
+            Value row = Value::array();
+            for (uint8_t b : e.bytes) row.push(I(b));
+            entries.push(std::move(row));
+        }
+        tr.set("entries", std::move(entries));
+        tr.set("overflow", I(state.turn_record.overflow));
+        d.set("turn_record", std::move(tr));
+    }
+
     // The decision state machine. Without it the restored state points at a different decision
     // than the saved one, and every legal action and every observation differs.
     Value frames = Value::array();
@@ -957,6 +1060,23 @@ bool check_ranges(const GameState& s, std::string* error) {
         if (static_cast<int>(c.op_mode) > static_cast<int>(OpMode::REALIGN)) return fail(at + ": op_mode out of range");
         if (static_cast<int>(c.pending_roll) > static_cast<int>(RollType::TURN_CLEANUP)) return fail(at + ": pending_roll out of range");
     }
+    for (const LastPlayRecord& lp : s.last_play) {
+        if (lp.card > 110 || static_cast<int>(lp.use) > static_cast<int>(PlayUse::SPACE)) return fail("last_play out of range");
+    }
+    if (!player_ok(s.open_play.owner) || !player_ok(s.open_play.next_headline_owner) || s.open_play.card > 110 ||
+        s.open_play.next_headline_card > 110 ||
+        static_cast<int>(s.open_play.use) > static_cast<int>(PlayUse::PENDING_OPS)) {
+        return fail("open_play out of range");
+    }
+    for (uint8_t i = 0; i < s.turn_record.count; ++i) {
+        const turn_record::Fields f = turn_record::decode(s.turn_record.entries[i]);
+        const uint8_t who = (s.turn_record.entries[i].bytes[0] >> 3) & 0x3;
+        if (f.decision_type == DecisionType::NONE || who == 3 || f.card > 110 ||
+            (f.country > 83 && f.country != turn_record::NO_COUNTRY) || f.defcon < 1 || f.defcon > 5 || f.vp < -20 ||
+            f.vp > 20) {
+            return fail("turn_record[" + std::to_string(i) + "] out of range");
+        }
+    }
     for (size_t i = 0; i <= 110; ++i) {
         if (static_cast<int>(s.card_locations[i]) > static_cast<int>(CardLocation::HEADLINE_COMMITTED)) {
             return fail("card_locations[" + std::to_string(i) + "] out of range");
@@ -1059,7 +1179,104 @@ bool load_save(const Value& d, GameState& out, std::string* error) {
         }
     }
 
+    // P59: absent in a save made before the last-play record, which then loads with none.
+    s.last_play = {};
+    s.open_play = OpenPlay{};
+    const Value* plays = nullptr;
+    if (!list_of(d, "last_play", &plays, error)) return false;
+    if (plays) {
+        if (plays->items().size() != 2) {
+            if (error) *error = "'last_play' must hold two records (US, USSR)";
+            return false;
+        }
+        for (size_t k = 0; k < 2; ++k) {
+            const Value& o = plays->items()[k];
+            if (!o.is_object()) {
+                if (error) *error = "'last_play' holds a non-object";
+                return false;
+            }
+            LastPlayRecord& lp = s.last_play[k];
+            lp.card = get<uint8_t>(o, "card", 0);
+            lp.use = static_cast<PlayUse>(get<uint8_t>(o, "use", 0));
+            lp.turn = get<uint8_t>(o, "turn", 0);
+            for (const auto& [key, arr] : {std::pair<const char*, int16_t*>{"own_delta", lp.own_delta.data()},
+                                           std::pair<const char*, int16_t*>{"other_delta", lp.other_delta.data()}}) {
+                const Value* l = nullptr;
+                if (!list_of(o, key, &l, error)) return false;
+                if (!l || l->items().size() != 84) {
+                    if (error) *error = std::string("'last_play' record needs 84 entries in ") + key;
+                    return false;
+                }
+                for (size_t c = 0; c < 84; ++c) {
+                    if (!element<int16_t>(l->items()[c], &arr[c])) {
+                        if (error) *error = std::string("bad element in last_play ") + key;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if (const Value* o = d.find("open_play")) {
+        if (!o->is_object()) {
+            if (error) *error = "'open_play' is not an object";
+            return false;
+        }
+        OpenPlay& op = s.open_play;
+        op.owner = static_cast<Player>(get<int>(*o, "owner", 0));
+        op.card = get<uint8_t>(*o, "card", 0);
+        op.use = static_cast<PlayUse>(get<uint8_t>(*o, "use", 0));
+        op.turn = get<uint8_t>(*o, "turn", 0);
+        op.next_headline_card = get<uint8_t>(*o, "next_headline_card", 0);
+        op.next_headline_owner = static_cast<Player>(get<int>(*o, "next_headline_owner", 0));
+        const Value* us = nullptr;
+        const Value* ussr = nullptr;
+        if (!list_of(*o, "us_start", &us, error)) return false;
+        if (!list_of(*o, "ussr_start", &ussr, error)) return false;
+        if (!us || !ussr || us->items().size() != 84 || ussr->items().size() != 84) {
+            if (error) *error = "'open_play' needs 84 entries in us_start and ussr_start";
+            return false;
+        }
+        for (size_t c = 0; c < 84; ++c) {
+            if (!element<uint8_t>(us->items()[c], &op.start[c].us_influence) ||
+                !element<uint8_t>(ussr->items()[c], &op.start[c].ussr_influence)) {
+                if (error) *error = "bad element in open_play's start board";
+                return false;
+            }
+        }
+    }
+
     const Value* frames = nullptr;
+    // P65: absent in a save made before the turn record, or of a position whose record is empty.
+    s.turn_record = TurnRecord{};
+    if (const Value* tr = d.find("turn_record")) {
+        if (!tr->is_object()) {
+            if (error) *error = "'turn_record' is not an object";
+            return false;
+        }
+        const Value* entries = nullptr;
+        if (!list_of(*tr, "entries", &entries, error)) return false;
+        if (entries) {
+            if (entries->items().size() > TurnRecord::CAPACITY) {
+                if (error) *error = "'turn_record' holds more entries than its capacity";
+                return false;
+            }
+            for (const Value& row : entries->items()) {
+                if (!row.is_array() || row.items().size() != sizeof(TurnRecordEntry)) {
+                    if (error) *error = "a 'turn_record' entry is not 9 bytes";
+                    return false;
+                }
+                TurnRecordEntry& e = s.turn_record.entries[s.turn_record.count++];
+                for (size_t k = 0; k < sizeof(TurnRecordEntry); ++k) {
+                    if (!element<uint8_t>(row.items()[k], &e.bytes[k])) {
+                        if (error) *error = "bad byte in a 'turn_record' entry";
+                        return false;
+                    }
+                }
+            }
+        }
+        s.turn_record.overflow = get<uint8_t>(*tr, "overflow", 0) != 0 ? 1 : 0;
+    }
+
     if (!list_of(d, "ctx_stack", &frames, error)) return false;
     if (frames) {
         const auto& items = frames->items();
@@ -1155,6 +1372,29 @@ bool load_save(const Value& d, GameState& out, std::string* error) {
 
 // ---- why a game ended ---------------------------------------------------------------------------
 
+namespace {
+
+// Did the player whose headline was resolving -- a headlined Missile Envy -- lose to DEFCON 1? Owner, 2026-12-08:
+// Missile Envy can lose its player the game (the card it takes is the opponent's highest, and an own or neutral one
+// fires at once: a US Missile Envy taking Duck and Cover after the USSR's headline took DEFCON to 2), and that is not
+// counted as the player's own decision. Kept simple on purpose, imprecise as it is: the Ops of a taken opponent card
+// spent on a battleground coup at DEFCON 2 count here too. Only the classification; the game is unchanged.
+//
+// The loser is the phasing player, which during the headline is the owner of the headline resolving (state_machine.cpp
+// advance_headline_step). While a headline waits on a decision headline_stage stays 1 or 2, but an Event that ends the
+// game without one (Duck and Cover fired by the Missile Envy) returns to the headline machinery, which runs on to stage
+// 3 and clears headline_first_card / headline_second_card; so the resolving card is read from the loser's own
+// headline, headline_us_card / headline_ussr_card, which stand until the next turn's headline.
+bool missile_envy_headline_loss(const GameState& state) {
+    if (state.action_round != 0 || state.headline_stage < 1 || state.headline_stage > 3) return false;
+    const uint8_t own_headline = state.phasing_player == Player::US     ? state.headline_us_card
+                               : state.phasing_player == Player::USSR ? state.headline_ussr_card
+                                                                       : 0;
+    return own_headline == card_ids::MISSILE_ENVY;
+}
+
+}  // namespace
+
 const char* ending_reason(const GameState& state) {
     // 0. Cuban Missile Crisis suicide: couping while CMC is active without the influence to
     // cancel it. The engine ends the game at +/-20 VP and deliberately leaves DEFCON alone, so
@@ -1164,8 +1404,9 @@ const char* ending_reason(const GameState& state) {
 
     // 1. DEFCON 1 takes precedence over VP.
     if (state.defcon <= 1) {
-        return state.has_flag(effect_bits::DEFCON_SUICIDE_PROVOKED) ? "DEFCON 1 (opponent decision)"
-                                                                     : "DEFCON 1 (own decision)";
+        if (state.has_flag(effect_bits::DEFCON_SUICIDE_PROVOKED)) return "DEFCON 1 (opponent decision)";
+        if (missile_envy_headline_loss(state)) return "DEFCON 1 (headline)";
+        return "DEFCON 1 (own decision)";
     }
 
     // From what the engine recorded, not from the score (audit T-10, 2026-11-22): final scoring clamps VP to +/-20,

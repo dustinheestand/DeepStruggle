@@ -262,6 +262,17 @@ bool Operations::can_coup(const GameState& state, Player p, uint8_t country_id) 
     return true;
 }
 
+bool Operations::coup_lowers_defcon(const GameState& state, Player p, uint8_t country_id) noexcept {
+    if (!MapData::get_country(country_id).battleground) return false;
+    return !(p == Player::US && state.has_flag(effect_bits::NUCLEAR_SUBS_ACTIVE));
+}
+
+bool Operations::coup_loses_game(const GameState& state, Player p, uint8_t country_id) noexcept {
+    if (country_id >= 84 || p == Player::NONE) return false;
+    if (cuban_missile_crisis_against(state, p) && !can_pay_off_cuban_missile_crisis(state, p)) return true;
+    return state.defcon <= 2 && coup_lowers_defcon(state, p, country_id);
+}
+
 CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_id, uint8_t ops_value, uint8_t forced_roll) noexcept {
     CoupResult res{};
     if (country_id >= 84 || p == Player::NONE) return res;
@@ -270,9 +281,10 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
     const auto& c_info = MapData::get_country(country_id);
     bool defcon_one_loss = false;
 
-    // 1. Cuban Missile Crisis check & cancellation
-    if (p == Player::USSR && state.has_flag(effect_bits::CMC_ACTIVE_US)) {
-        if (state.countries[countries::CUBA].ussr_influence >= 2) {
+    // 1. Cuban Missile Crisis check & cancellation (the crisis and whether it can be paid:
+    // cuban_missile_crisis_against / can_pay_off_cuban_missile_crisis, which coup_loses_game reads too)
+    if (p == Player::USSR && cuban_missile_crisis_against(state, p)) {
+        if (can_pay_off_cuban_missile_crisis(state, p)) {
             // Cancel CMC by removing 2 USSR influence from Cuba
             state.countries[countries::CUBA].remove_influence(Player::USSR, 2);
             state.clear_flag(effect_bits::CMC_ACTIVE_US);
@@ -289,20 +301,21 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
             return res;
         }
     }
-    if (p == Player::US && state.has_flag(effect_bits::CMC_ACTIVE_USSR)) {
-        if (state.countries[countries::WEST_GERMANY].us_influence >= 2) {
-            state.countries[countries::WEST_GERMANY].remove_influence(Player::US, 2);
-            state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
-        } else if (state.countries[countries::TURKEY].us_influence >= 2) {
-            state.countries[countries::TURKEY].remove_influence(Player::US, 2);
-            state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
-        } else {
+    if (p == Player::US && cuban_missile_crisis_against(state, p)) {
+        if (!can_pay_off_cuban_missile_crisis(state, p)) {
             // US loses immediately. See the note above on why DEFCON stays put.
             state.set_flag(effect_bits::CMC_SUICIDE_LOSS);
             state.victory_points = -20;
             state.current_phase = Phase::GAME_OVER;
             res.caused_defcon_suicide = true;
             return res;
+        }
+        if (state.countries[countries::WEST_GERMANY].us_influence >= 2) {
+            state.countries[countries::WEST_GERMANY].remove_influence(Player::US, 2);
+            state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
+        } else {
+            state.countries[countries::TURKEY].remove_influence(Player::US, 2);
+            state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
         }
     }
 
@@ -319,9 +332,8 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
     }
 
     // 3. DEFCON Degradation on Battleground Coup
-    if (c_info.battleground) {
-        bool nuc_subs_immune = (p == Player::US && state.has_flag(effect_bits::NUCLEAR_SUBS_ACTIVE));
-        if (!nuc_subs_immune) {
+    {
+        if (coup_lowers_defcon(state, p, country_id)) {
             if (state.defcon > 1) {
                 state.defcon--;
                 res.defcon_degraded = true;
@@ -399,13 +411,6 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
         .success = (margin > 0),
         .net_delta = static_cast<int8_t>(res.opp_inf_removed + res.player_inf_added)
     };
-
-    // Record turn aggregate
-    size_t p_idx = player_to_index(p);
-    size_t r_idx = static_cast<size_t>(c_info.region);
-    if (p_idx < 2 && r_idx < 6) {
-        state.turn_aggregates.coups_by_region[p_idx][r_idx]++;
-    }
 
     if (defcon_one_loss) {
         res.caused_defcon_suicide = true;
@@ -489,13 +494,6 @@ RealignResult Operations::execute_realign(GameState& state, Player p, uint8_t co
         .success = (res.winner == p),
         .net_delta = static_cast<int8_t>(res.inf_removed)
     };
-
-    // Record turn aggregate
-    size_t p_idx = player_to_index(p);
-    size_t r_idx = static_cast<size_t>(c_info.region);
-    if (p_idx < 2 && r_idx < 6) {
-        state.turn_aggregates.realignments_by_region[p_idx][r_idx]++;
-    }
 
     return res;
 }

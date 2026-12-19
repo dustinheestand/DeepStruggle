@@ -17,7 +17,7 @@ from ai.models.coldwar_net import ColdWarNet, create_coldwar_net
 from ai.models.coldwar_net_v2 import (ColdWarNetV2, check_checkpoint_layout,
                                      create_coldwar_net_mlp, create_coldwar_net_v2,
                                      static_input_mask)
-from ai.models.ladder_net import create_ladder_net, ladder_config_from_state_dict
+from ai.models.ladder_net import LAST_PLAY_COUNTRY, LAST_PLAY_GLOBAL, LadderNet, create_ladder_net, ladder_config_from_state_dict
 from ai.search.batched_mcts import BatchedMCTSAgent, BatchedMCTSConfig
 from ai.search.critic_argmax import CriticArgmaxAgent
 from ai.search.heuristic_mcts import HeuristicMCTSConfig, make_heuristic_mcts_agent
@@ -27,8 +27,10 @@ from bindings.ts_env import (CANONICAL_LEARNED, check_obs_width, give_state_prio
                              model_obs_features, observe)
 from tools.lib.action_view import checkpoint_macro_influence, checkpoint_merged_influence
 from tools.lib.checkpoint_id import checkpoint_label
+from tools.lib.learner_rules import RULES
 from tools.lib.openings import OPENINGS
 from tools.lib.player_spec import Gumbel, Search
+from tools.lib.side_nets import refuse_side_only
 from tools.lib.p17_adapter import LegacyPolicyAdapter
 
 ColdWarModel = Union[ColdWarNet, ColdWarNetV2]
@@ -500,7 +502,7 @@ def search_spec_config(spec: str) -> Tuple[str, BatchedMCTSConfig, str]:
     for every CLI that plays a searcher (`load_agent`, tools/play_match.py), so a spec means the
     same thing in a tournament and in a single match.
 
-    search:<checkpoint>[:sims[:determinize[:node_filter[:subsample[:backend[:fpu]]]]]]
+    search:<checkpoint>[:sims[:determinize[:node_filter[:subsample[:backend[:fpu[:value]]]]]]]
 
       `node_filter` is "all" (every decision -- what the ~+27pp measurement used) or "card"
       (SELECT_CARD / SELECT_PLAY_MODE only, P3's proposal). `subsample` is the fraction of those
@@ -509,7 +511,7 @@ def search_spec_config(spec: str) -> Tuple[str, BatchedMCTSConfig, str]:
       ts_engine.BatchedSearch) or "python" (the reference tree). `fpu` is the first-play urgency
       reduction, 0 by default.
 
-    gumbel:<checkpoint>[:sims[:k[:fpu[:node_filter[:worlds]]]]]
+    gumbel:<checkpoint>[:sims[:k[:fpu[:node_filter[:worlds[:value]]]]]]
 
       Honest search with the move chosen by a noise-free Gumbel root
       (ai/search/gumbel_root.py): the k most probable moves, sequential halving over `sims`
@@ -521,6 +523,10 @@ def search_spec_config(spec: str) -> Tuple[str, BatchedMCTSConfig, str]:
       `worlds` (default 1) is `BatchedMCTSConfig.gumbel_worlds`: independent draws of the hidden
       cards and the dice each candidate is searched in per halving phase, its evaluations split
       over them -- the same budget, averaged over more chance.
+
+    `value` (both kinds) is `BatchedMCTSConfig.value_side`: "mover" (the default, each node valued by its
+    mover's critic) or "searcher" (every node by the searching side's critic, from its side) -- required for a
+    per-side network (A39 / A40), which refuses "mover" (owner, 2026-11-26).
 
     Every searcher here has advance_root=False because the CLIs hand over a state they have NOT
     settled -- tools/tournament.py only auto-advances under --auto-advance, and play_match.py steps
@@ -545,12 +551,14 @@ def search_spec_config(spec: str) -> Tuple[str, BatchedMCTSConfig, str]:
         fpu = float(field(4) or g.fpu)
         g_filter = "card_playmode" if (field(5) or "all").lower().startswith("card") else "all"
         worlds = int(field(6) or 1)
+        value = (field(7) or g.value).lower()
         cfg = BatchedMCTSConfig(simulations=sims, temperature=0.0, auto_advance=True,
                                 advance_root=False, determinize=True, node_filter=g_filter,
                                 gumbel_k=k, gumbel_scale=0.0, fpu_reduction=fpu,
-                                gumbel_worlds=worlds)
+                                gumbel_worlds=worlds, value_side=value)
         label = (f"gumbel{sims}-k{k}" + ("" if fpu == g.fpu else f"-fpu{fpu:g}")
-                 + ("" if g_filter == "all" else "-card") + ("" if worlds == 1 else f"-w{worlds}"))
+                 + ("" if g_filter == "all" else "-card") + ("" if worlds == 1 else f"-w{worlds}")
+                 + ("" if value == g.value else f"-v{value}"))
         return path, cfg, label
     if kind != "search":
         raise ValueError(f"not a search spec: {spec!r}")
@@ -563,14 +571,16 @@ def search_spec_config(spec: str) -> Tuple[str, BatchedMCTSConfig, str]:
     subsample = float(field(5) or d.subsample)
     backend = (field(6) or d.backend).lower()
     fpu = float(field(7) or d.fpu)
+    value = (field(8) or d.value).lower()
     cfg = BatchedMCTSConfig(simulations=sims, temperature=0.0, auto_advance=True,
                             advance_root=False, determinize=determinize,
                             node_filter=node_filter, subsample=subsample, backend=backend,
-                            fpu_reduction=fpu)
+                            fpu_reduction=fpu, value_side=value)
     tag = "" if node_filter == "all" else "-card"
     tag += "" if subsample >= 1.0 else f"-{subsample:g}"
     tag += "" if backend == "cpp" else f"-{backend}"
     tag += "" if fpu == 0.0 else f"-fpu{fpu:g}"
+    tag += "" if value == d.value else f"-v{value}"
     return path, cfg, f"search{sims}{'-det' if determinize else ''}{tag}"
 
 
@@ -591,6 +601,115 @@ def _e4_network(agent: NeuralAgent, spec: str) -> NeuralAgent:
     return agent
 
 
+#: `zero:<block>:<spec>` (P59): the observation blocks an evaluation can zero, by name -> (feature bit, width).
+ZEROABLE_BLOCKS: Dict[str, Tuple[int, int]] = {
+    "last_play": (int(ts.OBS_FEATURE_LAST_PLAY), 84 * LAST_PLAY_COUNTRY + LAST_PLAY_GLOBAL),
+}
+
+
+def zero_obs_block(agent: NeuralAgent, block: str) -> NeuralAgent:
+    """`agent` with the observation block `block` zeroed before every forward of its network (evaluation only).
+
+    The agent keeps declaring the block's feature bit, so the harness builds the observation it trained on -- the
+    same width, every other slot in place -- and only the block's floats read 0. The zeroing is done inside the
+    network's `_encode` -- the one entry through which every head (`forward`, `sample_action`, the value, the
+    risk) reads the observation -- on the network and on its USSR twin under --ladder-side-nets (A40/A42), so a row
+    routed to either side's network reads the zeros. Measures how much a network uses the block: an A42 network
+    whose block columns are still zero plays identically. Refused on a network that does not read the block."""
+    if block not in ZEROABLE_BLOCKS:
+        raise ValueError(f"zero:{block}: unknown block; one of {sorted(ZEROABLE_BLOCKS)}")
+    bit, width = ZEROABLE_BLOCKS[block]
+    model = agent.model
+    if not isinstance(model, LadderNet) or not model.last_play or not (agent.obs_features & bit):
+        raise ValueError(f"zero:{block}: {agent.name} does not read the {block} block "
+                         f"(obs_features {agent.obs_features:#x}); there is nothing to zero")
+    # The block is the last width-bearing one appended after the base and every earlier block (OPS_BUDGET): its
+    # engine offset is the width of the set without it. Checked against where the network itself reads it.
+    at = int(ts.obs_size_for(agent.obs_features & ~bit))
+    total = int(ts.obs_size_for(agent.obs_features))
+    if at != model.LAST_PLAY_OFFSET or at + width != total or total != model.TOTAL_OBS_SIZE:
+        raise ValueError(f"zero:{block}: the engine puts the block at {at} (+{width}), the network reads it at "
+                         f"{model.LAST_PLAY_OFFSET} of {model.TOTAL_OBS_SIZE}; refusing to zero the wrong floats")
+    nets = [model] + ([model.ussr_net] if isinstance(model.ussr_net, LadderNet) else [])
+    for net in nets:
+        encode = net._encode
+
+        def zeroed(obs: torch.Tensor, _encode: Any = encode) -> Any:
+            obs = obs.clone()
+            obs[:, at:at + width] = 0
+            return _encode(obs)
+
+        setattr(net, "_encode", zeroed)
+    agent.name = f"{agent.name}-zero_{block}"
+    return agent
+
+
+#: `obsbits:+<name>:<spec>`: observation bits an evaluation may add to a trained network's view. Each has no width and
+#: changes no rule, so the network loads and runs unchanged and reads the bit's version of the slots it edits.
+#: relative_effects is not among them: it moves the effect bits between slots, which a branch matches by permuting the
+#: network's input columns (ai/training/feature_branch.py), so added bare it would misread rather than read the fix.
+#: leaky_stop (2026-12-15) is the OFF switch of the engine's gate on global 86: `obsbits:+leaky_stop:<spec>` plays a
+#: network, or a rollout root and every one of its leaves, in the view every engine before then wrote (the decider's
+#: stop slot in every view) -- the comparison side of the gate's matches.
+OBS_BITS_ADDABLE: Tuple[str, ...] = ("uncapped_deficit", "honest_context", "own_known", "coup_loss_slot", "leaky_stop")
+
+
+def _networks_of(agent: Any) -> List[nn.Module]:
+    """Every network an agent decides with: its own, and a rollout root's leaf network."""
+    nets: List[nn.Module] = [agent.model]
+    root = getattr(agent, "root", None)
+    if root is not None and getattr(root, "leaf_model", None) is not None:
+        nets.append(root.leaf_model)
+    return nets
+
+
+def add_obs_bits(agent: Any, names: Sequence[str]) -> Any:
+    """`agent` observed with the no-width observation bits `names` added to its network's set (`obsbits:`).
+
+    The bits go where every harness reads a network's view: the network's recorded set (`obs_feature_bits`, and its
+    `obs_features` buffer, on it and every network inside it -- a --ladder-side-nets network's USSR copy records its
+    own), so `model_obs_features` and the batch runner's per-seat `set_obs_features` give the seat the new set; and the
+    agent's declared `obs_features`. A rollout root (also under `sparse:` / `entry:`) reads it at its root and in every
+    playout and leaf, for both sides of its own tree. Refuses a bit with width (the network's input would no longer
+    match), a rule bit (the seat would play other rules), one outside OBS_BITS_ADDABLE, and one the network already
+    reads. Evaluation only: the weights are unchanged."""
+    target = agent.inner if isinstance(agent, (SparseRolloutAgent, EntryRolloutAgent)) else agent
+    if not isinstance(target, (NeuralAgent, RolloutRootAgent)):
+        raise ValueError(f"obsbits: needs a network played directly or a rollout root, not {type(agent).__name__}")
+    bits = 0
+    for name in names:
+        if name not in OBS_BITS_ADDABLE:
+            raise ValueError(f"obsbits:+{name}: not an observation bit that can be added; one of {OBS_BITS_ADDABLE}")
+        bit = int(getattr(ts, f"OBS_FEATURE_{name.upper()}"))
+        if int(ts.obs_size_for(bit)) != int(ts.OBS_SIZE) or bit & int(ts.OBS_FEATURES_RULES):
+            raise ValueError(f"obsbits:+{name}: has width or is a rule bit; only a view bit of no width can be added")
+        bits |= bit
+    had = int(target.obs_features)
+    if had & bits:
+        raise ValueError(f"obsbits: {agent.name} already reads {had & bits:#x} (obs_features {had:#x})")
+    new = had | bits
+    for net in _networks_of(target):
+        for m in [net] + [m for m in net.modules() if m is not net and hasattr(m, "obs_feature_bits")]:
+            object.__setattr__(m, "obs_feature_bits", int(getattr(m, "obs_feature_bits", 0) or 0) | bits)
+            buf = getattr(m, "obs_features", None)
+            if isinstance(buf, torch.Tensor):
+                buf.fill_(int(buf.item()) | bits)
+        if model_obs_features(net) != new:
+            raise ValueError(f"obsbits: a network of {agent.name} reads {model_obs_features(net):#x}, not {new:#x}")
+    if isinstance(target, RolloutRootAgent):
+        target.root.features = new
+        target.obs_features = new
+        if target.belief is not None:
+            target.belief.features = new
+    else:
+        target.obs_features = new
+    suffix = "".join(f"+{n}" for n in names)
+    setattr(agent, "name", f"{agent.name}{suffix}")
+    if agent is not target:
+        setattr(target, "name", f"{target.name}{suffix}")
+    return agent
+
+
 def load_agent(spec: str, device: Union[torch.device, str] = "cuda") -> PlayerAgent:
     """Factory function loading agents from string specifier (random, heuristic, or checkpoint path)."""
     s = spec.strip()
@@ -608,6 +727,24 @@ def load_agent(spec: str, device: Union[torch.device, str] = "cuda") -> PlayerAg
         setattr(agent, "temperature", float(t_str))
         setattr(agent, "name", f"{agent.name}@T{float(t_str):g}")
         return agent
+    if s.lower().startswith("zero:"):
+        # zero:<block>:<rest-of-spec> -- P59: a network reading an observation block (last_play) played with that
+        # block's floats set to 0 before its forward, the width and every other slot as trained (zero_obs_block):
+        # an evaluation of how much the network uses the block.
+        _, block, rest = s.split(":", 2)
+        agent = load_agent(rest, device=device)
+        if not isinstance(agent, NeuralAgent):
+            raise ValueError(f"zero:{block}: needs a network played directly, not {rest!r}")
+        return zero_obs_block(agent, block)
+    if s.lower().startswith("obsbits:"):
+        # obsbits:+<name>[+<name>...]:<rest-of-spec> -- the network (played directly, or under a rollout root) observed
+        # with no-width observation bits added to the set it was trained on (add_obs_bits): e.g. +coup_loss_slot, to
+        # measure what the corrected board slot 7 costs or gains a network that never saw it (owner, 2026-12-09).
+        _, bits_s, rest = s.split(":", 2)
+        if not bits_s.startswith("+") or not bits_s[1:]:
+            raise ValueError(f"obsbits:{bits_s}: write the bits to add as +<name>[+<name>...]")
+        agent = load_agent(rest, device=device)
+        return add_obs_bits(agent, bits_s[1:].split("+"))
     if s.lower().startswith("script:"):
         # script:<name>:<rest-of-spec> -- a named scripted rule (tools/lib/batch_tournament.SCRIPTS)
         # played on top of the agent: it forces the moves it covers and leaves the rest alone.
@@ -616,12 +753,36 @@ def load_agent(spec: str, device: Union[torch.device, str] = "cuda") -> PlayerAg
         setattr(agent, "script", script_name)
         setattr(agent, "name", f"{agent.name}+{script_name}")
         return agent
+    if s.lower().startswith("rule:"):
+        # rule:<name>:<rest-of-spec> -- P58: the agent plays under a rule imposed as a restriction of its legal mask
+        # (tools/lib/learner_rules.py: repair, repair_strong); read by the batch runner with
+        # getattr(agent, "learner_rule", None). The counts land in `rule_stats` and are printed at exit.
+        _, rule_name, rest = s.split(":", 2)
+        if rule_name not in RULES:
+            raise ValueError(f"rule:{rule_name}: unknown rule; one of {RULES}")
+        agent = load_agent(rest, device=device)
+        if not isinstance(agent, (NeuralAgent, BatchActor)):
+            # The restriction reaches an agent through the mask it chooses from; a bot or a searcher reads the state.
+            raise ValueError(f"rule:{rule_name}: needs a network that chooses from the legal mask, not {rest!r}")
+        setattr(agent, "learner_rule", rule_name)
+        rstats: Dict[str, float] = {}
+        setattr(agent, "rule_stats", rstats)
+        rname = f"{agent.name}+{rule_name}"
+        setattr(agent, "name", rname)
+        atexit.register(lambda: print(
+            f"[rule] {rname}: {int(rstats.get('rows', 0))} decisions restricted ({int(rstats.get('reduced', 0))} with "
+            f"fewer choices; point {int(rstats.get('point', 0))}, mode {int(rstats.get('mode', 0))}, card "
+            f"{int(rstats.get('card', 0))}); the greedy move outside the restricted set in "
+            f"{int(rstats.get('greedy_changed', 0))}, mean T=1 mass outside "
+            f"{rstats.get('mass_outside', 0.0) / max(1.0, rstats.get('rows', 0)):.3f}", flush=True))
+        return agent
     if s.lower().startswith("priced:"):
         # priced:<worlds>:<z>:<rest-of-spec> -- a network whose greedy move is replaced, at every small
         # decision, by the option the turn-end pricing (ai/search/turn_pricing.py, B4''s measurement)
         # finds better by >= <z> standard errors over <worlds> worlds. Read by the batch runner with
         # getattr(agent, "pricing", None); exists to measure whether those verdicts are stronger play.
         _, w_str, z_str, rest = s.split(":", 3)
+        refuse_side_only(rest, "the turn-end pricing's playouts")
         agent = load_agent(rest, device=device)
         if not isinstance(agent, NeuralAgent):
             raise ValueError(f"priced: needs a network, not {rest!r}")
@@ -709,8 +870,12 @@ def load_agent(spec: str, device: Union[torch.device, str] = "cuda") -> PlayerAg
         # an omitted field is the measured player's, 4:16:4:z2. A leaf checkpoint (P33a) reads the
         # leaves with that network's critic instead.
         path, rcfg, label = rollout_spec_config(s)
+        # Its playouts play both sides with the network, and a leaf network reads both sides' roots.
+        refuse_side_only(path, "a rollout root")
         base = _e4_network(NeuralAgent.from_checkpoint(path, device=device), s)
         leaf_path = rollout_spec_leaf(s)
+        if leaf_path:
+            refuse_side_only(leaf_path, "a rollout root's leaf network")
         leaf_agent = _e4_network(NeuralAgent.from_checkpoint(leaf_path, device=device), s) if leaf_path else None
         # Named by its network as well as its settings: two networks under one root must not clash.
         name = f"{base.name}~{label}" + (f"~leaf={leaf_agent.name}" if leaf_agent else "")
@@ -718,6 +883,7 @@ def load_agent(spec: str, device: Union[torch.device, str] = "cuda") -> PlayerAg
                                 leaf_model=leaf_agent.model if leaf_agent else None)
     if s.lower().startswith(("search:", "gumbel:")):
         path, cfg, label = search_spec_config(s)
+        refuse_side_only(path, "a tree search (both sides' moves)")
         base = _e4_network(NeuralAgent.from_checkpoint(path, device=device), s)
         return BatchedMCTSAgent(base.model, name=label, device=device, config=cfg)
     if s.lower().startswith("legacy:"):

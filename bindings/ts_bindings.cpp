@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <nanobind/ndarray.h>
+#include "ts/turn_record.hpp"
 #include "ts/observation.hpp"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
@@ -26,6 +27,7 @@
 #include "ts/action_mask.hpp"
 #include "ts/canonical.hpp"
 #include "ts/state_machine.hpp"
+#include "ts/last_play.hpp"
 #include "ts/serialization.hpp"
 #include "ts/engine.hpp"
 #include "ts/invariant.hpp"
@@ -232,9 +234,18 @@ private:
 // index and the playouts would run on garbage. Refused where the floats come in. -inf is allowed
 // (a masked logit).
 void require_no_nan(const float* data, size_t n, const char* what) {
-    for (size_t i = 0; i < n; ++i) {
-        if (std::isnan(data[i])) {
-            throw nb::value_error((std::string(what) + ": NaN at index " + std::to_string(i)).c_str());
+    // Scanned in blocks with no early exit, which vectorizes (the rollout root checks ~600k logits a ply); the
+    // first NaN's index is looked for only once a block holds one.
+    constexpr size_t kBlock = 4096;
+    for (size_t lo = 0; lo < n; lo += kBlock) {
+        const size_t hi = std::min(n, lo + kBlock);
+        bool nan = false;
+        for (size_t i = lo; i < hi; ++i) nan |= data[i] != data[i];
+        if (!nan) continue;
+        for (size_t i = lo; i < hi; ++i) {
+            if (std::isnan(data[i])) {
+                throw nb::value_error((std::string(what) + ": NaN at index " + std::to_string(i)).c_str());
+            }
         }
     }
 }
@@ -557,6 +568,71 @@ NB_MODULE(ts_engine, m) {
             return ts::seat_plays_rule(s, player, rule);
         }, nb::arg("player"), nb::arg("rule"),
            "Whether the seat `player` plays rule bit `rule` (the fix) rather than the rule before it.")
+        // P59: each side's last completed card play (GameState::last_play) and the play in progress.
+        .def("last_play_record", [](const ts::GameState& s, ts::Player player) {
+            if (player != ts::Player::US && player != ts::Player::USSR)
+                throw std::invalid_argument("last_play_record: a side is US or USSR");
+            const ts::LastPlayRecord& r = s.last_play[ts::seat_index(player)];
+            nb::dict d;
+            d["card"] = static_cast<int>(r.card);
+            d["use"] = static_cast<int>(r.use);
+            d["turn"] = static_cast<int>(r.turn);
+            nb::list own, other;
+            for (int c = 0; c < 84; ++c) {
+                own.append(static_cast<int>(r.own_delta[c]));
+                other.append(static_cast<int>(r.other_delta[c]));
+            }
+            d["own_delta"] = own;
+            d["other_delta"] = other;
+            return d;
+        }, nb::arg("player"),
+           "P59: `player`'s last completed card play: card (0 before its first), use (ts.PLAY_USE_*), turn, and the "
+           "change of its own (own_delta) and the other side's (other_delta) Influence in each of the 84 countries.")
+        .def("set_last_play_record", [](ts::GameState& s, ts::Player player, int card, int use, int turn,
+                                        const std::vector<int>& own_delta, const std::vector<int>& other_delta) {
+            if (player != ts::Player::US && player != ts::Player::USSR)
+                throw std::invalid_argument("set_last_play_record: a side is US or USSR");
+            if (card < 0 || card > 110) throw std::invalid_argument("set_last_play_record: card outside 0..110");
+            if (use < 0 || use > static_cast<int>(ts::PlayUse::SPACE))
+                throw std::invalid_argument("set_last_play_record: use outside 0..5");
+            if (turn < 0 || turn > 11) throw std::invalid_argument("set_last_play_record: turn outside 0..11");
+            if (own_delta.size() != 84 || other_delta.size() != 84)
+                throw std::invalid_argument("set_last_play_record: 84 changes per side");
+            ts::LastPlayRecord& r = s.last_play[ts::seat_index(player)];
+            for (int c = 0; c < 84; ++c) {
+                if (std::abs(own_delta[c]) > 255 || std::abs(other_delta[c]) > 255)
+                    throw std::invalid_argument("set_last_play_record: a change outside -255..255");
+                r.own_delta[c] = static_cast<int16_t>(own_delta[c]);
+                r.other_delta[c] = static_cast<int16_t>(other_delta[c]);
+            }
+            r.card = static_cast<uint8_t>(card);
+            r.use = static_cast<ts::PlayUse>(use);
+            r.turn = static_cast<uint8_t>(turn);
+            r.reserved = 0;
+        }, nb::arg("player"), nb::arg("card"), nb::arg("use"), nb::arg("turn"), nb::arg("own_delta"),
+           nb::arg("other_delta"),
+           "P59: write `player`'s last completed card play, for a position rebuilt from a record that is not driven "
+           "through the plays (the human-log converter). A driven game writes it itself.")
+        // P65: the turn record (GameState::turn_record), decoded: one tuple per entry, in order.
+        .def("turn_record", [](const ts::GameState& s) {
+            nb::list out;
+            for (uint8_t i = 0; i < s.turn_record.count && i < ts::TurnRecord::CAPACITY; ++i) {
+                const ts::turn_record::Fields e = ts::turn_record::decode(s.turn_record.entries[i]);
+                out.append(nb::make_tuple(
+                    static_cast<int>(e.decision_type), static_cast<int>(e.primary), static_cast<int>(e.secondary),
+                    static_cast<int>(e.flags), static_cast<int>(e.who), static_cast<int>(e.card),
+                    e.country < 84 ? static_cast<int>(e.country) : -1, static_cast<int>(e.us_before),
+                    static_cast<int>(e.ussr_before), static_cast<int>(e.us_after), static_cast<int>(e.ussr_after),
+                    static_cast<int>(e.defcon), static_cast<int>(e.vp)));
+            }
+            return out;
+        }, "P65: the turn's public micro-actions, in order: (decision_type, primary, secondary, flags, who (Player as "
+           "int: 1 US, -1 USSR, 0 nobody), card being resolved, country (-1 none), us_before, ussr_before, us_after, "
+           "ussr_after, DEFCON after, VP after).")
+        .def_prop_ro("turn_record_overflow", [](const ts::GameState& s) { return s.turn_record.overflow != 0; },
+                     "P65: the turn held more than TURN_RECORD_CAPACITY entries; later ones are not recorded.")
+        .def_prop_ro("open_play_owner", [](const ts::GameState& s) { return s.open_play.owner; },
+                     "P59: the side whose card play is in progress (NONE between plays).")
         .def("set_flag", &ts::GameState::set_flag)
         .def("clear_flag", &ts::GameState::clear_flag)
         // reference_internal: the context lives inside the state, so the state must outlive it.
@@ -635,8 +711,7 @@ NB_MODULE(ts_engine, m) {
              "influence, the headline owners, the die-roll record AND the decision-context stack "
              "(ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every "
              "position of whole games, comparing the pending decision, the legal mask and the "
-             "observation. Does NOT carry action_history or turn_aggregates, which nothing reads "
-             "for rules or for the observation; they are diagnostics.")
+             "observation -- and the turn record (P65), when it holds anything.")
         .def("to_save_json", &game_state_to_save_json,
              "The save as canonical JSON text: keys sorted, compact -- the same bytes as "
              "json.dumps(self.to_save_dict(), sort_keys=True, separators=(',', ':')). Written in "
@@ -830,13 +905,27 @@ NB_MODULE(ts_engine, m) {
             return d;
         });
 
+    // The Space Race track as the engine plays it, so rules/rules.json's copy (which the page and the docs read) is
+    // tested against it (tests/bindings/test_rules_spec_matches_engine.py).
+    m.def("space_box_info", [](uint8_t box) {
+              if (box > 8) throw std::out_of_range("Space Race box must be 0..8");
+              const auto& b = ts::SpaceRace::get_box_info(box);
+              nb::dict d;
+              d["min_ops"] = b.min_ops;
+              d["max_roll"] = b.max_roll;
+              d["vp_first"] = b.vp_first;
+              d["vp_second"] = b.vp_second;
+              return d;
+          }, nb::arg("box"),
+          "The Space Race box `box` (0 = start, 1..8): the Ops an attempt needs, the highest successful roll, "
+          "and the VP for reaching it first and second.");
+
     m.def("state_to_dict", &game_state_to_dict, "Convert GameState to Python dictionary");
     m.def("state_from_save_dict", &game_state_from_save_dict,
           "Rebuild a position from to_save_dict output, mid-game included. Missing keys take their "
           "default, so a save written before a field existed still loads, and an unknown key is "
           "ignored, so a save from a newer build opens minus what it cannot use. Restores the "
-          "decision-context stack; does not restore action_history or turn_aggregates, which are "
-          "diagnostics that no rule and no observation reads.");
+          "decision-context stack and the turn record (P65; empty when the save has none).");
     m.def("selftest_digest", [](int games) {
               uint32_t steps = 0;
               const uint32_t d = ts::selftest::digest(games, &steps);
@@ -1424,6 +1513,32 @@ NB_MODULE(ts_engine, m) {
                                    nb::ndarray<nb::numpy, float, nb::ndim<2>>(obs, 2, so, own_o),
                                    nb::ndarray<nb::numpy, uint8_t, nb::ndim<2>>(masks, 2, sm, own_m));
         };
+        using U8Rows = nb::ndarray<uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+        auto codes_fill = [](RB& self, ts::labels::ObsCodebook& book, U8Rows codes, U8Rows masks, size_t chunk,
+                             int64_t side_slot, bool leaves) {
+            const size_t rows = leaves ? self.leaves_pending() : self.live();
+            if (codes.shape(0) < rows || codes.shape(1) != self.obs_width())
+                throw std::invalid_argument("fill_*_codes: codes must be (at least the rows listed, obs_width) uint8");
+            if (masks.shape(0) < rows || masks.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
+                throw std::invalid_argument("fill_*_codes: masks must be (at least the rows listed, action space) uint8");
+            if (side_slot >= static_cast<int64_t>(self.obs_width()))
+                throw std::invalid_argument("fill_*_codes: side_slot is outside the observation");
+            std::vector<uint32_t> us_rows;
+            size_t n;
+            {
+                nb::gil_scoped_release release;
+                n = leaves ? ts::labels::rollout_fill_leaves_codes(self, book, chunk, side_slot, codes.data(),
+                                                                   masks.data(), us_rows)
+                           : ts::labels::rollout_fill_live_codes(self, book, chunk, side_slot, codes.data(),
+                                                                 masks.data(), us_rows);
+            }
+            if (n == SIZE_MAX)
+                throw std::runtime_error("fill_*_codes: more than 256 distinct observation values in the codebook");
+            if (n == SIZE_MAX - 1)
+                throw std::runtime_error("fill_*_codes: a row's observation at side_slot disagrees with the side it "
+                                         "was listed under");
+            return std::make_pair(n, us_rows);
+        };
         nb::class_<RB>(m, "RolloutBatch",
             "The rollout root's playouts for one or more decisions: the sampled worlds of each "
             "candidate move, their greedy playouts to a horizon of action-round boundaries (stop="
@@ -1515,6 +1630,8 @@ NB_MODULE(ts_engine, m) {
                  }, nb::arg("position"))
             .def("rows", &RB::rows)
             .def("live", &RB::live)
+            .def("leaves_pending", &RB::leaves_pending, "Rows at their stop still waiting for a leaf value: what the "
+                 "next fill_leaves lists.")
             .def("all_done", &RB::all_done)
             .def("obs_width", &RB::obs_width)
             .def("refused", &RB::refused)
@@ -1527,6 +1644,84 @@ NB_MODULE(ts_engine, m) {
                      return nb::make_tuple(o, mk);
                  }, "(observations, masks) of the live rows, each row from its acting side, in the "
                     "order step() expects.")
+            .def("fill_live_codes", [codes_fill](RB& self, ts::labels::ObsCodebook& book, U8Rows codes, U8Rows masks,
+                                                 size_t chunk, int64_t side_slot) {
+                     return codes_fill(self, book, codes, masks, chunk, side_slot, false);
+                 }, nb::arg("book"), nb::arg("codes"), nb::arg("masks"), nb::arg("chunk") = 0,
+                 nb::arg("side_slot") = -1,
+                 "fill_live with each observation float written as its one-byte code in `book` (exact: "
+                 "book.values()[codes] is fill_live's observation), into the caller's buffers (rows >= live()). "
+                 "With `chunk` > 0 each run of `chunk` listed rows has its US rows first, then the USSR rows, each "
+                 "part in fill_live's order -- a side-split network's split -- and step() reads the logits in this "
+                 "order. Returns (rows, each chunk's US rows). `side_slot` >= 0 checks each row's observation there "
+                 "(I_AM_US) against its listing.")
+            .def("list_live", [](RB& self, size_t chunk) {
+                     std::vector<uint32_t> us_rows;
+                     const size_t n = ts::labels::rollout_list_live(self, chunk, us_rows);
+                     return std::make_pair(n, us_rows);
+                 }, nb::arg("chunk") = 0,
+                 "fill_live_codes' listing alone: (rows, each chunk's US rows). Fill it with fill_listed_codes, a "
+                 "range at a time, step it with step_range, and end it with finish_step.")
+            .def("fill_listed_codes", [](RB& self, ts::labels::ObsCodebook& book, U8Rows codes, U8Rows masks,
+                                         size_t lo, size_t hi, size_t chunk, const std::vector<uint32_t>& us_rows,
+                                         int64_t side_slot) {
+                     if (lo > hi || hi > self.listed())
+                         throw std::invalid_argument("fill_listed_codes: rows [lo, hi) must be in the listing");
+                     if (codes.shape(0) < hi || codes.shape(1) != self.obs_width())
+                         throw std::invalid_argument("fill_listed_codes: codes must be (at least hi, obs_width) uint8");
+                     if (masks.shape(0) < hi || masks.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
+                         throw std::invalid_argument("fill_listed_codes: masks must be (at least hi, action space) uint8");
+                     if (side_slot >= static_cast<int64_t>(self.obs_width()))
+                         throw std::invalid_argument("fill_listed_codes: side_slot is outside the observation");
+                     if (side_slot >= 0 && chunk && us_rows.size() != (self.listed() + chunk - 1) / chunk)
+                         throw std::invalid_argument("fill_listed_codes: us_rows must be list_live's");
+                     size_t n;
+                     {
+                         nb::gil_scoped_release release;
+                         n = ts::labels::rollout_fill_listed_codes(self, book, chunk, side_slot, us_rows, lo, hi,
+                                                                   codes.data(), masks.data());
+                     }
+                     if (n == SIZE_MAX)
+                         throw std::runtime_error("fill_listed_codes: more than 256 distinct observation values in the codebook");
+                     if (n == SIZE_MAX - 1)
+                         throw std::runtime_error("fill_listed_codes: a row's observation at side_slot disagrees with "
+                                                  "the side it was listed under");
+                 }, nb::arg("book"), nb::arg("codes"), nb::arg("masks"), nb::arg("lo"), nb::arg("hi"),
+                 nb::arg("chunk") = 0, nb::arg("us_rows") = std::vector<uint32_t>{}, nb::arg("side_slot") = -1,
+                 "Rows [lo, hi) of list_live's listing as fill_live_codes writes them, into the buffers' rows "
+                 "[lo, hi); `chunk` and `us_rows` are the listing's (for the side check).")
+            .def("step_range", [](RB& self, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> logits,
+                                  size_t lo) {
+                     const size_t hi = lo + logits.shape(0);
+                     if (hi > self.listed() || logits.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
+                         throw std::invalid_argument("step_range: logits must be (rows from lo in the listing, action space)");
+                     require_no_nan(logits.data(), logits.size(), "step_range: logits");
+                     const float* lg = logits.data();
+                     nb::gil_scoped_release release;
+                     self.step_range(lg, lo, hi);
+                 }, nb::arg("logits"), nb::arg("lo"),
+                 "step() for listed rows [lo, lo + len(logits)) alone; the listing stays until finish_step().")
+            .def("fill_listed", [](RB& self, nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> obs,
+                                   U8Rows masks, size_t lo, size_t hi) {
+                     if (lo > hi || hi > self.listed())
+                         throw std::invalid_argument("fill_listed: rows [lo, hi) must be in the listing");
+                     if (obs.shape(0) < hi - lo || obs.shape(1) != self.obs_width())
+                         throw std::invalid_argument("fill_listed: obs must be (at least hi - lo, obs_width) float32");
+                     if (masks.shape(0) < hi - lo || masks.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
+                         throw std::invalid_argument("fill_listed: masks must be (at least hi - lo, action space) uint8");
+                     nb::gil_scoped_release release;
+                     self.fill_listed(obs.data(), masks.data(), lo, hi);
+                 }, nb::arg("obs"), nb::arg("masks"), nb::arg("lo"), nb::arg("hi"),
+                 "fill_live's observations and masks of list_live's rows [lo, hi), into the buffers' rows [0, hi - lo) "
+                 "(the rollout root's plies, when a chunk's values overflow a codebook).")
+            .def("finish_step", &RB::finish_step, "End the listing step_range stepped (step() does it itself).")
+            .def("fill_leaves_codes", [codes_fill](RB& self, ts::labels::ObsCodebook& book, U8Rows codes,
+                                                   U8Rows masks, size_t chunk, int64_t side_slot) {
+                     return codes_fill(self, book, codes, masks, chunk, side_slot, true);
+                 }, nb::arg("book"), nb::arg("codes"), nb::arg("masks"), nb::arg("chunk") = 0,
+                 nb::arg("side_slot") = -1,
+                 "fill_leaves as fill_live_codes is fill_live: the leaves' observations (each from its leaf side) as "
+                 "codes, listed by side per chunk; set_leaf_values() reads the values in this order.")
             .def("step", [](RB& self, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> logits) {
                      if (logits.shape(0) != self.listed() || logits.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
                          throw std::invalid_argument("step: logits must be (rows of the last fill_live, action space)");
@@ -1558,6 +1753,14 @@ NB_MODULE(ts_engine, m) {
                      nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<float*>(p); });
                      return nb::ndarray<nb::numpy, float, nb::ndim<1>>(data, 1, shape, owner);
                  }, "Every row's value from its mover's side; NaN while live or unvalued.")
+            .def("leaf_stop_counts", [](const RB& self) {
+                     uint64_t c[3];
+                     self.leaf_stop_counts(c);
+                     return nb::make_tuple(c[0], c[1], c[2]);
+                 }, "(leaves, non_decider, parts) over the rows valued as leaves so far: the leaves, those read from "
+                    "a side that is not the leaf's decider, and those of them whose global 86 (ALLOW_EARLY_STOP) the "
+                    "decider reads as 1 -- the leaves whose observation OBS_FEATURE_LEAKY_STOP changes (owner, "
+                    "2026-12-15). A diagnostic.")
             .def("row_position", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(static_cast<int>(self.row(r).position)); return v; })
             .def("row_world", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(self.row(r).world); return v; })
             .def("row_candidate", [](const RB& self) { std::vector<int> v; for (size_t r = 0; r < self.rows(); ++r) v.push_back(self.row(r).candidate); return v; })
@@ -1625,7 +1828,8 @@ NB_MODULE(ts_engine, m) {
     m.def("game_ending_reason", [](const ts::GameState& s) { return std::string(ts::state_json::ending_reason(s)); },
           nb::arg("state"),
           "Why a finished game ended: '20 VP', 'Europe Control', 'DEFCON 1 (own decision)', "
-          "'DEFCON 1 (opponent decision)', 'final scoring' or 'wargames'. Shared with the browser "
+          "'DEFCON 1 (opponent decision)', 'DEFCON 1 (headline)' (a headlined Missile Envy's player lost "
+          "while it resolved), 'held scoring card', 'final scoring' or 'wargames'. Shared with the browser "
           "workbench's engine; tools/lib/tournament_evaluator delegates to it.");
     m.def("state_from_save_json", &game_state_from_save_json, nb::arg("text"),
           "state_from_save_dict for the JSON text to_save_json writes (or any JSON of that "
@@ -1692,7 +1896,45 @@ NB_MODULE(ts_engine, m) {
     m.attr("OBS_FEATURE_PLACEMENT_ORDER") = static_cast<uint32_t>(ts::obs_features::PLACEMENT_ORDER);
     m.attr("OBS_FEATURE_OWN_EVENT_GATED") = static_cast<uint32_t>(ts::obs_features::OWN_EVENT_GATED);
     m.attr("OBS_FEATURE_ALWAYS_ASK_DISCARD") = static_cast<uint32_t>(ts::obs_features::ALWAYS_ASK_DISCARD);
+    m.attr("OBS_FEATURE_UNCAPPED_DEFICIT") = static_cast<uint32_t>(ts::obs_features::UNCAPPED_DEFICIT);
+    m.attr("OBS_FEATURE_HONEST_CONTEXT") = static_cast<uint32_t>(ts::obs_features::HONEST_CONTEXT);
+    m.attr("OBS_FEATURE_RELATIVE_EFFECTS") = static_cast<uint32_t>(ts::obs_features::RELATIVE_EFFECTS);
+    m.attr("OBS_FEATURE_LAST_PLAY") = static_cast<uint32_t>(ts::obs_features::LAST_PLAY);
+    m.attr("OBS_FEATURE_OWN_KNOWN") = static_cast<uint32_t>(ts::obs_features::OWN_KNOWN);
+    m.attr("OBS_FEATURE_COUP_LOSS_SLOT") = static_cast<uint32_t>(ts::obs_features::COUP_LOSS_SLOT);
+    m.attr("OBS_FEATURE_TURN_RECORD") = static_cast<uint32_t>(ts::obs_features::TURN_RECORD);
+    m.attr("OBS_FEATURE_LEAKY_STOP") = static_cast<uint32_t>(ts::obs_features::LEAKY_STOP);
+    m.attr("OBS_TURN_RECORD_WIDTH") = static_cast<int>(ts::obs_features::TURN_RECORD_WIDTH);
+    m.attr("OBS_TURN_RECORD_FIELDS") = static_cast<int>(ts::obs_features::TURN_RECORD_FIELDS);
+    m.attr("TURN_RECORD_CAPACITY") = static_cast<int>(ts::TurnRecord::CAPACITY);
+    m.attr("TURN_RECORD_INFLUENCE_CAP") = static_cast<int>(ts::turn_record::INFLUENCE_CAP);
+    m.def("turn_record_overflow_drops", []() { return static_cast<uint64_t>(ts::turn_record::overflow_drops.load()); },
+          "P65: entries dropped by a full turn record, process-wide (a diagnostic).");
+    //: P59: the LAST_PLAY block's width and layout (ts::obs_features::LAST_PLAY_*), offsets inside the block.
+    m.attr("OBS_LAST_PLAY_WIDTH") = static_cast<int>(ts::obs_features::LAST_PLAY_WIDTH);
+    m.attr("OBS_LAST_PLAY_OPP_DELTA") = static_cast<int>(ts::obs_features::LAST_PLAY_OPP_DELTA);
+    m.attr("OBS_LAST_PLAY_MY_DELTA") = static_cast<int>(ts::obs_features::LAST_PLAY_MY_DELTA);
+    m.attr("OBS_LAST_PLAY_USE") = static_cast<int>(ts::obs_features::LAST_PLAY_USE);
+    m.attr("OBS_LAST_PLAY_OPS") = static_cast<int>(ts::obs_features::LAST_PLAY_OPS);
+    m.attr("OBS_LAST_PLAY_WHOSE_EVENT") = static_cast<int>(ts::obs_features::LAST_PLAY_WHOSE_EVENT);
+    m.attr("OBS_LAST_PLAY_THIS_TURN") = static_cast<int>(ts::obs_features::LAST_PLAY_THIS_TURN);
+    {
+        // RELATIVE_EFFECTS' mirrored effect bits, (the US's, the USSR's): global slot 12 + bit. A branch into the bit
+        // swaps the USSR network's input columns of each pair (ai.training.generic_trainer).
+        nb::list pairs;
+        for (const auto& [a, b] : ts::obs_features::RELATIVE_EFFECT_PAIRS) pairs.append(nb::make_tuple(int(a), int(b)));
+        m.attr("OBS_RELATIVE_EFFECT_PAIRS") = pairs;
+        m.attr("OBS_RELATIVE_ATTEMPT_BITS") = nb::make_tuple(int(ts::obs_features::RELATIVE_ATTEMPT_1),
+                                                             int(ts::obs_features::RELATIVE_ATTEMPT_2));
+        m.attr("OBS_GLOBAL_EFFECT_BITS") = static_cast<int>(ts::obs_features::GLOBAL_EFFECT_BITS);
+    }
     m.attr("OBS_FEATURES_RULES") = static_cast<uint32_t>(ts::obs_features::RULES);
+    m.attr("PLAY_USE_NONE") = static_cast<int>(ts::PlayUse::NONE);
+    m.attr("PLAY_USE_EVENT") = static_cast<int>(ts::PlayUse::EVENT);
+    m.attr("PLAY_USE_INFLUENCE") = static_cast<int>(ts::PlayUse::INFLUENCE);
+    m.attr("PLAY_USE_COUP") = static_cast<int>(ts::PlayUse::COUP);
+    m.attr("PLAY_USE_REALIGN") = static_cast<int>(ts::PlayUse::REALIGN);
+    m.attr("PLAY_USE_SPACE") = static_cast<int>(ts::PlayUse::SPACE);
     m.attr("OBS_FEATURES_PERSON_RULES") = static_cast<uint32_t>(ts::obs_features::PERSON_RULES);
     m.attr("OBS_FEATURES_ALL") = static_cast<uint32_t>(ts::obs_features::ALL);
 
@@ -1702,6 +1944,16 @@ NB_MODULE(ts_engine, m) {
     //: The width under a name that carries no version. There is one layout, and code saying
     //: OBS_SIZE cannot be misread as choosing between several.
     m.attr("OBS_SIZE") = static_cast<int>(ts::OBS_SIZE_V23);
+    //: The base layout's blocks and the named slots Python reads, so no module re-derives them: 84 board rows of
+    //: OBS_BOARD_FEATURES, 110 card rows of OBS_CARD_FEATURES, then the global block at OBS_GLOBAL_OFFSET (its
+    //: decision context from OBS_GLOBAL_CONTEXT). Literal global slots the engine does not name are pinned against
+    //: observations by tests/bindings/test_obs_slot_constants.py.
+    m.attr("OBS_BOARD_FEATURES") = static_cast<int>(ts::V23_BOARD_FEATURES);
+    m.attr("OBS_CARD_FEATURES") = static_cast<int>(ts::card_slots::V23_FEATURES);
+    m.attr("OBS_GLOBAL_OFFSET") = static_cast<int>(84 * ts::V23_BOARD_FEATURES + 110 * ts::card_slots::V23_FEATURES);
+    m.attr("OBS_GLOBAL_CONTEXT") = static_cast<int>(ts::ctx_slots::BASE);
+    m.attr("OBS_CARD_MY_HAND") = static_cast<int>(ts::card_slots::MY_HAND);
+    m.attr("OBS_CARD_ACTIVE") = static_cast<int>(ts::card_slots::ACTIVE_CARD);
 
     //: The flat action space's slots (ts::flat_slots), so Python reads them instead of keeping
     //: a copy (bindings/action_encoder.py).
@@ -1713,6 +1965,8 @@ NB_MODULE(ts_engine, m) {
     m.attr("FLAT_NODE") = static_cast<int>(ts::flat_slots::NODE);
     m.attr("FLAT_BRANCH") = static_cast<int>(ts::flat_slots::BRANCH);
     m.attr("FLAT_CONFIRM_DONE") = static_cast<int>(ts::flat_slots::CONFIRM_DONE);
+    //: The MicroAction flag that closes a node (action_flags::CONFIRM_DONE), for callers that build a MicroAction.
+    m.attr("ACTION_FLAG_CONFIRM_DONE") = static_cast<int>(ts::action_flags::CONFIRM_DONE);
     m.attr("FLAT_DEFCON_VALUE") = static_cast<int>(ts::flat_slots::DEFCON_VALUE);
     m.attr("FLAT_REGION") = static_cast<int>(ts::flat_slots::REGION);
     m.attr("FLAT_BASE_SIZE") = static_cast<int>(ts::flat_slots::BASE_SIZE);
@@ -1741,9 +1995,12 @@ NB_MODULE(ts_engine, m) {
                                nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> lam_opp,
                                nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> extra,
                                nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> ntgt,
+                               nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu> side_rewards,
+                               nb::ndarray<const uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> moment_boot,
                                nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> adv,
                                nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> ret,
-                               nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> nadv) {
+                               nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> nadv,
+                               std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> cut_boot) {
               const int64_t T = static_cast<int64_t>(players.shape(0)), N = static_cast<int64_t>(players.shape(1));
               const bool node = u.shape(0) == static_cast<size_t>(T);
               const int8_t* P = players.data(); const uint8_t* D = dones.data(); const float* Rw = rewards.data();
@@ -1752,21 +2009,51 @@ NB_MODULE(ts_engine, m) {
               const float* PO = node ? post.data() : nullptr; const float* LO = node ? lam_opp.data() : nullptr;
               const float* EX = node ? extra.data() : nullptr; const float* NT = node ? ntgt.data() : nullptr;
               float* A = adv.data(); float* RT = ret.data(); float* NA = nadv.data();
+              // P57 (owner, 2026-11-27): per-side rewards (2, T, N), each side's own reward in its own frame, in place of
+              // the zero-sum mover-frame `rewards`; (0, 0, 0) for none. moment_boot (2, N): the side's bootstrap past the
+              // buffer is the value of a captured moment of its own last decision, which already holds that decision's
+              // step reward and every later one -- they are not added again; (0, 0) for none.
+              const bool per_side = side_rewards.shape(0) == 2;
+              if (per_side && (side_rewards.shape(1) != static_cast<size_t>(T) || side_rewards.shape(2) != static_cast<size_t>(N)))
+                  throw std::invalid_argument("gae_per_player: side_rewards must be (2, T, N) or (0, 0, 0)");
+              const bool boot = moment_boot.shape(0) == 2;
+              if (boot && moment_boot.shape(1) != static_cast<size_t>(N))
+                  throw std::invalid_argument("gae_per_player: moment_boot must be (2, N) or (0, 0)");
+              const float* SR = per_side ? side_rewards.data() : nullptr;
+              const uint8_t* MB = boot ? moment_boot.data() : nullptr;
+              // P64 3c (--explore-cut, owner 2026-12-08): cut_boot (2, T, N), each side's bootstrap in its own frame at a
+              // cut row -- the step whose move ends a turn -- and NaN elsewhere. At a cut row, as at
+              // a done, both sides' carried state is dropped before the row (its own reward kept), but each side's chain
+              // then continues from its cut_boot value instead of from nothing. None (the default): no cut.
+              if (cut_boot && (cut_boot->shape(0) != 2 || cut_boot->shape(1) != static_cast<size_t>(T)
+                               || cut_boot->shape(2) != static_cast<size_t>(N)))
+                  throw std::invalid_argument("gae_per_player: cut_boot must be (2, T, N) or None");
+              const float* CB = cut_boot ? cut_boot->data() : nullptr;
               nb::gil_scoped_release release;
               gomp_parallel_for(N, [&](int64_t e) {
                   // Each env's own backward pass; per player q (0: US +1, 1: USSR -1) the advantage (plain and node
                   // chains), value and rewards at q's next own decision, and the gap -- RolloutBuffer._gae_per_player_both.
                   float cA[2] = {0, 0}, cAn[2] = {0, 0}, cV[2], cR[2] = {0, 0}, gap[2] = {0, 0};
                   bool has[2] = {true, true};
+                  // q's rewards are inside its bootstrap until its own last decision (inclusive) or a cut.
+                  bool skip[2] = {MB != nullptr && MB[e] != 0, MB != nullptr && MB[N + e] != 0};
                   cV[0] = LVU[e]; cV[1] = LVR[e];
                   for (int64_t t = T - 1; t >= 0; --t) {
                       const int64_t i = t * N + e;
-                      if (D[i]) { for (int q = 0; q < 2; ++q) { cA[q] = cAn[q] = cV[q] = cR[q] = gap[q] = 0.0f; has[q] = false; } }
+                      if (D[i]) { for (int q = 0; q < 2; ++q) { cA[q] = cAn[q] = cV[q] = cR[q] = gap[q] = 0.0f; has[q] = false; skip[q] = false; } }
+                      else if (CB != nullptr && std::isfinite(CB[i])) {
+                          for (int q = 0; q < 2; ++q) {
+                              cA[q] = cAn[q] = cR[q] = gap[q] = 0.0f;
+                              cV[q] = CB[static_cast<int64_t>(q) * T * N + i]; has[q] = true; skip[q] = false;
+                          }
+                      }
                       const float r_t = Rw[i] * static_cast<float>(P[i]);
                       const float v_t = V[i];
                       for (int q = 0; q < 2; ++q) {
                           const float sq = q == 0 ? 1.0f : -1.0f;
-                          cR[q] = cR[q] + r_t * sq;
+                          // A reward paid to q at any step (its own, the opponent's, the end) joins q's open transition.
+                          const float r_q = SR != nullptr ? SR[static_cast<int64_t>(q) * T * N + i] : r_t * sq;
+                          if (!skip[q]) cR[q] = cR[q] + r_q;
                           gap[q] = gap[q] + 1.0f;
                           if (static_cast<float>(P[i]) != sq) continue;
                           const float disc = std::pow(gamma, gap[q]);
@@ -1786,17 +2073,77 @@ NB_MODULE(ts_engine, m) {
                               }
                               NA[i] = an; cAn[q] = an;
                           }
-                          cV[q] = v_t; cR[q] = 0.0f; gap[q] = 0.0f; has[q] = true;
+                          cV[q] = v_t; cR[q] = 0.0f; gap[q] = 0.0f; has[q] = true; skip[q] = false;
                       }
                   }
               });
           }, nb::arg("players"), nb::arg("dones"), nb::arg("rewards"), nb::arg("values"), nb::arg("last_v_us"),
           nb::arg("last_v_ussr"), nb::arg("gamma"), nb::arg("lam"), nb::arg("u"), nb::arg("post"), nb::arg("lam_opp"),
-          nb::arg("extra"), nb::arg("ntgt"), nb::arg("adv"), nb::arg("ret"), nb::arg("nadv"),
+          nb::arg("extra"), nb::arg("ntgt"), nb::arg("side_rewards"), nb::arg("moment_boot"), nb::arg("adv"),
+          nb::arg("ret"), nb::arg("nadv"), nb::arg("cut_boot") = nb::none(),
           "Per-player GAE (RolloutBuffer._gae_per_player_both), each env's backward pass in parallel. players int8 "
           "(T, N), dones uint8, rewards / values float32, last_v_us / last_v_ussr (N,): each side's bootstrap past the "
-          "buffer in its own frame; u / post / extra / ntgt (T, N) or (0, 0) for no node, lam_opp (N,). Writes adv, ret (plain chain) and nadv (node chain) for every mover row; other rows are "
-          "left as given.");
+          "buffer in its own frame; u / post / extra / ntgt (T, N) or (0, 0) for no node, lam_opp (N,). side_rewards "
+          "(2, T, N) float32: each side's own reward per step (US then USSR, each in its own frame), joined to that "
+          "side's open transition, in place of the zero-sum rewards x mover; (0, 0, 0) for none. moment_boot (2, N) "
+          "uint8: 1 where the side's bootstrap is a captured moment of its own last decision, whose value holds that "
+          "decision's step reward and every later one (not added again, until the side's own last decision or a cut); "
+          "(0, 0) for none. cut_boot (2, T, N) float32 (P64 3c): at a row where it is finite, both sides' chains are cut "
+          "as at a done (the row's own reward kept) and each continues from its own cut_boot value (US then USSR, each "
+          "in its own frame) instead of from nothing; NaN elsewhere; None (default) for no cut. Writes adv, ret "
+          "(plain chain) and nadv (node chain) for every mover row; other rows are left as given.");
+
+    m.def("vp_returns_per_player", [](nb::ndarray<const int8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> players,
+                                      nb::ndarray<const uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> cuts,
+                                      nb::ndarray<const uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> dones,
+                                      nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> vps,
+                                      nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> last_vp_us,
+                                      nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> last_vp_ussr,
+                                      nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> ret,
+                                      std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> cut_boot) {
+              const int64_t T = static_cast<int64_t>(players.shape(0)), N = static_cast<int64_t>(players.shape(1));
+              const int8_t* P = players.data(); const uint8_t* C = cuts.data(); const uint8_t* D = dones.data();
+              const float* VP = vps.data(); const float* LU = last_vp_us.data(); const float* LR = last_vp_ussr.data();
+              float* RT = ret.data();
+              // P64 3c (--explore-cut): cut_boot (2, T, N), each side's own VP estimate at a cut row, NaN elsewhere;
+              // None (default) for none. Past a cut row every side's chain continues from it.
+              if (cut_boot && (cut_boot->shape(0) != 2 || cut_boot->shape(1) != static_cast<size_t>(T)
+                               || cut_boot->shape(2) != static_cast<size_t>(N)))
+                  throw std::invalid_argument("vp_returns_per_player: cut_boot must be (2, T, N) or None");
+              const float* CB = cut_boot ? cut_boot->data() : nullptr;
+              nb::gil_scoped_release release;
+              gomp_parallel_for(N, [&](int64_t e) {
+                  // Per side q (0: US +1, 1: USSR -1) the VP return at q's next own decision, in q's frame. Past the
+                  // buffer: each side's own VP estimate. At a cut every side's chain stops: a done hands both sides
+                  // the game's final VP (vps is the VP after the step), a turn cut (--slice-turn-boundaries) nothing.
+                  float nxt[2] = {LU[e], LR[e]};
+                  for (int64_t t = T - 1; t >= 0; --t) {
+                      const int64_t i = t * N + e;
+                      if (C[i]) {
+                          if (D[i]) { nxt[0] = VP[i] * 1.0f / 20.0f; nxt[1] = VP[i] * -1.0f / 20.0f; }
+                          else { nxt[0] = nxt[1] = 0.0f; }
+                      } else if (CB != nullptr && std::isfinite(CB[i])) {
+                          nxt[0] = CB[i]; nxt[1] = CB[T * N + i];
+                      }
+                      const int8_t p = P[i];
+                      if (p != 1 && p != -1) continue;
+                      const int q = p == 1 ? 0 : 1;
+                      // The interleaved trace's step (RolloutBuffer._gae_backward), along q's own chain.
+                      const float vpn = VP[i] * static_cast<float>(p) / 20.0f;
+                      const float r = D[i] ? vpn : vpn * 0.1f + 0.9f * nxt[q];
+                      RT[i] = r; nxt[q] = r;
+                  }
+              });
+          }, nb::arg("players"), nb::arg("cuts"), nb::arg("dones"), nb::arg("vps"), nb::arg("last_vp_us"),
+          nb::arg("last_vp_ussr"), nb::arg("ret"), nb::arg("cut_boot") = nb::none(),
+          "The auxiliary VP head's return per player under --per-player-gae (RolloutBuffer._vp_returns_per_player), "
+          "each env's backward pass in parallel: returns_vp[t] = vps[t] p / 20 at a done, else 0.1 vps[t] p / 20 + "
+          "0.9 x the return at the mover's next OWN decision (the game's final VP at a done after it, 0 past a turn "
+          "cut, the side's own VP estimate past the buffer). players int8 (T, N), cuts / dones uint8, vps float32 "
+          "(US frame, after the step), last_vp_us / last_vp_ussr (N,) each in its own frame. cut_boot (2, T, N) float32 "
+          "(P64 3c): at a row (not in cuts) where it is finite, each side's next return is its own cut_boot value (US "
+          "then USSR, each in its own frame); NaN elsewhere; None (default) for no cut. Writes ret for every "
+          "mover row; other rows are left as given.");
 
     m.def("roll_outcomes", [](const ts::GameState& g, ts::Player side, uint32_t features, bool compound, bool forced) {
               const size_t w = ts::OBS_SIZE_V23 + ts::obs_features::extra_width(features);
@@ -2475,6 +2822,26 @@ NB_MODULE(ts_engine, m) {
              nb::arg("group"), nb::arg("probs"), nb::arg("values"),
              "The network's answer for rows [0, k): softmax over masked logits, and v_win from each "
              "leaf mover's side. Fills the leaves in and backs their values up.")
+        .def("set_searchers", &BatchedSearch::set_searchers, nb::arg("sides"),
+             "Per tree, the side (US 1 / USSR -1) every leaf is valued from, after reset and before the "
+             "first select_leaves (per-side critics, owner 2026-11-26): leaves another side moves at are "
+             "listed by searcher_rows, and their values handed to expand_and_backup must be the searcher's "
+             "network's, read from the searcher's side. Not called: each leaf from its own mover's side.")
+        .def("searcher_rows",
+             [](const BatchedSearch& self, size_t group,
+                nb::ndarray<float, nb::ndim<2>, nb::c_contig, nb::device::cpu> obs,
+                nb::ndarray<uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> masks,
+                nb::ndarray<int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> rows) {
+                 if (obs.shape(1) != self.obs_width() || masks.shape(1) != ts::FLAT_ACTION_SPACE_SIZE)
+                     throw std::invalid_argument("searcher_rows: obs must be (n, obs_width), masks (n, action space)");
+                 if (obs.shape(0) < self.capacity() || masks.shape(0) < self.capacity() || rows.shape(0) < self.capacity())
+                     throw std::invalid_argument("searcher_rows: the buffers must hold capacity rows");
+                 return self.searcher_rows(group, obs.data(), masks.data(), rows.data());
+             },
+             nb::arg("group"), nb::arg("obs"), nb::arg("masks"), nb::arg("rows"),
+             "Group `group`'s pending leaves whose searcher (set_searchers) is not their mover: each one "
+             "observed from the searcher's side, with its mask, into rows [0, m) of obs / masks, rows[j] "
+             "its row in the group. Returns m.")
         .def("observations",
              [](BatchedSearch& self) {
                  self.note_view();
@@ -2527,7 +2894,10 @@ NB_MODULE(ts_engine, m) {
         .def("set_merged_influence_env", &VectorizedBatchRunner::set_merged_influence_env,
              nb::arg("env_index"), nb::arg("us"), nb::arg("ussr"),
              "P23 / E4.1: the same for one env; rebuilds only that env's cached mask.")
-        .def("step_flat_all", &VectorizedBatchRunner::step_flat_all, nb::arg("actions"), nb::arg("auto_advance") = false)
+        // The GIL is released while the envs step (pure C++: the arguments are converted before, the result after), so
+        // a Python thread beside the rollout -- the trainer's --overlap-rollout update -- keeps running meanwhile.
+        .def("step_flat_all", &VectorizedBatchRunner::step_flat_all, nb::arg("actions"), nb::arg("auto_advance") = false,
+             nb::call_guard<nb::gil_scoped_release>())
         .def("get_afterstate_faces", [](VectorizedBatchRunner& self) {
                  if (!self.capture_roll_faces) throw std::runtime_error("get_afterstate_faces: roll faces are off (set_capture_afterstates(on, roll_faces=True))");
                  const size_t w = self.obs_width;
@@ -2816,6 +3186,31 @@ NB_MODULE(ts_engine, m) {
              "(decision players, turns, victory points, terminals, terminal utilities) per env as numpy arrays in "
              "one call: get_decision_players / get_turns / get_victory_points / get_terminals / "
              "get_terminal_utilities without five Python lists.")
+        .def("get_opponent_targets_into", [](const VectorizedBatchRunner& self,
+                                             nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> choices,
+                                             nb::ndarray<uint8_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> hands) {
+                 // P59's opponent heads (--aux-opp-card / --aux-opp-hand): per env, whether its decision opens a card
+                 // play (last_play::opens_card_play), and the cards the decider's opponent holds -- the true hand, a
+                 // training target only.
+                 const size_t n = self.num_envs;
+                 if (choices.shape(0) != n || hands.shape(0) != n || hands.shape(1) != 110)
+                     throw std::invalid_argument("get_opponent_targets_into: choices (num_envs,), hands (num_envs, 110)");
+                 uint8_t* ch = choices.data();
+                 uint8_t* hd = hands.data();
+                 nb::gil_scoped_release release;
+                 for (size_t i = 0; i < n; ++i) {
+                     const ts::GameState& g = self.st(i);
+                     const ts::Player p = g.ctx().decision_player != ts::Player::NONE ? g.ctx().decision_player
+                                                                                       : g.phasing_player;
+                     const ts::Player opp = ts::get_opponent(p);
+                     ch[i] = (!ts::Engine::is_terminal(g) && ts::last_play::opens_card_play(g)) ? 1 : 0;
+                     for (size_t c = 1; c <= 110; ++c)
+                         hd[i * 110 + (c - 1)] = (opp != ts::Player::NONE && ts::in_hand_of(g.card_locations[c], opp)) ? 1 : 0;
+                 }
+             }, nb::arg("choices"), nb::arg("hands"),
+             "P59: per env, write into `choices` (uint8, num_envs) whether the decision opens a card play (a headline "
+             "choice, or the phasing side's card choice on the round's own frame), and into `hands` (uint8, num_envs x "
+             "110) the cards the decider's opponent holds -- the true hand, a training target only.")
         .def("priority_wanted", &VectorizedBatchRunner::priority_wanted,
              "P43 V3: per env, whether its decision opens a CANONICAL_LEARNED run whose order has not been given.")
         .def("set_run_priority", &VectorizedBatchRunner::set_run_priority, nb::arg("env_index"), nb::arg("ranks"),

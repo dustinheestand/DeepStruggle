@@ -601,6 +601,31 @@ class GameState:
         Whether the seat `player` plays rule bit `rule` (the fix) rather than the rule before it.
         """
 
+    def last_play_record(self, player: Player) -> dict:
+        """
+        P59: `player`'s last completed card play: card (0 before its first), use (ts.PLAY_USE_*), turn, and the change of its own (own_delta) and the other side's (other_delta) Influence in each of the 84 countries.
+        """
+
+    def set_last_play_record(self, player: Player, card: int, use: int, turn: int, own_delta: Sequence[int], other_delta: Sequence[int]) -> None:
+        """
+        P59: write `player`'s last completed card play, for a position rebuilt from a record that is not driven through the plays (the human-log converter). A driven game writes it itself.
+        """
+
+    def turn_record(self) -> list:
+        """
+        P65: the turn's public micro-actions, in order: (decision_type, primary, secondary, flags, who (Player as int: 1 US, -1 USSR, 0 nobody), card being resolved, country (-1 none), us_before, ussr_before, us_after, ussr_after, DEFCON after, VP after).
+        """
+
+    @property
+    def turn_record_overflow(self) -> bool:
+        """
+        P65: the turn held more than TURN_RECORD_CAPACITY entries; later ones are not recorded.
+        """
+
+    @property
+    def open_play_owner(self) -> Player:
+        """P59: the side whose card play is in progress (NONE between plays)."""
+
     def set_flag(self, arg: int, /) -> None: ...
 
     def clear_flag(self, arg: int, /) -> None: ...
@@ -649,7 +674,7 @@ class GameState:
 
     def to_save_dict(self) -> dict:
         """
-        Named-field save of a position, mid-game included: scalars, RNG, card locations, board influence, the headline owners, the die-roll record AND the decision-context stack (ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every position of whole games, comparing the pending decision, the legal mask and the observation. Does NOT carry action_history or turn_aggregates, which nothing reads for rules or for the observation; they are diagnostics.
+        Named-field save of a position, mid-game included: scalars, RNG, card locations, board influence, the headline owners, the die-roll record AND the decision-context stack (ctx_stack + depth). Round-trips with state_from_save_dict -- verified over every position of whole games, comparing the pending decision, the legal mask and the observation -- and the turn record (P65), when it holds anything.
         """
 
     def to_save_json(self) -> str:
@@ -863,12 +888,17 @@ class CardData:
     @staticmethod
     def get_card_info(arg: int, /) -> dict: ...
 
+def space_box_info(box: int) -> dict:
+    """
+    The Space Race box `box` (0 = start, 1..8): the Ops an attempt needs, the highest successful roll, and the VP for reaching it first and second.
+    """
+
 def state_to_dict(arg: GameState, /) -> dict:
     """Convert GameState to Python dictionary"""
 
 def state_from_save_dict(arg: dict, /) -> GameState:
     """
-    Rebuild a position from to_save_dict output, mid-game included. Missing keys take their default, so a save written before a field existed still loads, and an unknown key is ignored, so a save from a newer build opens minus what it cannot use. Restores the decision-context stack; does not restore action_history or turn_aggregates, which are diagnostics that no rule and no observation reads.
+    Rebuild a position from to_save_dict output, mid-game included. Missing keys take their default, so a save written before a field existed still loads, and an unknown key is ignored, so a save from a newer build opens minus what it cannot use. Restores the decision-context stack and the turn record (P65; empty when the save has none).
     """
 
 def selftest_digest(games: int) -> tuple[int, int]:
@@ -1130,6 +1160,11 @@ class RolloutBatch:
 
     def live(self) -> int: ...
 
+    def leaves_pending(self) -> int:
+        """
+        Rows at their stop still waiting for a leaf value: what the next fill_leaves lists.
+        """
+
     def all_done(self) -> bool: ...
 
     def obs_width(self) -> int: ...
@@ -1139,6 +1174,39 @@ class RolloutBatch:
     def fill_live(self) -> tuple:
         """
         (observations, masks) of the live rows, each row from its acting side, in the order step() expects.
+        """
+
+    def fill_live_codes(self, book: ObsCodebook, codes: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], masks: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], chunk: int = 0, side_slot: int = -1) -> tuple[int, list[int]]:
+        """
+        fill_live with each observation float written as its one-byte code in `book` (exact: book.values()[codes] is fill_live's observation), into the caller's buffers (rows >= live()). With `chunk` > 0 each run of `chunk` listed rows has its US rows first, then the USSR rows, each part in fill_live's order -- a side-split network's split -- and step() reads the logits in this order. Returns (rows, each chunk's US rows). `side_slot` >= 0 checks each row's observation there (I_AM_US) against its listing.
+        """
+
+    def list_live(self, chunk: int = 0) -> tuple[int, list[int]]:
+        """
+        fill_live_codes' listing alone: (rows, each chunk's US rows). Fill it with fill_listed_codes, a range at a time, step it with step_range, and end it with finish_step.
+        """
+
+    def fill_listed_codes(self, book: ObsCodebook, codes: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], masks: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], lo: int, hi: int, chunk: int = 0, us_rows: Sequence[int] = [], side_slot: int = -1) -> None:
+        """
+        Rows [lo, hi) of list_live's listing as fill_live_codes writes them, into the buffers' rows [lo, hi); `chunk` and `us_rows` are the listing's (for the side check).
+        """
+
+    def step_range(self, logits: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], lo: int) -> None:
+        """
+        step() for listed rows [lo, lo + len(logits)) alone; the listing stays until finish_step().
+        """
+
+    def fill_listed(self, obs: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], masks: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], lo: int, hi: int) -> None:
+        """
+        fill_live's observations and masks of list_live's rows [lo, hi), into the buffers' rows [0, hi - lo) (the rollout root's plies, when a chunk's values overflow a codebook).
+        """
+
+    def finish_step(self) -> None:
+        """End the listing step_range stepped (step() does it itself)."""
+
+    def fill_leaves_codes(self, book: ObsCodebook, codes: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], masks: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], chunk: int = 0, side_slot: int = -1) -> tuple[int, list[int]]:
+        """
+        fill_leaves as fill_live_codes is fill_live: the leaves' observations (each from its leaf side) as codes, listed by side per chunk; set_leaf_values() reads the values in this order.
         """
 
     def step(self, logits: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)]) -> None:
@@ -1155,6 +1223,11 @@ class RolloutBatch:
 
     def values(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None,))]:
         """Every row's value from its mover's side; NaN while live or unvalued."""
+
+    def leaf_stop_counts(self) -> tuple:
+        """
+        (leaves, non_decider, parts) over the rows valued as leaves so far: the leaves, those read from a side that is not the leaf's decider, and those of them whose global 86 (ALLOW_EARLY_STOP) the decider reads as 1 -- the leaves whose observation OBS_FEATURE_LEAKY_STOP changes (owner, 2026-12-15). A diagnostic.
+        """
 
     def row_position(self) -> list[int]: ...
 
@@ -1188,7 +1261,7 @@ def rollout_decide(batch: RolloutBatch, position: int, candidates: Sequence[int]
 
 def game_ending_reason(state: GameState) -> str:
     """
-    Why a finished game ended: '20 VP', 'Europe Control', 'DEFCON 1 (own decision)', 'DEFCON 1 (opponent decision)', 'final scoring' or 'wargames'. Shared with the browser workbench's engine; tools/lib/tournament_evaluator delegates to it.
+    Why a finished game ended: '20 VP', 'Europe Control', 'DEFCON 1 (own decision)', 'DEFCON 1 (opponent decision)', 'DEFCON 1 (headline)' (a headlined Missile Envy's player lost while it resolved), 'held scoring card', 'final scoring' or 'wargames'. Shared with the browser workbench's engine; tools/lib/tournament_evaluator delegates to it.
     """
 
 def state_from_save_json(text: str) -> GameState:
@@ -1240,17 +1313,90 @@ OBS_FEATURE_OWN_EVENT_GATED: int = 512
 
 OBS_FEATURE_ALWAYS_ASK_DISCARD: int = 1024
 
-OBS_FEATURES_RULES: int = 1656
+OBS_FEATURE_UNCAPPED_DEFICIT: int = 2048
 
-OBS_FEATURES_PERSON_RULES: int = 1544
+OBS_FEATURE_HONEST_CONTEXT: int = 4096
 
-OBS_FEATURES_ALL: int = 2046
+OBS_FEATURE_RELATIVE_EFFECTS: int = 8192
+
+OBS_FEATURE_LAST_PLAY: int = 16384
+
+OBS_FEATURE_OWN_KNOWN: int = 32768
+
+OBS_FEATURE_COUP_LOSS_SLOT: int = 65536
+
+OBS_FEATURE_TURN_RECORD: int = 131072
+
+OBS_FEATURE_LEAKY_STOP: int = 262144
+
+OBS_TURN_RECORD_WIDTH: int = 2690
+
+OBS_TURN_RECORD_FIELDS: int = 14
+
+TURN_RECORD_CAPACITY: int = 192
+
+TURN_RECORD_INFLUENCE_CAP: int = 127
+
+def turn_record_overflow_drops() -> int:
+    """
+    P65: entries dropped by a full turn record, process-wide (a diagnostic).
+    """
+
+OBS_LAST_PLAY_WIDTH: int = 176
+
+OBS_LAST_PLAY_OPP_DELTA: int = 0
+
+OBS_LAST_PLAY_MY_DELTA: int = 84
+
+OBS_LAST_PLAY_USE: int = 168
+
+OBS_LAST_PLAY_OPS: int = 173
+
+OBS_LAST_PLAY_WHOSE_EVENT: int = 174
+
+OBS_LAST_PLAY_THIS_TURN: int = 175
+
+OBS_RELATIVE_EFFECT_PAIRS: list = [(6, 18), (7, 8), (11, 12), (14, 15), (22, 23)]
+
+OBS_RELATIVE_ATTEMPT_BITS: tuple = (43, 44)
+
+OBS_GLOBAL_EFFECT_BITS: int = 12
+
+OBS_FEATURES_RULES: int = 632
+
+PLAY_USE_NONE: int = 0
+
+PLAY_USE_EVENT: int = 1
+
+PLAY_USE_INFLUENCE: int = 2
+
+PLAY_USE_COUP: int = 3
+
+PLAY_USE_REALIGN: int = 4
+
+PLAY_USE_SPACE: int = 5
+
+OBS_FEATURES_PERSON_RULES: int = 520
+
+OBS_FEATURES_ALL: int = 524286
 
 OBS_FLAG_STAGED_CARDS: int = 1
 
 OBS_SIZE_V23: int = 3824
 
 OBS_SIZE: int = 3824
+
+OBS_BOARD_FEATURES: int = 26
+
+OBS_CARD_FEATURES: int = 14
+
+OBS_GLOBAL_OFFSET: int = 3724
+
+OBS_GLOBAL_CONTEXT: int = 72
+
+OBS_CARD_MY_HAND: int = 1
+
+OBS_CARD_ACTIVE: int = 13
 
 FLAT_ACTION_SPACE_SIZE: int = 304
 
@@ -1268,6 +1414,8 @@ FLAT_BRANCH: int = 200
 
 FLAT_CONFIRM_DONE: int = 208
 
+ACTION_FLAG_CONFIRM_DONE: int = 128
+
 FLAT_DEFCON_VALUE: int = 209
 
 FLAT_REGION: int = 214
@@ -1278,9 +1426,14 @@ FLAT_MACRO_NODE: int = 220
 
 BUILD_COMPILER: str
 
-def gae_per_player(players: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)], dones: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], rewards: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], values: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], last_v_us: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], last_v_ussr: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], gamma: float, lam: float, u: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], post: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], lam_opp: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], extra: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ntgt: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], adv: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], ret: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], nadv: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')]) -> None:
+def gae_per_player(players: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)], dones: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], rewards: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], values: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], last_v_us: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], last_v_ussr: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], gamma: float, lam: float, u: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], post: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], lam_opp: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], extra: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], ntgt: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], side_rewards: Annotated[NDArray[numpy.float32], dict(shape=(None, None, None), order='C', device='cpu', writable=False)], moment_boot: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], adv: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], ret: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], nadv: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], cut_boot: Annotated[NDArray[numpy.float32], dict(shape=(None, None, None), order='C', device='cpu', writable=False)] | None = None) -> None:
     """
-    Per-player GAE (RolloutBuffer._gae_per_player_both), each env's backward pass in parallel. players int8 (T, N), dones uint8, rewards / values float32, last_v_us / last_v_ussr (N,): each side's bootstrap past the buffer in its own frame; u / post / extra / ntgt (T, N) or (0, 0) for no node, lam_opp (N,). Writes adv, ret (plain chain) and nadv (node chain) for every mover row; other rows are left as given.
+    Per-player GAE (RolloutBuffer._gae_per_player_both), each env's backward pass in parallel. players int8 (T, N), dones uint8, rewards / values float32, last_v_us / last_v_ussr (N,): each side's bootstrap past the buffer in its own frame; u / post / extra / ntgt (T, N) or (0, 0) for no node, lam_opp (N,). side_rewards (2, T, N) float32: each side's own reward per step (US then USSR, each in its own frame), joined to that side's open transition, in place of the zero-sum rewards x mover; (0, 0, 0) for none. moment_boot (2, N) uint8: 1 where the side's bootstrap is a captured moment of its own last decision, whose value holds that decision's step reward and every later one (not added again, until the side's own last decision or a cut); (0, 0) for none. cut_boot (2, T, N) float32 (P64 3c): at a row where it is finite, both sides' chains are cut as at a done (the row's own reward kept) and each continues from its own cut_boot value (US then USSR, each in its own frame) instead of from nothing; NaN elsewhere; None (default) for no cut. Writes adv, ret (plain chain) and nadv (node chain) for every mover row; other rows are left as given.
+    """
+
+def vp_returns_per_player(players: Annotated[NDArray[numpy.int8], dict(shape=(None, None), order='C', device='cpu', writable=False)], cuts: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], dones: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)], vps: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], last_vp_us: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], last_vp_ussr: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)], ret: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], cut_boot: Annotated[NDArray[numpy.float32], dict(shape=(None, None, None), order='C', device='cpu', writable=False)] | None = None) -> None:
+    """
+    The auxiliary VP head's return per player under --per-player-gae (RolloutBuffer._vp_returns_per_player), each env's backward pass in parallel: returns_vp[t] = vps[t] p / 20 at a done, else 0.1 vps[t] p / 20 + 0.9 x the return at the mover's next OWN decision (the game's final VP at a done after it, 0 past a turn cut, the side's own VP estimate past the buffer). players int8 (T, N), cuts / dones uint8, vps float32 (US frame, after the step), last_vp_us / last_vp_ussr (N,) each in its own frame. cut_boot (2, T, N) float32 (P64 3c): at a row (not in cuts) where it is finite, each side's next return is its own cut_boot value (US then USSR, each in its own frame); NaN elsewhere; None (default) for no cut. Writes ret for every mover row; other rows are left as given.
     """
 
 def roll_outcomes(state: GameState, side: Player, features: int = 0, compound: bool = False, forced: bool = True) -> tuple:
@@ -1371,6 +1524,16 @@ class BatchedSearch:
     def expand_and_backup(self, group: int, probs: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu', writable=False)], values: Annotated[NDArray[numpy.float32], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> None:
         """
         The network's answer for rows [0, k): softmax over masked logits, and v_win from each leaf mover's side. Fills the leaves in and backs their values up.
+        """
+
+    def set_searchers(self, sides: Sequence[int]) -> None:
+        """
+        Per tree, the side (US 1 / USSR -1) every leaf is valued from, after reset and before the first select_leaves (per-side critics, owner 2026-11-26): leaves another side moves at are listed by searcher_rows, and their values handed to expand_and_backup must be the searcher's network's, read from the searcher's side. Not called: each leaf from its own mover's side.
+        """
+
+    def searcher_rows(self, group: int, obs: Annotated[NDArray[numpy.float32], dict(shape=(None, None), order='C', device='cpu')], masks: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')], rows: Annotated[NDArray[numpy.int64], dict(shape=(None,), order='C', device='cpu')]) -> int:
+        """
+        Group `group`'s pending leaves whose searcher (set_searchers) is not their mover: each one observed from the searcher's side, with its mask, into rows [0, m) of obs / masks, rows[j] its row in the group. Returns m.
         """
 
     def observations(self) -> Annotated[NDArray[numpy.float32], dict(shape=(None, None))]: ...
@@ -1486,6 +1649,11 @@ class VectorizedBatchRunner:
     def get_env_scalars(self) -> tuple:
         """
         (decision players, turns, victory points, terminals, terminal utilities) per env as numpy arrays in one call: get_decision_players / get_turns / get_victory_points / get_terminals / get_terminal_utilities without five Python lists.
+        """
+
+    def get_opponent_targets_into(self, choices: Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu')], hands: Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu')]) -> None:
+        """
+        P59: per env, write into `choices` (uint8, num_envs) whether the decision opens a card play (a headline choice, or the phasing side's card choice on the round's own frame), and into `hands` (uint8, num_envs x 110) the cards the decider's opponent holds -- the true hand, a training target only.
         """
 
     def priority_wanted(self) -> list[bool]:
