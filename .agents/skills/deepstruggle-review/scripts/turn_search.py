@@ -24,7 +24,7 @@ import ts_engine as ts
 from ai.search.pimcts import acting_player
 from ai.search.rollout_root import RolloutConfig, RolloutRoot
 from bindings.action_encoder import ActionEncoder
-from bindings.ts_env import observe
+from bindings.ts_env import observe, seat_tree
 from tools.lib.game_step import step_checked
 
 MASK64 = (1 << 64) - 1
@@ -51,9 +51,9 @@ def play_config(inference: Dict[str, Any]) -> RolloutConfig:
     chance = inference.get("chance")
     return RolloutConfig(k=int(inference["k"]), worlds=int(inference["worlds"]), horizon=int(inference["horizon"]),
                          rule=str(inference["rule"]), stop=str(inference.get("stop", "boundaries")),
-                         leaf_side=str(inference.get("leaf", "mover")), keyed=chance in ("keyed", "keyed2"),
-                         keyed2=chance == "keyed2", aligned=bool(inference.get("aligned")), box4=bool(inference.get("box4")),
-                         race=int(inference.get("race") or 0))
+                         leaf_side=str(inference.get("leaf", "mover")), keyed=chance in ("keyed", "keyed2", "keyedsym"),
+                         keyed2=chance == "keyed2", keyedsym=chance == "keyedsym", aligned=bool(inference.get("aligned")),
+                         box4=bool(inference.get("box4")), race=int(inference.get("race") or 0))
 
 
 #: The search the strongest model was rated with when this skill was written, for a hand-picked --model.
@@ -275,7 +275,7 @@ class TurnSearch:
         base_turn, base_ar, base_ph, base_phase = penult.turn, penult.action_round, penult.phasing_player, penult.current_phase
         for w in range(hands.shape[0]):
             rng, key = splitmix(rng)
-            s = _world(penult, mover, hands[w], key)
+            s = _world(penult, mover, hands[w], key, self.features)
             if not np.asarray(ActionEncoder.get_legal_mask(s), dtype=np.uint8)[last]:
                 continue
             if roll is not None:
@@ -335,9 +335,11 @@ class TurnSearch:
         return values
 
 
-def _world(penult: ts.GameState, mover: ts.Player, held: np.ndarray, key: int) -> ts.GameState:
+def _world(penult: ts.GameState, mover: ts.Player, held: np.ndarray, key: int, features: int) -> ts.GameState:
     """What RolloutBatch.add does to a world with `hands`."""
-    s = ts.place_hand(penult, mover, np.ascontiguousarray(held, dtype=np.uint8))
+    base = penult.clone()
+    seat_tree(base, features)
+    s = ts.place_hand(base, mover, np.ascontiguousarray(held, dtype=np.uint8))
     s.rng_state = key
     return s
 

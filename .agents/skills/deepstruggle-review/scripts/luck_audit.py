@@ -53,7 +53,7 @@ import ts_engine as ts
 from ai.eval.replay_critic import load_actions
 from ai.search.pimcts import acting_player
 from bindings.action_encoder import ActionEncoder
-from bindings.ts_env import observe
+from bindings.ts_env import observe, seat_tree
 from tools.lib.game_step import drain_chance, step_checked
 from tools.lib.player_agent import load_agent
 from turn_search import DEFAULT_PLAY, HORIZON, MASK64, TurnSearch, _advance, _guarded, _mover_value, splitmix
@@ -216,7 +216,9 @@ def eval_states_pov(
         return r["crossed"] >= HORIZON or int(s.turn) != base_turn
 
     for i, (s0, key) in enumerate(states_and_keys):
-        s = _advance(s0.clone(), key)
+        s = s0.clone()
+        seat_tree(s, search.features)
+        s = _advance(s, key)
         if ts.Engine.is_terminal(s):
             values[i] = _mover_value(s, pov)
             continue

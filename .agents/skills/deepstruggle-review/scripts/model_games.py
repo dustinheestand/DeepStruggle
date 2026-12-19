@@ -38,7 +38,7 @@ def spec_from_inference(path: str, inference: Dict[str, Any]) -> str:
         raise ValueError(f"no spec for a {inference.get('kind')!r} player")
     parts = [f"rollout:{path}", str(inference["k"]), str(inference["worlds"]), str(inference["horizon"]), str(inference["rule"]),
              str(inference.get("stop", "boundaries")), str(inference.get("leaf", "mover"))]
-    if inference.get("chance") in ("keyed", "keyed2"):
+    if inference.get("chance") in ("keyed", "keyed2", "keyedsym"):
         parts.append(inference["chance"])
     parts += [f for f in ("aligned", "box4") if inference.get(f)]
     if inference.get("race"):
