@@ -1,0 +1,102 @@
+# Automatic post-game review for two-player online games (play.html / ts-play-relay).
+#
+# Dispatched automatically by web/play_worker when a game ends (when GH_WORKFLOW_TOKEN is set on
+# the Worker), or run manually from the Actions tab with any room ID from `GET /rooms`.
+# Runs USSR and US reviews in parallel on ubuntu-24.04, then uploads both self-contained HTML
+# reports back to the relay (`PUT /rooms/<room>/review/<side>`) so both players can read them
+# directly inside play.html and the workbench.
+#
+# Required repo secret:
+#   TS_PLAY_INDEX_TOKEN   -- same Bearer token set as INDEX_TOKEN on web/play_worker.
+name: review-game
+
+on:
+  workflow_dispatch:
+    inputs:
+      room:
+        description: "Online play room ID (16-32 chars)"
+        required: true
+        type: string
+      notify:
+        description: "Send 'Game review ready' notification once both sides finish"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-${{ inputs.room }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [USSR, US]
+    name: review (${{ matrix.side }})
+    env:
+      PYTHONPATH: .:build/release
+      ROOM_ID: ${{ inputs.room }}
+      REVIEW_SIDE: ${{ matrix.side }}
+      NOTIFY_READY: ${{ inputs.notify }}
+      TS_PLAY_ENDPOINT: ${{ vars.TS_PLAY_ENDPOINT }}
+      TS_PLAY_INDEX_TOKEN: ${{ secrets.TS_PLAY_INDEX_TOKEN }}
+    steps:
+      - name: Validate room ID
+        run: |
+          if [[ ! "$ROOM_ID" =~ ^[A-Za-z0-9_-]{16,32}$ ]]; then
+            echo "::error::invalid room ID: $ROOM_ID"
+            exit 1
+          fi
+          if [[ -z "$TS_PLAY_INDEX_TOKEN" ]]; then
+            echo "::error::TS_PLAY_INDEX_TOKEN repository secret is not set"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup
+
+      - name: Cache reviewer model weights
+        uses: actions/cache@v4
+        with:
+          path: reviews/models
+          key: review-models-${{ hashFiles('leaderboard/networks.json') }}
+          restore-keys: |
+            review-models-
+
+      - name: Fetch room and run review
+        run: |
+          python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --room "$ROOM_ID"
+          EXTRA_ARGS=()
+          if [[ "$NOTIFY_READY" != "true" ]]; then
+            EXTRA_ARGS+=(--no-notify)
+          fi
+          python .agents/skills/deepstruggle-review/scripts/review_game.py \
+            "data/replays/ts_online_${ROOM_ID}.tslog.json" \
+            --side "$REVIEW_SIDE" \
+            --upload \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Report failure to play relay
+        if: failure()
+        run: |
+          python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py \
+            --report-review-error "$ROOM_ID" \
+            "GitHub Actions $REVIEW_SIDE review failed (run $GITHUB_RUN_ID)" || true
+
+      - name: Upload review artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-${{ inputs.room }}-${{ matrix.side }}
+          path: reviews/online_${{ inputs.room }}_${{ matrix.side }}/play_by_play.*
+          if-no-files-found: ignore
+          retention-days: 30

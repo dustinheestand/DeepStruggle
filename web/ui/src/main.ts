@@ -37,7 +37,7 @@ import { loadStoredGame, storeGame } from "./game/saved_game";
 import { SEATS, sideRules } from "./game/seats";
 import { ResultDialog } from "./result_dialog";
 import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
-import { OnlineGame, createRoomAsking, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
+import { OnlineGame, createRoomAsking, requestReview, reviewUrl, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
 import { Seat, otherSeat } from "./game/online_protocol";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
@@ -136,6 +136,8 @@ export class TSApp {
   private onlineInvite = "";
   /** The invite dialog has been offered on this page (once, to the room's maker, before the friend comes). */
   private invitedOnce = false;
+  /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
+  private reviewRequested = false;
 
   constructor() {
     this.parseQueryParams();
@@ -1612,8 +1614,35 @@ export class TSApp {
     document.title = mine ? `● ${this.baseTitle}` : this.baseTitle;
     document.getElementById("btn-online-invite")?.classList.toggle("hidden", !this.onlineInvite);
     const dl = document.getElementById("btn-online-download") as HTMLButtonElement | null;
+    const over = !!(this.engine?.isTerminal() || g.abandoned?.forfeit);
     // The replay holds both hands at every step: it is for after the game.
-    if (dl) dl.disabled = !this.engine?.isTerminal();
+    if (dl) dl.disabled = !over;
+    const revEl = document.getElementById("online-reviews");
+    if (revEl) {
+      const rev = g.reviews;
+      const parts: string[] = [];
+      if (over && PLAY_ENDPOINT && this.onlineRoom && this.onlineSeat && rev) {
+        for (const s of ["USSR", "US"] as const) {
+          if (rev.sides?.[s]) {
+            const href = reviewUrl(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat, s);
+            parts.push(`<a class="btn btn-secondary btn-sm" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(t("app:play.reviewSide", { side: sideName(s) }))}</a>`);
+          }
+        }
+        const both = !!(rev.sides?.USSR && rev.sides?.US);
+        if (!both && rev.status === "pending") {
+          parts.push(`<span class="online-review-note">${escapeHtml(t("app:play.reviewGenerating"))}</span>`);
+        }
+      }
+      revEl.innerHTML = parts.join(" ");
+      revEl.classList.toggle("hidden", parts.length === 0);
+    }
+    if (over && g.status === "online" && !this.reviewRequested && PLAY_ENDPOINT && this.onlineRoom && this.onlineSeat) {
+      const rev = g.reviews;
+      this.reviewRequested = true;
+      if (!rev?.status && !(rev?.sides?.US && rev?.sides?.USSR)) {
+        requestReview(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat).catch(e => console.warn("review-request:", e));
+      }
+    }
   }
 
   /** The room's maker, before the friend has come: offer the invite link once. */
@@ -1673,7 +1702,7 @@ export class TSApp {
 
   /** The finished game as a .tslog.json replay, for analysis (the deepstruggle-review skill reads it). */
   private downloadOnlineGame() {
-    if (!this.session || !this.engine?.isTerminal()) return;
+    if (!this.session || !(this.engine?.isTerminal() || this.online?.abandoned?.forfeit)) return;
     const url = URL.createObjectURL(new Blob([JSON.stringify(this.session.replay(), null, 1)], { type: "application/json" }));
     const a = document.createElement("a");
     a.href = url;

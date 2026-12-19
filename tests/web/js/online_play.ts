@@ -18,9 +18,10 @@ import {
 } from "../../../web/ui/src/game/online_session";
 import { redactState } from "../../../web/ui/src/game/view";
 import {
-  NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove, handleNotifyProbeReply,
-  headlineFor, isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf, rewindRoom,
-  roomIndexEntry, schedulePendingNotify, seatOf, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
+  NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, REVIEW_PENDING_TTL_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove,
+  handleNotifyProbeReply, headlineFor, isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf,
+  recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, snapshot,
+  stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
@@ -575,6 +576,23 @@ const indexCapOk =
   idxCapped[0].room === "newest00000000004" &&
   idxCapped[1].room === "active00000000003";
 
+// ---- post-game reviews (recordReviewUpload, reviewRequestDecision) --------------------------------
+const revT0 = Date.parse("2026-12-18T12:00:00.000Z");
+const reqFresh = reviewRequestDecision(undefined, revT0) === "dispatch";
+const revPending = { status: "pending" as const, at: "2026-12-18T12:00:00.000Z" };
+const reqPendingSkips = reviewRequestDecision(revPending, revT0 + 60_000) === "pending";
+const reqStaleRetries = reviewRequestDecision(revPending, revT0 + REVIEW_PENDING_TTL_MS + 1) === "dispatch";
+const reqErrorRetries = reviewRequestDecision({ status: "error", at: "2026-12-18T12:00:00.000Z", error: "boom" }, revT0 + 1000) === "dispatch";
+const up1 = recordReviewUpload(revPending, "USSR", "2026-12-18T12:03:00.000Z");
+const up2 = recordReviewUpload(up1.reviews, "US", "2026-12-18T12:04:00.000Z");
+const up3 = recordReviewUpload(up2.reviews, "US", "2026-12-18T12:05:00.000Z");
+const reviewLifecycleOk =
+  reqFresh && reqPendingSkips && reqStaleRetries && reqErrorRetries &&
+  up1.reviews.status === "pending" && !up1.justCompleted && !!up1.reviews.sides?.USSR && !up1.reviews.sides?.US &&
+  up2.reviews.status === "ready" && up2.justCompleted && !!up2.reviews.sides?.USSR && !!up2.reviews.sides?.US &&
+  !up3.justCompleted &&
+  reviewRequestDecision(up2.reviews, revT0 + 5 * 60_000) === "ready";
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -611,5 +629,6 @@ Object.assign(checks, {
   index_order_and_backfill: indexOrderOk,
   index_preserves_newer_updated: indexPreservesNewerUpdated,
   index_cap_evicts_oldest: indexCapOk,
+  review_upload_and_dispatch: reviewLifecycleOk,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

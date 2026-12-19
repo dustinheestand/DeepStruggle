@@ -14,6 +14,9 @@ ALLOWED_ORIGINS = "https://dustinheestand.github.io,http://localhost:5173,http:/
 # services are given. Its private half is the secret VAPID_PRIVATE_JWK (`wrangler secret put`).
 VAPID_PUBLIC = "BOxkryhYUhG0rKiupTlzNGxNzsxTaGk7d057K6daChktEWV65R5gU8vykwnDrHgWQ0LwcE7RuPfvwJo13VMNzkQ"
 VAPID_SUBJECT = "https://dustinheestand.github.io/DeepStruggle/"
+# Optional GitHub Actions auto-review dispatch on game end (active only when secret GH_WORKFLOW_TOKEN is set).
+GH_REPO = "dustinheestand/DeepStruggle"
+GH_REVIEW_WORKFLOW = "review_game.yml"
 
 [[durable_objects.bindings]]
 name = "ROOMS"

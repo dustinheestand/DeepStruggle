@@ -78,6 +78,16 @@ list and pushes each new step to both pages over a WebSocket.
   notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.
+* `POST /rooms/<room>/review-request?seat=<secret>`: idempotently trigger the GitHub Actions
+  post-game review workflow (`GH_REPO` / `GH_REVIEW_WORKFLOW`) when `GH_WORKFLOW_TOKEN` is set;
+  also triggered automatically when a player resigns (`forfeit: true`).
+* `PUT /rooms/<room>/review/<US|USSR>` (`Authorization: Bearer <INDEX_TOKEN>`): upload one side's
+  self-contained HTML review (stored gzipped in the room's SQLite table `reviews_html`); notifies
+  both players' configured notification channels once both sides are uploaded (skip with `?notify=0`).
+* `POST /rooms/<room>/review-status` (`Authorization: Bearer <INDEX_TOKEN>`): set `{status, error?}`
+  (used by the workflow on failure so `play.html` offers a retry button).
+* `GET /rooms/<room>/review/<US|USSR>?seat=<secret>`: serve the stored HTML review to either player
+  in the room (strict CSP, `Cache-Control: no-store`).
 * `GET /health`: `{"ok": true}`.
 
 **Trust.** This is for friends. Both pages know the seed, so a player who reads the page's memory
@@ -107,9 +117,17 @@ To keep strangers from making games, set a password: `npx wrangler secret put CR
 (locally, `CREATE_PASSWORD=...` in `.dev.vars`, which git ignores). Without it anyone may.
 
 To let local analysis scripts (such as `deepstruggle-review`'s `fetch_online_game.py --list` /
-`--latest`) find recent games without pasting room links, set a dedicated Bearer token:
-`npx wrangler secret put INDEX_TOKEN` and save the same token locally in `data/play_index_token`
-(git-ignored) or `TS_PLAY_INDEX_TOKEN`. Without `INDEX_TOKEN`, `GET /rooms` returns 404.
+`--latest`) find recent games and upload HTML reviews without pasting room links, set a dedicated
+Bearer token: `npx wrangler secret put INDEX_TOKEN` and save the same token locally in
+`data/play_index_token` (git-ignored) or `TS_PLAY_INDEX_TOKEN`. Without `INDEX_TOKEN`, `GET /rooms`
+and review uploads return 404.
+
+For automatic post-game reviews via GitHub Actions (`.github/workflows/review_game.yml`), set
+`TS_PLAY_INDEX_TOKEN` as a repository Actions secret on GitHub, create a fine-grained GitHub PAT
+with `Actions: Read and write` scoped to `GH_REPO`, and upload it as
+`npx wrangler secret put GH_WORKFLOW_TOKEN`. Without `GH_WORKFLOW_TOKEN`, auto-dispatch is skipped
+silently and manual uploads (`review_game.py --upload` / `fetch_online_game.py --upload-review`)
+still work.
 
 For turn notifications, make a VAPID key pair (P-256): put its public key (uncompressed point,
 base64url) in `wrangler.toml` as `VAPID_PUBLIC`, and its private JWK in the secret:

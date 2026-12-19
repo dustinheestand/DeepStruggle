@@ -13,7 +13,7 @@
 import {
   AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest,
   HeadlineStatus, MAX_BATCH, NextToMove, NtfyRequest, Presence, PushKeyResponse, PushTestRequest, PushTestResponse,
-  RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest, WireStep, sameSteps,
+  ReviewMeta, RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest, WireStep, sameSteps,
 } from "./online_protocol";
 
 export interface Link {
@@ -94,6 +94,8 @@ export class OnlineGame {
   seen: Record<Seat, Presence> = { US: "offline", USSR: "offline" };
   /** Set once either player gave the game up: no more moves. */
   abandoned: Abandoned | null = null;
+  /** Post-game AI reviews stored on the relay (or currently generating). */
+  reviews: ReviewMeta | null = null;
   /** Pending simultaneous headline at the current step count, if either seat has committed. */
   headline: HeadlineStatus | null = null;
   /** Simultaneous headline committed locally (including while offline), waiting for relay ack. */
@@ -279,6 +281,11 @@ export class OnlineGame {
       }
       return;
     }
+    if (m.t === "reviews") {
+      this.reviews = m.reviews;
+      this.host.changed();
+      return;
+    }
     if (m.t === "error") {
       console.warn("play relay:", m.why);
       return;
@@ -289,6 +296,7 @@ export class OnlineGame {
       this.error = "";
       this.setPresence(m.online, m.seen);
       this.abandoned = m.abandoned ?? null;
+      this.reviews = m.reviews ?? null;
       if (!this.visible) this.link?.send({ t: "visible", visible: false });
       if (this.seed !== m.seed || this.side !== m.side) {
         this.seed = m.seed;
@@ -416,6 +424,21 @@ export function roomSocketUrl(endpoint: string, room: string, seat: string): str
 
 export function roomSnapshotUrl(endpoint: string, room: string, seat: string): string {
   return `${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}?seat=${encodeURIComponent(seat)}`;
+}
+
+/** URL of one side's stored post-game HTML review (served to either player via their seat secret). */
+export function reviewUrl(endpoint: string, room: string, seat: string, side: Seat): string {
+  return `${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/review/${side}?seat=${encodeURIComponent(seat)}`;
+}
+
+/** Idempotently ask the relay to kick off the automatic post-game review workflow (once per room). */
+export async function requestReview(endpoint: string, room: string, seat: string): Promise<{ status: string; error?: string }> {
+  const res = await fetch(`${endpoint.replace(/\/+$/, "")}/rooms/${encodeURIComponent(room)}/review-request?seat=${encodeURIComponent(seat)}`, {
+    method: "POST",
+  });
+  const body = (await res.json().catch(() => ({}))) as { status?: string; error?: string };
+  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  return { status: body.status ?? "unknown", ...(body.error ? { error: body.error } : {}) };
 }
 
 /** The relay refused the password for making rooms (HTTP 401). */

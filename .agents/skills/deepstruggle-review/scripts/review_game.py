@@ -630,6 +630,7 @@ th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;f
 tr.you td{background:#f3f4f9}tr.best td:first-child{font-weight:600}tr.real td{background:#f3f4f9;font-weight:600}
 .small{font-size:12px}.delta{color:var(--mute);font-size:12.5px}
 th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:#223;text-decoration:underline}
+@media (max-width:640px){body{padding:12px;font-size:13.5px}h1{font-size:19px}h2{font-size:16px}table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}th,td{padding:3px 6px}}
 """
 
 
@@ -909,7 +910,7 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
     """The review page; with `intro` (title, paragraph) a model game's page instead, without the review's notes."""
     side = data["side"]
     chunks = [dict(c) for c in data["chunks"]]
-    out = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"]
+    out = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"]
     res = meta.get("result") or {}
     if isinstance(res, dict):
         w = str(res.get("winner", "?"))
@@ -1107,6 +1108,8 @@ def main() -> None:
     ap.add_argument("--no-luck", action="store_true", help="skip the luck audit (cards and dice)")
     ap.add_argument("--luck-worlds", type=int, default=luck_audit.DEFAULT_LUCK_WORLDS, help="worlds per deal/roll in the luck audit")
     ap.add_argument("--rerender", action="store_true", help="re-render play_by_play.html from an existing play_by_play.json without re-running search")
+    ap.add_argument("--upload", action="store_true", help="upload the rendered HTML review to the play relay (online games only)")
+    ap.add_argument("--no-notify", action="store_true", help="with --upload, skip sending 'Game review ready' notifications")
     a = ap.parse_args()
     if not os.path.exists("rules/cards.json") or not os.path.exists("tools/game_stats.py"):
         fail("run this from the root of a DeepStruggle checkout")
@@ -1125,6 +1128,12 @@ def main() -> None:
         out_html = src.with_suffix(".html")
         out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games"), luck=doc.get("luck")))
         print(f"REPORT {out_html}")
+        if a.upload:
+            room = a.room or doc["meta"].get("room")
+            if not room:
+                fail("--upload requires an online room (pass --room <room-id> if meta.room is absent)")
+            res = fetch_online_game.upload_review(room, doc["data"]["side"], out_html, relay=a.relay, token=a.token, notify=not a.no_notify)
+            print(f"UPLOADED {room} {doc['data']['side']} -> {res.get('reviews')}")
         return
 
     meta = prepare(a)
@@ -1157,8 +1166,15 @@ def main() -> None:
     games = play_model_games(meta, a, reviewer, cards, rd) if a.model_games > 0 else None
     json.dump(dict(meta=meta, reviewer=reviewer, data=data, luck=luck, games=games), open(rd / "play_by_play.json", "w"), indent=0, default=str)
     worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
-    (rd / "play_by_play.html").write_text(render(data, meta, cards, reviewer, worlds, games=games, luck=luck))
-    print(f"done in {time.time() - t0:.0f}s\nREPORT {rd / 'play_by_play.html'}")
+    out_html = rd / "play_by_play.html"
+    out_html.write_text(render(data, meta, cards, reviewer, worlds, games=games, luck=luck))
+    print(f"done in {time.time() - t0:.0f}s\nREPORT {out_html}")
+    if a.upload:
+        room = meta.get("room") or a.room
+        if not room:
+            fail("--upload requires an online room")
+        res = fetch_online_game.upload_review(room, meta["side"], out_html, relay=a.relay, token=a.token, notify=not a.no_notify)
+        print(f"UPLOADED {room} {meta['side']} -> {res.get('reviews')}")
 
 
 if __name__ == "__main__":

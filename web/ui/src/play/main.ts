@@ -27,10 +27,10 @@ import { ActionHud } from "../action_hud";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
-  LiveMovesEvent, OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
+  LiveMovesEvent, OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, requestReview, reviewUrl, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
   subscribeSeat, testDiscordWebhook, testPushSeat, unsubscribeSeat, webSocketConnect,
 } from "../game/online";
-import { RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
+import { ReviewMeta, RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -189,6 +189,10 @@ class PlayApp {
   private pendingHeadline: { at: number; step: WireStep } | null = null;
   /** The last headline status drawn, so a change from the relay forces a redraw. */
   private lastHeadlineKey = "";
+  /** The last review status drawn, so live review uploads update the bar immediately. */
+  private lastReviewsKey = "";
+  /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
+  private reviewRequested = false;
   private tab: Tab = "board";
   private region: string | null = null;
   private expanded = new Set<number>();
@@ -366,6 +370,16 @@ class PlayApp {
         item.classList.toggle("game-mine", st.mine);
         if (st.over && drop) drop.textContent = t("app:play.remove");
         if (drop) drop.dataset.over = st.over ? "1" : "";
+        item.querySelector(".game-reviews")?.remove();
+        if (st.over && snap.reviews) {
+          const revHtml = this.reviewsLinksHtml(g.room, seat, snap.reviews, false);
+          if (revHtml) {
+            const row = document.createElement("div");
+            row.className = "game-reviews";
+            row.innerHTML = revHtml;
+            item.appendChild(row);
+          }
+        }
         order.push({ room: g.room, rank: st.mine ? 0 : st.over ? 2 : 1 });
       } catch {
         label.textContent = t("app:play.gameUnreachable");
@@ -461,13 +475,18 @@ class PlayApp {
       // Presence and the connection redraw the status line only: a redraw of the board under a
       // finger would swallow the tap.
       changed: () => {
-        // A game abandoned or resigned, or a simultaneous headline update, changes the bar and board too.
+        // A game abandoned or resigned, or a simultaneous headline / review update, changes the bar too.
         const ended = !!this.online?.abandoned;
         const hlKey = this.headlineKey();
-        if (this.full && !this.boardDirty && ended === this.ended && hlKey === this.lastHeadlineKey) this.renderStatus();
-        else this.update(false);
+        const revKey = this.reviewsKey();
+        if (this.full && !this.boardDirty && ended === this.ended && hlKey === this.lastHeadlineKey && revKey === this.lastReviewsKey) {
+          this.renderStatus();
+        } else {
+          this.update(false);
+        }
         this.ended = ended;
         this.lastHeadlineKey = hlKey;
+        this.lastReviewsKey = revKey;
       },
       liveMoves: (info) => this.onLiveMoves(info),
       pushable: () => this.committed,
@@ -497,6 +516,50 @@ class PlayApp {
   private headlineKey(): string {
     const h = this.online?.headline;
     return h ? `${h.at}:${h.mine?.join(",") ?? ""}:${h.otherPicked ? 1 : 0}` : "";
+  }
+
+  private reviewsKey(): string {
+    const r = this.online?.reviews;
+    return r ? `${r.status ?? ""}:${r.sides?.USSR ?? ""}:${r.sides?.US ?? ""}:${r.error ?? ""}` : "";
+  }
+
+  private reviewsLinksHtml(room: string, seat: string, reviews: ReviewMeta | null | undefined, allowRetry: boolean): string {
+    if (!PLAY_ENDPOINT || !room || !seat || !reviews) return "";
+    const parts: string[] = [];
+    for (const s of ["USSR", "US"] as const) {
+      if (reviews.sides?.[s]) {
+        const href = reviewUrl(PLAY_ENDPOINT, room, seat, s);
+        parts.push(`<a class="btn btn-secondary" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(t("app:play.reviewSide", { side: sideName(s) }))}</a>`);
+      }
+    }
+    const both = !!(reviews.sides?.USSR && reviews.sides?.US);
+    if (!both && reviews.status === "pending") {
+      parts.push(`<span class="play-review-note">${escapeHtml(t("app:play.reviewGenerating"))}</span>`);
+    } else if (!both && reviews.status === "error" && allowRetry) {
+      parts.push(`<button class="btn btn-secondary" data-retry-review>${escapeHtml(t("app:play.reviewRetry"))}</button>`);
+    }
+    return parts.join("");
+  }
+
+  private maybeRequestReview() {
+    if (this.reviewRequested || !this.online || this.practice || !PLAY_ENDPOINT || !this.room || !this.seat) return;
+    if (!this.over || this.online.status !== "online" || this.pending() > 0) return;
+    const rev = this.online.reviews;
+    if (rev?.status === "pending" || rev?.status === "error" || (rev?.sides?.US && rev?.sides?.USSR)) {
+      this.reviewRequested = true;
+      return;
+    }
+    this.reviewRequested = true;
+    requestReview(PLAY_ENDPOINT, this.room, this.seat).catch(e => console.warn("review-request:", e));
+  }
+
+  private async retryReview() {
+    if (!PLAY_ENDPOINT || !this.room || !this.seat) return;
+    try {
+      await requestReview(PLAY_ENDPOINT, this.room, this.seat);
+    } catch (e) {
+      this.toast(t("app:play.reviewRetryFailed", { error: e instanceof Error ? e.message : String(e) }), 5000);
+    }
   }
 
   /** Who moves after what is being sent, and this side's last play as the other side may read it. */
@@ -1126,6 +1189,7 @@ class PlayApp {
     this.full = full;
     this.boardDirty = false;
     this.lastHeadlineKey = this.headlineKey();
+    this.lastReviewsKey = this.reviewsKey();
     if (this.me) this.viewSide = this.me;
     else this.viewSide = deciderOf(full) ?? this.viewSide;
     let shown = redactState(full, this.viewSide);
@@ -1152,6 +1216,7 @@ class PlayApp {
     this.renderDecision();
     if (push) this.online?.push();
     this.maybeInvite();
+    this.maybeRequestReview();
   }
 
   private isPointDecision(): boolean {
@@ -1874,6 +1939,9 @@ class PlayApp {
     const over = this.over;
     let html = "";
     if (over) {
+      if (this.online && !this.practice) {
+        html += this.reviewsLinksHtml(this.room, this.seat, this.online.reviews, true);
+      }
       html += `<button class="btn btn-primary" data-download>${t("app:play.download")}</button>`;
     }
     if (this.practice && this.session.canUndo) {
@@ -2128,6 +2196,7 @@ class PlayApp {
       if (el.closest("[data-undo]")) return this.undo();
       if (el.closest("[data-send]")) return this.send();
       if (el.closest("[data-download]")) return this.download();
+      if (el.closest("[data-retry-review]")) return void this.retryReview();
       if (el.closest("[data-expand]") || el.closest("#play-collapse") || (el.closest(".play-decision-head") && !el.closest("button"))) {
         if (!this.canMove()) return;
         this.collapsed = el.closest("[data-expand]") ? false : !this.collapsed;

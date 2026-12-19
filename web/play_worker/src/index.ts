@@ -16,6 +16,10 @@
  *   POST /rooms/<room>/abandon?seat=<secret> {forfeit?} -> give the game up: abandon it (both lists
  *                                                         drop it) or resign it (the other side wins)
  *   POST /rooms/<room>/rewind?seat=<secret> {to, from} -> take the game back to its first `to` steps
+ *   POST /rooms/<room>/review-request?seat=<secret>    -> trigger GitHub Actions auto-review once per room
+ *   PUT  /rooms/<room>/review/<US|USSR>                -> upload post-game HTML review (Authorization: Bearer <INDEX_TOKEN>)
+ *   POST /rooms/<room>/review-status                   -> report review workflow status/error (Authorization: Bearer <INDEX_TOKEN>)
+ *   GET  /rooms/<room>/review/<US|USSR>?seat=<secret>  -> serve stored post-game HTML review to either player
  *   GET  /push-key                                     -> the VAPID public key to subscribe with
  *   GET  /health
  */
@@ -27,9 +31,9 @@ import {
 } from "../../ui/src/game/online_protocol";
 import {
   DiscordTarget, MAX_INDEX_ENTRIES, NtfyTarget, RoomData, RoomIndexEntry, addPushTarget, applyHeadline, applyMove,
-  handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf, removePushTarget,
-  rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, setDiscordTarget, setNtfyTarget, snapshot,
-  stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
+  handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf, recordReviewUpload,
+  removePushTarget, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, setDiscordTarget,
+  setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "./room";
 import {
   DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, normalizeDiscordWebhook, sendDiscord, sendNtfy, sendPush,
@@ -49,9 +53,14 @@ export interface Env {
   /** The password for making rooms (a secret): unset, anyone may make one. Joining and playing a
    *  room need only its seat's link. */
   CREATE_PASSWORD?: string;
-  /** Optional Bearer token guarding `GET /rooms` (recent-rooms index with seat secrets for local
-   *  analysis scripts): unset, `GET /rooms` returns 404. */
+  /** Optional Bearer token guarding `GET /rooms` and review uploads (`PUT /rooms/<room>/review/<side>`):
+   *  unset, those endpoints return 404. */
   INDEX_TOKEN?: string;
+  /** Optional GitHub repository (`owner/repo`) and workflow file for automatic post-game reviews. */
+  GH_REPO?: string;
+  GH_REVIEW_WORKFLOW?: string;
+  /** Fine-grained GitHub PAT with `actions: write` on `GH_REPO` (a secret): unset, auto-dispatch is disabled. */
+  GH_WORKFLOW_TOKEN?: string;
 }
 
 function ntfyOrigin(env: Env): string | null {
@@ -74,6 +83,31 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 const ROOM_RE = /^[A-Za-z0-9_-]{16,32}$/;
 /** Reserved singleton Durable Object name inside ROOMS holding the recent-rooms index (does not match ROOM_RE). */
 const INDEX_DO_NAME = "__index__";
+/** Max uncompressed HTML size accepted for one side's post-game review (1.5 MB; gzipped fits well within SQLite 2 MB/row). */
+const MAX_REVIEW_HTML_BYTES = 1_500_000;
+const REVIEW_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; frame-ancestors 'none'";
+
+async function gzipText(text: string): Promise<Uint8Array> {
+  const stream = new Response(text).body!.pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function gunzipBuffer(raw: ArrayBuffer): Promise<ArrayBuffer> {
+  const stream = new Response(raw).body!.pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).arrayBuffer();
+}
+
+/** Verify `Authorization: Bearer <INDEX_TOKEN>`: returns an error Response, or null when authorized. */
+async function requireIndexToken(req: Request, env: Env): Promise<Response | null> {
+  if (!env.INDEX_TOKEN) return json({ error: "room index is disabled" }, 404, null);
+  const auth = req.headers.get("Authorization") ?? "";
+  const mAuth = auth.match(/^Bearer\s+(.+)$/i);
+  const token = mAuth ? mAuth[1].trim() : "";
+  if (!token || !(await sameSecret(token, env.INDEX_TOKEN))) {
+    return json({ error: "unauthorized" }, 401, null);
+  }
+  return null;
+}
 
 function randomToken(bytes: number): string {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
@@ -146,13 +180,8 @@ export default {
     }
 
     if (url.pathname === "/rooms" && req.method === "GET") {
-      if (!env.INDEX_TOKEN) return json({ error: "room index is disabled" }, 404, null);
-      const auth = req.headers.get("Authorization") ?? "";
-      const mAuth = auth.match(/^Bearer\s+(.+)$/i);
-      const token = mAuth ? mAuth[1].trim() : "";
-      if (!token || !(await sameSecret(token, env.INDEX_TOKEN))) {
-        return json({ error: "unauthorized" }, 401, null);
-      }
+      const denied = await requireIndexToken(req, env);
+      if (denied) return denied;
       const rawLimit = Number(url.searchParams.get("limit") ?? "20");
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_INDEX_ENTRIES, Math.floor(rawLimit))) : 20;
       const rooms = await env.ROOMS.get(env.ROOMS.idFromName(INDEX_DO_NAME)).listIndex(limit);
@@ -179,10 +208,56 @@ export default {
       return json(reply, 200, origin);
     }
 
-    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-remove|\/push-test|\/ntfy|\/discord|\/abandon|\/rewind)?$/);
+    const m = url.pathname.match(/^\/rooms\/([^/]+)(\/ws|\/push|\/push-remove|\/push-test|\/ntfy|\/discord|\/abandon|\/rewind|\/review-request|\/review-status|\/review\/(?:US|USSR))?$/);
     if (m && ROOM_RE.test(m[1])) {
       const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
       const seat = url.searchParams.get("seat");
+      if (m[2] === "/review-request" && req.method === "POST") {
+        if (!origin) return json({ error: "origin not allowed" }, 403, null);
+        const r = await stub.requestReview(seat);
+        if (r.status === "not_found") return json({ error: "no such room or seat" }, 404, origin);
+        if (r.status === "error") return json({ ok: false, status: "error", error: r.error }, 502, origin);
+        return json({ ok: true, status: r.status }, 200, origin);
+      }
+      if (m[2] === "/review-status" && req.method === "POST") {
+        const denied = await requireIndexToken(req, env);
+        if (denied) return denied;
+        const body = await req.json().catch(() => null) as { status?: unknown; error?: unknown } | null;
+        if (!body || (body.status !== "pending" && body.status !== "error")) {
+          return json({ error: "status must be pending or error" }, 400, null);
+        }
+        const errText = typeof body.error === "string" ? body.error.slice(0, 300) : undefined;
+        const ok = await stub.setReviewStatus(body.status, errText);
+        return ok ? json({ ok: true }, 200, null) : json({ error: "no such room" }, 404, null);
+      }
+      if (m[2]?.startsWith("/review/")) {
+        const reviewSide = m[2].slice("/review/".length) as Seat;
+        if (req.method === "PUT") {
+          const denied = await requireIndexToken(req, env);
+          if (denied) return denied;
+          const htmlText = await req.text();
+          if (!htmlText || htmlText.length > MAX_REVIEW_HTML_BYTES) {
+            return json({ error: `review HTML must be 1..${MAX_REVIEW_HTML_BYTES} bytes` }, 400, null);
+          }
+          const notify = url.searchParams.get("notify") !== "0";
+          const res = await stub.storeReview(reviewSide, htmlText, notify);
+          if (!res) return json({ error: "no such room" }, 404, null);
+          return json({ ok: true, reviews: res }, 200, null);
+        }
+        if (req.method === "GET") {
+          const htmlBuf = await stub.readReview(seat, reviewSide);
+          if (!htmlBuf) return json({ error: "no such review" }, 404, origin);
+          return new Response(htmlBuf, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": REVIEW_CSP,
+            },
+          });
+        }
+      }
       if (m[2] === "/ws" && req.method === "GET") {
         if (req.headers.get("Upgrade") !== "websocket") return json({ error: "expected a WebSocket" }, 426, origin);
         return stub.fetch(req);
@@ -442,8 +517,123 @@ export class Room extends DurableObject<Env> {
       await this.syncIndex(d);
       this.broadcast({ t: "abandoned", ...d.abandoned });
       await this.syncAlarm(dueAt, hadPending);
+      if (forfeit) this.ctx.waitUntil(this.dispatchReview(d));
     }
     return true;
+  }
+
+  private ensureReviewsTable(): void {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS reviews_html (side TEXT PRIMARY KEY, body BLOB NOT NULL, gzipped INTEGER NOT NULL, created TEXT NOT NULL)"
+    );
+  }
+
+  /** Store one side's self-contained HTML review (gzipped in SQLite) and notify both players once both sides are uploaded. */
+  async storeReview(side: Seat, htmlText: string, notify = true) {
+    const d = await this.load();
+    if (!d) return null;
+    this.ensureReviewsTable();
+    const now = new Date().toISOString();
+    const gz = await gzipText(htmlText);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO reviews_html (side, body, gzipped, created) VALUES (?, ?, 1, ?)",
+      side, gz, now,
+    );
+    const { reviews, justCompleted } = recordReviewUpload(d.reviews, side, now);
+    d.reviews = reviews;
+    await this.save();
+    this.broadcast({ t: "reviews", reviews });
+    if (notify && justCompleted) {
+      for (const s of SEAT_NAMES) {
+        if (this.hasTargets(d, s)) {
+          this.ctx.waitUntil(this.tell(d, s, "Game review ready -- open the game to view").catch(e => console.warn("review notify:", e)));
+        }
+      }
+    }
+    return reviews;
+  }
+
+  /** Serve a stored HTML review to either player in this room. */
+  async readReview(secret: string | null, side: Seat): Promise<ArrayBuffer | null> {
+    const d = await this.load();
+    const caller = d ? seatOf(d, secret) : null;
+    if (!d || !caller) return null;
+    this.ensureReviewsTable();
+    const rows = this.ctx.storage.sql.exec<{ body: ArrayBuffer; gzipped: number }>(
+      "SELECT body, gzipped FROM reviews_html WHERE side = ?",
+      side,
+    ).toArray();
+    if (!rows.length) return null;
+    const row = rows[0];
+    return row.gzipped ? gunzipBuffer(row.body) : row.body;
+  }
+
+  /** Update auto-review workflow status (e.g. error reported by GitHub Actions). */
+  async setReviewStatus(status: "pending" | "error", error?: string): Promise<boolean> {
+    const d = await this.load();
+    if (!d) return false;
+    const now = new Date().toISOString();
+    d.reviews = {
+      ...(d.reviews?.sides ? { sides: d.reviews.sides } : {}),
+      status,
+      at: now,
+      ...(status === "error" && error ? { error } : {}),
+    };
+    await this.save();
+    this.broadcast({ t: "reviews", reviews: d.reviews });
+    return true;
+  }
+
+  /** Idempotently trigger the GitHub Actions review workflow for this room (called on game end or Retry). */
+  async requestReview(secret: string | null): Promise<{ status: "pending" | "ready" | "disabled" | "not_found" | "error"; error?: string }> {
+    const d = await this.load();
+    const caller = d ? seatOf(d, secret) : null;
+    if (!d || !caller) return { status: "not_found" };
+    return this.dispatchReview(d);
+  }
+
+  private async dispatchReview(d: RoomData): Promise<{ status: "pending" | "ready" | "disabled" | "error"; error?: string }> {
+    const decision = reviewRequestDecision(d.reviews, Date.now());
+    if (decision !== "dispatch") return { status: decision };
+    const repo = this.env.GH_REPO?.trim();
+    const token = this.env.GH_WORKFLOW_TOKEN?.trim();
+    if (!repo || !token) return { status: "disabled" };
+    const workflow = (this.env.GH_REVIEW_WORKFLOW?.trim() || "review_game.yml");
+    const now = new Date().toISOString();
+    // Mark pending before fetching so concurrent calls from both players cannot double-dispatch.
+    d.reviews = { ...(d.reviews?.sides ? { sides: d.reviews.sides } : {}), status: "pending", at: now };
+    await this.save();
+    this.broadcast({ t: "reviews", reviews: d.reviews });
+    try {
+      const apiUrl = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+      const res = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${token}`,
+          "Accept": "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "User-Agent": "ts-play-relay",
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+        body: JSON.stringify({ ref: "main", inputs: { room: d.room } }),
+      });
+      if (!res.ok) {
+        const msg = `GitHub dispatch HTTP ${res.status}`;
+        console.warn("review dispatch failed:", msg, await res.text().catch(() => ""));
+        d.reviews = { ...(d.reviews?.sides ? { sides: d.reviews.sides } : {}), status: "error", at: new Date().toISOString(), error: msg };
+        await this.save();
+        this.broadcast({ t: "reviews", reviews: d.reviews });
+        return { status: "error", error: msg };
+      }
+      return { status: "pending" };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message.slice(0, 200) : String(e).slice(0, 200);
+      console.warn("review dispatch error:", msg);
+      d.reviews = { ...(d.reviews?.sides ? { sides: d.reviews.sides } : {}), status: "error", at: new Date().toISOString(), error: msg };
+      await this.save();
+      this.broadcast({ t: "reviews", reviews: d.reviews });
+      return { status: "error", error: msg };
+    }
   }
 
   /** Take the game back (rewindRoom), then send each page the list: null, or why not. */

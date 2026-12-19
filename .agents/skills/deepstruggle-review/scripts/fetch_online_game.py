@@ -6,6 +6,7 @@ Run from the repo root, with PYTHONPATH=.:build/release:
     fetch_online_game.py --list [--limit 20] [--json]
     fetch_online_game.py --latest [--info-only] [--out PATH]
     fetch_online_game.py --room <room-id> [--info-only] [--out PATH]
+    fetch_online_game.py --upload-review <room-id> <USSR|US> <play_by_play.html> [--no-notify]
     fetch_online_game.py <play.html-URL | relay-URL | snapshot.json> [--relay URL] [--out PATH] [--info-only]
 
 Accepts:
@@ -110,11 +111,17 @@ def parse_online_url(raw: str, relay: Optional[str] = None) -> Tuple[str, str, s
     return base, room, seat, invite
 
 
-def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 30) -> Any:
+def _http_request_json(
+    url: str,
+    method: str = "GET",
+    data: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 30,
+) -> Any:
     hdrs = {"Accept": "application/json", "User-Agent": "deepstruggle-review/1"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -133,6 +140,79 @@ def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: 
         ) from exc
 
 
+def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 30) -> Any:
+    return _http_request_json(url, method="GET", headers=headers, timeout=timeout)
+
+
+def upload_review(
+    room: str,
+    side: str,
+    html_path: pathlib.Path,
+    relay: Optional[str] = None,
+    token: Optional[str] = None,
+    notify: bool = True,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Upload one side's self-contained HTML review to `PUT /rooms/<room>/review/<side>`."""
+    if not _ROOM_RE.match(room):
+        raise ValueError(f"invalid room id: {room}")
+    if side not in ("US", "USSR"):
+        raise ValueError(f"side must be US or USSR, got {side!r}")
+    tok = load_index_token(token)
+    if not tok:
+        raise RuntimeError(
+            f"no room-index token found. Save your relay's INDEX_TOKEN to {DEFAULT_TOKEN_PATH} "
+            f"(git-ignored) or set TS_PLAY_INDEX_TOKEN, or pass --token."
+        )
+    raw = html_path.read_bytes()
+    base = relay_base(relay)
+    qs = "" if notify else "?notify=0"
+    url = f"{base}/rooms/{urllib.parse.quote(room, safe='')}/review/{side}{qs}"
+    try:
+        out = _http_request_json(
+            url,
+            method="PUT",
+            data=raw,
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "text/html; charset=utf-8"},
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"relay returned HTTP {exc.code} uploading {side} review for {room}: {body or exc.reason}") from exc
+    return out if isinstance(out, dict) else {"ok": True}
+
+
+def report_review_status(
+    room: str,
+    status: str,
+    error: str = "",
+    relay: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: int = 30,
+) -> Dict[str, Any]:
+    """Report review workflow status (`pending` or `error`) to `POST /rooms/<room>/review-status`."""
+    if not _ROOM_RE.match(room):
+        raise ValueError(f"invalid room id: {room}")
+    tok = load_index_token(token)
+    if not tok:
+        raise RuntimeError(f"no room-index token found at {DEFAULT_TOKEN_PATH} or TS_PLAY_INDEX_TOKEN")
+    base = relay_base(relay)
+    url = f"{base}/rooms/{urllib.parse.quote(room, safe='')}/review-status"
+    payload = json.dumps({"status": status, **({"error": error[:300]} if error else {})}).encode("utf-8")
+    try:
+        out = _http_request_json(
+            url,
+            method="POST",
+            data=payload,
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            timeout=timeout,
+        )
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"relay returned HTTP {exc.code} updating review status for {room}: {body or exc.reason}") from exc
+    return out if isinstance(out, dict) else {"ok": True}
+
+
 def fetch_room_index(
     relay: Optional[str] = None,
     token: Optional[str] = None,
@@ -147,7 +227,7 @@ def fetch_room_index(
             f"(git-ignored) or set TS_PLAY_INDEX_TOKEN, or pass --token."
         )
     base = relay_base(relay)
-    n = max(1, min(200, int(limit)))
+    n = max(1, min(200, limit))
     url = f"{base}/rooms?limit={n}"
     try:
         data = _http_get_json(url, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
@@ -434,7 +514,7 @@ def _print_index(rooms: List[Dict[str, Any]], as_json: bool) -> None:
         print(json.dumps({"rooms": rooms}, indent=2))
         return
     if not rooms:
-        print("No rooms in the relay index yet. Open play.html (My games) once to backfill existing rooms.")
+        print("No rooms in the relay index yet. Open play.html (Your games) once to backfill existing rooms.")
         return
     fp = _local_fingerprint()
     print(f"Recent online rooms ({len(rooms)}, newest updated first):")
@@ -463,6 +543,9 @@ def main() -> None:
     ap.add_argument("--list", action="store_true", help="List recent rooms from the relay's token-gated index (GET /rooms)")
     ap.add_argument("--latest", action="store_true", help="Fetch the most recently updated non-empty room from GET /rooms")
     ap.add_argument("--room", help="Fetch a specific room ID from GET /rooms (no seat secret needed)")
+    ap.add_argument("--upload-review", nargs=3, metavar=("ROOM", "SIDE", "HTML"), help="Upload an HTML review to the relay for ROOM and SIDE (US|USSR)")
+    ap.add_argument("--report-review-error", nargs=2, metavar=("ROOM", "MESSAGE"), help="Report an auto-review workflow failure back to the relay")
+    ap.add_argument("--no-notify", action="store_true", help="With --upload-review, skip sending 'Game review ready' notifications")
     ap.add_argument("--limit", type=int, default=20, help="Max rooms to list with --list (1..200)")
     ap.add_argument("--include-empty", action="store_true", help="With --latest, don't skip 0-step rooms")
     ap.add_argument("--json", action="store_true", help="With --list, emit raw JSON")
@@ -474,6 +557,18 @@ def main() -> None:
     a = ap.parse_args()
 
     try:
+        if a.upload_review:
+            room_id, side, html_file = a.upload_review
+            res = upload_review(room_id, side, pathlib.Path(html_file), relay=a.relay, token=a.token, notify=not a.no_notify)
+            print(f"UPLOADED {room_id} {side} -> {res.get('reviews')}")
+            return
+
+        if a.report_review_error:
+            room_id, msg = a.report_review_error
+            report_review_status(room_id, "error", error=msg, relay=a.relay, token=a.token)
+            print(f"REPORTED ERROR {room_id}: {msg}")
+            return
+
         if a.list:
             rooms = fetch_room_index(relay=a.relay, token=a.token, limit=a.limit)
             _print_index(rooms, as_json=a.json)

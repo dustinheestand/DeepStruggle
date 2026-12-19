@@ -8,8 +8,8 @@
  * room is at, so the list cannot fork.
  */
 import {
-  Abandoned, ClientMessage, HeadlineStatus, MAX_BATCH, MAX_NOTE, MAX_STEPS, NextToMove, Presence, PushSubscriptionJSON, RoomSnapshot, SEAT_NAMES, Seat,
-  ServerMessage, WireStep, isSeat, isWireStep, otherSeat, sameSteps,
+  Abandoned, ClientMessage, HeadlineStatus, MAX_BATCH, MAX_NOTE, MAX_STEPS, NextToMove, Presence, PushSubscriptionJSON,
+  ReviewMeta, RoomSnapshot, SEAT_NAMES, Seat, ServerMessage, WireStep, isSeat, isWireStep, otherSeat, sameSteps,
 } from "../../ui/src/game/online_protocol";
 
 export interface RoomData {
@@ -43,6 +43,8 @@ export interface RoomData {
   pendingNotify?: PendingNotify;
   /** Monotonic counter for `pendingNotify.id`, so stale `{ t: "here" }` replies never cancel a newer check. */
   notifySeq?: number;
+  /** Post-game AI reviews stored in this room's SQLite table (`reviews_html`) or in flight. */
+  reviews?: ReviewMeta;
 }
 
 /** How long to wait after the other side moves before checking whether this seat is in the app. */
@@ -139,7 +141,7 @@ export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence
   const headline = headlineFor(d, side);
   return { t: "sync", seed: d.seed, engine: d.engine, side, steps: d.steps, online: onlineOf(seen), seen,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
-           ...(headline ? { headline } : {}) };
+           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}) };
 }
 
 /** Connected at all, from the presences (what pages before `seen` read). */
@@ -264,7 +266,7 @@ export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
   const headline = headlineFor(d, side);
   return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, side, steps: d.steps,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
-           ...(headline ? { headline } : {}) };
+           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}) };
 }
 
 function parseNext(v: unknown): NextToMove | null {
@@ -437,4 +439,38 @@ export function upsertRoomIndex(
     b.updated.localeCompare(a.updated) || b.created.localeCompare(a.created) || a.room.localeCompare(b.room)
   );
   return rest.slice(0, Math.max(1, maxEntries));
+}
+
+/** How long a "pending" auto-review dispatch blocks duplicate triggers before a retry is allowed. */
+export const REVIEW_PENDING_TTL_MS = 30 * 60_000;
+
+/** Record an uploaded HTML review for `side`; marks `status: "ready"` once both sides are present
+ *  (or when no auto-review was pending). Returns `{ reviews, justCompleted }` where `justCompleted`
+ *  is true when this upload completed the pair for the first time. */
+export function recordReviewUpload(
+  prev: ReviewMeta | undefined,
+  side: Seat,
+  now: string,
+): { reviews: ReviewMeta; justCompleted: boolean } {
+  const hadBoth = !!(prev?.sides?.US && prev?.sides?.USSR);
+  const sides: Partial<Record<Seat, string>> = { ...(prev?.sides ?? {}), [side]: now };
+  const hasBoth = !!(sides.US && sides.USSR);
+  const status: ReviewMeta["status"] = hasBoth ? "ready" : (prev?.status === "pending" ? "pending" : "ready");
+  return {
+    reviews: { sides, status, at: now },
+    justCompleted: !hadBoth && hasBoth,
+  };
+}
+
+/** Whether a new auto-review dispatch should proceed, or why it can be skipped as already done/in flight. */
+export function reviewRequestDecision(
+  prev: ReviewMeta | undefined,
+  nowMs: number,
+): "dispatch" | "ready" | "pending" {
+  if (prev?.sides?.US && prev?.sides?.USSR) return "ready";
+  if (prev?.status === "pending" && prev.at) {
+    const age = nowMs - Date.parse(prev.at);
+    if (Number.isFinite(age) && age >= 0 && age < REVIEW_PENDING_TTL_MS) return "pending";
+  }
+  return "dispatch";
 }

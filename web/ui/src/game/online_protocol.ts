@@ -57,6 +57,18 @@ export interface HeadlineStatus {
   otherPicked: boolean;
 }
 
+/** Status of post-game AI reviews stored in the room's Durable Object. */
+export interface ReviewMeta {
+  /** ISO timestamps of uploaded HTML reviews per side. */
+  sides?: Partial<Record<Seat, string>>;
+  /** Auto-review workflow status when triggered on game end. */
+  status?: "pending" | "ready" | "error";
+  /** ISO timestamp when status was last updated. */
+  at?: string;
+  /** Short failure message when status is "error". */
+  error?: string;
+}
+
 /** GET /rooms/<room>?seat=<secret>: the game so far, for a download or a script. */
 export interface RoomSnapshot {
   room: string;
@@ -70,6 +82,8 @@ export interface RoomSnapshot {
   rewinds?: number;
   /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
   headline?: HeadlineStatus;
+  /** Post-game AI reviews uploaded for this room (HTML served at GET /rooms/<room>/review/<side>). */
+  reviews?: ReviewMeta;
 }
 
 /** A game one player gave up on, its steps kept: abandoned, it leaves both players' lists; resigned
@@ -91,11 +105,15 @@ export type ServerMessage =
        *  list instead of sending its own steps back. */
       rewinds?: number;
       /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
-      headline?: HeadlineStatus }
+      headline?: HeadlineStatus;
+      /** Post-game AI reviews uploaded or generating for this room. */
+      reviews?: ReviewMeta }
   /** Steps appended at `at`, by `by`: sent to both pages, so the mover's copy is its ack. */
   | { t: "moves"; at: number; steps: WireStep[]; by: Seat }
   /** One seat committed its simultaneous headline; the other side's card stays hidden on the relay. */
   | { t: "headline"; headline: HeadlineStatus }
+  /** Post-game AI review status changed (started generating, uploaded, or failed). */
+  | { t: "reviews"; reviews: ReviewMeta }
   | { t: "presence"; online: Record<Seat, boolean>; seen?: Record<Seat, Presence> }
   /** Live check sent after the 5-second notification wait: the page answers `{ t: "here", id, here }`
    *  with whether it is open and focused right now. */
