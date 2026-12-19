@@ -88,6 +88,21 @@ def _hide_opp_cards(st: ts.GameState, pov: ts.Player, cids: Optional[Set[int]] =
     return out
 
 
+def _reveal_opp_cards(st: ts.GameState, pov: ts.Player) -> ts.GameState:
+    """Return a clone of `st` with all opponent `HAND_*_UNKNOWN` cards marked KNOWN."""
+    out = st.clone()
+    kl = ts.CardLocation.HAND_US_KNOWN if pov == ts.Player.USSR else ts.CardLocation.HAND_USSR_KNOWN
+    ul = ts.CardLocation.HAND_US_UNKNOWN if pov == ts.Player.USSR else ts.CardLocation.HAND_USSR_UNKNOWN
+    for cid in range(1, 111):
+        if out.get_card_location(cid) == ul:
+            out.set_card_location(cid, kl)
+    return out
+
+
+def _unknown_ids(st: ts.GameState, loc: ts.CardLocation) -> Set[int]:
+    return {cid for cid in range(1, 111) if st.get_card_location(cid) == loc}
+
+
 def _opp_max_scoring_cards(st: ts.GameState, pov: ts.Player) -> Optional[int]:
     """Upper bound on scoring cards `opp` can legally hold without dying at Turn Cleanup, or None if unconstrained.
 
@@ -618,6 +633,7 @@ def _whole_line_followup(
     seed: int,
     until_turn_end: bool,
     search_cache: Dict[Tuple[ts.Player, int, str], TurnSearch],
+    eval_worlds: int = 128,
 ) -> List[int]:
     """Find the best whole follow-up action sequence for `dec = acting_player(s_post)` without peeking
     at `opp`'s hidden hand when `dec != pov`.
@@ -649,7 +665,7 @@ def _whole_line_followup(
         lg0, _ = search.root._net(np.ascontiguousarray(obs0, dtype=np.float32), np.ascontiguousarray(mk0))
         firsts = sorted(legal, key=lambda a: -float(lg0[0, a]))[:4]
 
-    origin = (root_s.turn, root_s.action_round, root_s.current_phase)
+    origin = (root_s.turn, root_s.action_round, root_s.current_phase, root_s.phasing_player)
     lines: List[Tuple[List[int], ts.GameState, int]] = []
     for a0 in firsts:
         cur = root_s.clone()
@@ -659,7 +675,7 @@ def _whole_line_followup(
         for step_k in range(15):
             if ts.Engine.is_terminal(cur) or cur.ctx().decision_player == ts.Player.NONE:
                 break
-            if acting_player(cur) != dec or (cur.turn, cur.action_round, cur.current_phase) != origin:
+            if acting_player(cur) != dec or (cur.turn, cur.action_round, cur.current_phase, cur.phasing_player) != origin:
                 break
             lg = [int(x) for x in np.flatnonzero(np.asarray(ActionEncoder.get_legal_mask(cur), dtype=np.uint8))]
             if len(lg) == 1:
@@ -672,8 +688,8 @@ def _whole_line_followup(
             ts.Engine.step_flat(cur, a)
         lines.append((acts, pen, last))
 
-    # Score all finished branches in ONE vectorized RolloutBatch (128 shared worlds, full eval_h horizon!)
-    hands = dec_search.hands(root_s, 128, seed + 99)
+    # Score all finished branches in ONE vectorized RolloutBatch (shared worlds, full eval_h horizon!)
+    hands = dec_search.hands(root_s, eval_worlds, seed + 99)
     hands_c = np.ascontiguousarray(hands)
     batch = ts.RolloutBatch(
         features=dec_search.features,
@@ -989,6 +1005,107 @@ def _eval_pull_events(
     return out
 
 
+# ---- 2b. deterministic opponent-hand reveals (CIA Created, Lone Gunman, Aldrich Ames) ----------
+
+REVEAL_BEFORE_HANDS = 32
+REVEAL_SELECT_WORLDS = 32
+
+
+def _eval_reveal_events(
+    reveal_events: Sequence[Dict[str, Any]],
+    side: str,
+    pov: ts.Player,
+    model: Any,
+    search: TurnSearch,
+    cards: Dict[int, Any],
+    n_worlds: int,
+) -> List[Dict[str, Any]]:
+    """Measure the win-% shift from learning the opponent's actual hand on deterministic reveal events
+    (CIA Created, Lone Gunman, Aldrich Ames Remix) compared to an average random revealed opponent hand.
+
+    Both before (random revealed hands) and after (actual revealed hand) mark the opponent's hand KNOWN
+    so only the news of *which* cards they held is measured, never the strategic value of getting a reveal.
+    When the reveal lands on an immediate decision by `pov` (e.g. CIA Created / Lone Gunman 1-op or
+    Aldrich Ames discard), both sides use symmetric split-sample follow-up search evaluated through the
+    end of the turn (early ARs) so raw-policy blunders and winner's curse are avoided.
+    """
+    out: List[Dict[str, Any]] = []
+    search_cache: Dict[Tuple[ts.Player, int, str], TurnSearch] = {}
+    for re in reveal_events:
+        if re["viewer"] != side:
+            continue
+        step_idx = int(re["step"])
+        t = int(re["turn"])
+        ar = int(re["ar"])
+        st_a: ts.GameState = re["st_after"]
+        newly: Set[int] = set(re["newly_known"])
+        if not newly:
+            continue
+        until_turn_end = ar <= 3
+        st_hid = _hide_opp_cards(st_a, pov, newly)
+        has_pov_dec = (
+            not ts.Engine.is_terminal(st_a)
+            and st_a.ctx().decision_player != ts.Player.NONE
+            and acting_player(st_a) == pov
+            and int(np.asarray(ActionEncoder.get_legal_mask(st_a), dtype=np.uint8).sum()) >= 2
+        )
+
+        if has_pov_dec:
+            k_hands = min(REVEAL_BEFORE_HANDS, max(8, n_worlds // 8))
+            per_hand = max(4, n_worlds // k_hands)
+            rand_roots = _determinize_worlds(st_hid, pov, k_hands, 52000 + step_idx * 13)
+            before_pairs: List[Tuple[ts.GameState, int]] = []
+            for h_i, (w_raw, _) in enumerate(rand_roots):
+                w_known = _reveal_opp_cards(w_raw, pov)
+                acts_h = _whole_line_followup(
+                    w_known, pov, model, search, 53000 + step_idx * 100 + h_i,
+                    until_turn_end=until_turn_end, search_cache=search_cache, eval_worlds=REVEAL_SELECT_WORLDS,
+                )
+                # Independent eval seeds keeping w_known's exact revealed opponent hand fixed!
+                eval_ws = _determinize_worlds(w_known, pov, per_hand, 54000 + step_idx * 100 + h_i)
+                for ew, ekey in eval_ws:
+                    before_pairs.append((_apply_followup_if_legal(ew, acts_h, ekey), ekey))
+
+            acts_act = _whole_line_followup(
+                st_a, pov, model, search, 55000 + step_idx,
+                until_turn_end=until_turn_end, search_cache=search_cache, eval_worlds=REVEAL_SELECT_WORLDS,
+            )
+            act_ws = _determinize_worlds(st_a, pov, len(before_pairs), 56000 + step_idx)
+            after_pairs = [(_apply_followup_if_legal(aw, acts_act, akey), akey) for aw, akey in act_ws]
+        else:
+            rand_ws = _determinize_worlds(st_hid, pov, n_worlds, 52000 + step_idx * 13)
+            before_pairs = [(_reveal_opp_cards(w, pov), key) for w, key in rand_ws]
+            act_ws = _determinize_worlds(st_a, pov, n_worlds, 56000 + step_idx)
+            after_pairs = [(aw, bkey) for (aw, _), (_, bkey) in zip(act_ws, before_pairs)]
+
+        vb = eval_states_pov(
+            before_pairs, pov, search, int(st_a.turn), int(st_a.action_round),
+            st_a.phasing_player, st_a.current_phase, until_turn_end=until_turn_end,
+        )
+        va = eval_states_pov(
+            after_pairs, pov, search, int(st_a.turn), int(st_a.action_round),
+            st_a.phasing_player, st_a.current_phase, until_turn_end=until_turn_end,
+        )
+        mb, ma_ = float(np.nanmean(vb)), float(np.nanmean(va))
+        se = float(np.sqrt(np.nanvar(vb) / max(1, len(vb)) + np.nanvar(va) / max(1, len(va))))
+        rev_names = [cards[cid]["name"] for cid in sorted(newly) if cid in cards]
+        out.append(
+            dict(
+                step=step_idx,
+                turn=t,
+                ar=ar,
+                event=str(re["event"]),
+                card_count=len(newly),
+                cards=rev_names,
+                before=mb,
+                after=ma_,
+                luck=ma_ - mb,
+                se=se,
+            )
+        )
+    return out
+
+
 # ---- 3. all die rolls (exact legal space for all 7 RollTypes + late-AR scoring filter) ---------
 
 def _roll_space(rt: str) -> List[Tuple[int, int]]:
@@ -1116,12 +1233,24 @@ def _eval_dice(
 
 # ---- main entry point --------------------------------------------------------------------------
 
+def _reveal_event_name(st_after: ts.GameState, st_before: ts.GameState, cards: Dict[int, Any]) -> str:
+    for cid in (
+        int(st_after.ctx().pending_op_card),
+        int(st_after.ctx().resolving_card),
+        int(st_before.ctx().resolving_card),
+        int(st_before.ctx().pending_op_card),
+    ):
+        if cid in cards:
+            return str(cards[cid]["name"])
+    return "Hand reveal"
+
+
 def collect_chance_events(
     replay_path: str,
     cards: Dict[int, Any],
     online: bool = False,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Walk the verified replay and capture every Turn Deal, Mid-turn Random Pull, and Die Roll."""
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Walk the verified replay and capture Turn Deals, Random Pulls, Deterministic Hand Reveals, and Die Rolls."""
     seed, steps = load_actions(replay_path)
     st = ts.GameState()
     ts.Engine.init_game(st, seed)
@@ -1132,19 +1261,59 @@ def collect_chance_events(
 
     turn_deals: List[Dict[str, Any]] = [dict(turn=1, before=None, after=st.clone())]
     pull_events: List[Dict[str, Any]] = []
+    reveal_events: List[Dict[str, Any]] = []
     die_events: List[Dict[str, Any]] = []
+
+    def _record_reveals(
+        st_b: ts.GameState,
+        st_a: ts.GameState,
+        unk_us_b: Set[int],
+        unk_ussr_b: Set[int],
+        step_idx: int,
+        rec: Dict[str, Any],
+    ) -> None:
+        # Cards that transitioned directly from HAND_<OPP>_UNKNOWN -> HAND_<OPP>_KNOWN
+        newly_to_ussr = sorted(cid for cid in unk_us_b if st_a.get_card_location(cid) == ts.CardLocation.HAND_US_KNOWN)
+        newly_to_us = sorted(cid for cid in unk_ussr_b if st_a.get_card_location(cid) == ts.CardLocation.HAND_USSR_KNOWN)
+        if newly_to_ussr:
+            reveal_events.append(
+                dict(
+                    step=step_idx,
+                    turn=int(rec["turn"]),
+                    ar=int(rec["ar"]),
+                    viewer="USSR",
+                    event=_reveal_event_name(st_a, st_b, cards),
+                    newly_known=newly_to_ussr,
+                    st_after=st_a.clone(),
+                )
+            )
+        if newly_to_us:
+            reveal_events.append(
+                dict(
+                    step=step_idx,
+                    turn=int(rec["turn"]),
+                    ar=int(rec["ar"]),
+                    viewer="US",
+                    event=_reveal_event_name(st_a, st_b, cards),
+                    newly_known=newly_to_us,
+                    st_after=st_a.clone(),
+                )
+            )
 
     for rec in steps:
         step_idx = int(rec["step_index"])
         st_before = st.clone()
         before_rng = int(st.rng_state)
         before_locs = ts.state_to_dict(st)["card_locations"]
+        unk_us_b = _unknown_ids(st_before, ts.CardLocation.HAND_US_UNKNOWN)
+        unk_ussr_b = _unknown_ids(st_before, ts.CardLocation.HAND_USSR_UNKNOWN)
         flat = int(rec["flat"])
         # Decode MicroAction cleanly from the step (load_actions provides `flat`, decode via replay step or encode)
         # Step with step_flat on live state, and capture the MicroAction from the replay json if present
         ma = _step_micro_action(st_before, flat, rec)
         ts.Engine.step_flat(st, flat)
-        if int(st.rng_state) != before_rng:
+        was_pull = int(st.rng_state) != before_rng
+        if was_pull:
             pull_events.append(
                 dict(
                     step=step_idx,
@@ -1158,6 +1327,8 @@ def collect_chance_events(
                     after_locs=ts.state_to_dict(st)["card_locations"],
                 )
             )
+        else:
+            _record_reveals(st_before, st, unk_us_b, unk_ussr_b, step_idx, rec)
 
         while not ts.Engine.is_terminal(st) and st.ctx().decision_player == ts.Player.NONE:
             dt = st.ctx().decision_type
@@ -1170,6 +1341,8 @@ def collect_chance_events(
                 if not ts.Engine.is_terminal(st) and int(st.turn) == t_from + 1:
                     turn_deals.append(dict(turn=int(st.turn), before=st_at_chance, after=st.clone()))
             else:
+                unk_us_c = _unknown_ids(st_at_chance, ts.CardLocation.HAND_US_UNKNOWN)
+                unk_ussr_c = _unknown_ids(st_at_chance, ts.CardLocation.HAND_USSR_UNKNOWN)
                 if ts.Engine.auto_advance_step(st, 1) == 0:
                     break
                 dr = ts.state_to_dict(st).get("die_roll") or {}
@@ -1189,7 +1362,9 @@ def collect_chance_events(
                         st_after_roll=st.clone(),
                     )
                 )
-    return turn_deals, pull_events, die_events
+                # E.g. CIA Created / Lone Gunman played Ops-first: reveal fires immediately after the coup/realign die.
+                _record_reveals(st_at_chance, st, unk_us_c, unk_ussr_c, step_idx, rec)
+    return turn_deals, pull_events, reveal_events, die_events
 
 
 def _step_micro_action(st: ts.GameState, flat: int, rec: Dict[str, Any]) -> ts.MicroAction:
@@ -1220,14 +1395,16 @@ def run_luck_audit(
     search = TurnSearch(model, pov, worlds, worlds, play or DEFAULT_PLAY)
     scoring_ids = _scoring_ids(cards)
 
-    turn_deals, pull_events, die_events = collect_chance_events(replay_path, cards, online=online)
+    turn_deals, pull_events, reveal_events, die_events = collect_chance_events(replay_path, cards, online=online)
     if only_turns is not None:
         turn_deals = [x for x in turn_deals if int(x["turn"]) in only_turns]
         pull_events = [x for x in pull_events if int(x["turn"]) in only_turns]
+        reveal_events = [x for x in reveal_events if int(x["turn"]) in only_turns]
         die_events = [x for x in die_events if int(x["turn"]) in only_turns]
 
     deals = _eval_turn_deals(turn_deals, side, pov, search, scoring_ids, worlds, online=online)
     pulls = _eval_pull_events(pull_events, side, pov, model, search, cards, worlds)
+    reveals = _eval_reveal_events(reveal_events, side, pov, model, search, cards, worlds)
     dice = _eval_dice(die_events, pov, search, scoring_ids, worlds)
 
     # Aggregate totals & turn-by-turn rows (counts computed directly from `len()`, never hardcoded!)
@@ -1235,6 +1412,7 @@ def run_luck_audit(
     deal_rev_sum = sum(r["reveal_luck"] for r in deals)
     deal_total_sum = sum(r["luck"] for r in deals)
     pull_sum = sum(r["luck"] for r in pulls)
+    reveal_sum = sum(r["luck"] for r in reveals)
     dice_sum = sum(r["luck"] for r in dice)
 
     by_type: Dict[str, Dict[str, Any]] = {}
@@ -1244,13 +1422,19 @@ def run_luck_audit(
         entry["count"] += 1
         entry["luck"] += r["luck"]
 
-    all_turns = sorted({r["turn"] for r in deals} | {r["turn"] for r in pulls} | {r["turn"] for r in dice})
+    all_turns = sorted(
+        {r["turn"] for r in deals}
+        | {r["turn"] for r in pulls}
+        | {r["turn"] for r in reveals}
+        | {r["turn"] for r in dice}
+    )
     by_turn: List[Dict[str, Any]] = []
     for t in all_turns:
         d_row = next((r for r in deals if r["turn"] == t), None)
         d_own = d_row["own_luck"] if d_row else 0.0
         d_rev = d_row["reveal_luck"] if d_row else 0.0
         p_t = sum(r["luck"] for r in pulls if r["turn"] == t)
+        rv_t = sum(r["luck"] for r in reveals if r["turn"] == t)
         di_t = sum(r["luck"] for r in dice if r["turn"] == t)
         by_turn.append(
             dict(
@@ -1258,9 +1442,10 @@ def run_luck_audit(
                 own_deal=d_own,
                 reshuffle_reveal=d_rev,
                 pulls=p_t,
+                hand_reveals=rv_t,
                 dice=di_t,
-                total_own=d_own + p_t + di_t,
-                total_with_reveal=d_own + d_rev + p_t + di_t,
+                total_own=d_own + p_t + rv_t + di_t,
+                total_with_reveal=d_own + d_rev + p_t + rv_t + di_t,
                 reshuffle=bool(d_row and d_row["reshuffle"]),
             )
         )
@@ -1271,26 +1456,28 @@ def run_luck_audit(
         total_deals=deal_total_sum,
         pulls=pull_sum,
         pull_count=len(pulls),
-        card_own=deal_own_sum + pull_sum,
-        card_with_reveal=deal_total_sum + pull_sum,
+        hand_reveals=reveal_sum,
+        hand_reveal_count=len(reveals),
+        card_own=deal_own_sum + pull_sum + reveal_sum,
+        card_with_reveal=deal_total_sum + pull_sum + reveal_sum,
         dice=dice_sum,
         dice_count=len(dice),
         dice_own=sum(r["luck"] for r in dice if r["roller"] == side),
         dice_opp=sum(r["luck"] for r in dice if r["roller"] != side),
         dice_by_type=by_type,
-        combined_own=deal_own_sum + pull_sum + dice_sum,
-        combined_with_reveal=deal_total_sum + pull_sum + dice_sum,
+        combined_own=deal_own_sum + pull_sum + reveal_sum + dice_sum,
+        combined_with_reveal=deal_total_sum + pull_sum + reveal_sum + dice_sum,
         has_reshuffles=any(r["reshuffle"] for r in deals),
         worlds=worlds,
         elapsed_s=round(time.time() - t0, 1),
     )
     print(
-        f"luck audit ({side}): own_deals={deal_own_sum:+.1f} reshuffle_rev={deal_rev_sum:+.1f} "
-        f"pulls={pull_sum:+.1f} ({len(pulls)}) dice={dice_sum:+.1f} ({len(dice)} rolls) "
-        f"combined={summary['combined_own']:+.1f} ({summary['elapsed_s']:.0f}s)",
+        f"luck audit ({side}): own_deals={deal_own_sum:+.1f} hand_reveals={reveal_sum:+.1f} ({len(reveals)}) "
+        f"reshuffle_rev={deal_rev_sum:+.1f} pulls={pull_sum:+.1f} ({len(pulls)}) "
+        f"dice={dice_sum:+.1f} ({len(dice)} rolls) combined={summary['combined_own']:+.1f} ({summary['elapsed_s']:.0f}s)",
         flush=True,
     )
-    return dict(side=side, summary=summary, by_turn=by_turn, deals=deals, pulls=pulls, dice=dice)
+    return dict(side=side, summary=summary, by_turn=by_turn, deals=deals, pulls=pulls, reveals=reveals, dice=dice)
 
 
 def _load_cards() -> Dict[int, Any]:

@@ -772,14 +772,17 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
     s = luck["summary"]
     has_rev = bool(s.get("has_reshuffles"))
     has_pulls = int(s.get("pull_count", 0)) > 0
+    reveals_list = luck.get("reveals") or []
+    has_hand_rev = int(s.get("hand_reveal_count", len(reveals_list))) > 0
     chunk_steps = {int(c["step"]) for c in chunks}
 
     out = [
         "<h2 style='border:0;margin-top:12px'>Luck audit (cards and dice)</h2>"
-        f"<p class='small mute'>Self-perceived win-percentage shift from right before each random draw or die roll to right after, "
+        f"<p class='small mute'>Self-perceived win-percentage shift from right before each random draw, hand reveal, or die roll to right after, "
         f"summed raw across all turns ({s['worlds']} worlds per deal/roll) from your side alone — hidden opponent cards are never read. "
         f"Raw sums naturally weight early, close turns over already-decided turns. "
         f"Turn deals use unbiased top-4 headline search so raw-policy headline quirks aren't counted as bad luck; "
+        f"explicit hand reveals (CIA Created, Lone Gunman, Aldrich Ames) compare the revealed hand against random revealed hands with symmetric follow-up search; "
         f"reshuffle reveals (card-counting deduction when the deck empties) are shown separately from your own draws; "
         f"mid-turn random pulls use follow-up search evaluated through the end of the turn. "
         f"Self-perceived luck isn't strictly zero-sum between the two sides because each player reacts to public rolls and deals given their own hidden hand.</p>"
@@ -789,6 +792,13 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
     rows = [
         f"<tr><td>Turn deals — your own hand</td><td class='n'>{_fmt_signed(s['own_deals'])}</td></tr>",
     ]
+    if has_hand_rev:
+        ev_names = ", ".join(dict.fromkeys(r["event"] for r in reveals_list))
+        ev_note = f": {html.escape(ev_names)}" if ev_names else ""
+        rows.append(
+            f"<tr><td>Hand reveals ({len(reveals_list)}{ev_note})</td>"
+            f"<td class='n'>{_fmt_signed(s.get('hand_reveals', 0.0))}</td></tr>"
+        )
     if has_rev:
         rows.append(
             f"<tr><td>Reshuffle reveals <span class='mute small'>(opponent cards revealed when deck emptied)</span></td>"
@@ -799,8 +809,9 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
             f"<tr><td>Mid-turn random card events ({s['pull_count']})</td><td class='n'>{_fmt_signed(s['pulls'])}</td></tr>"
         )
     card_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['card_with_reveal'])})</span>" if has_rev else ""
+    card_parts = " + ".join(["own draws"] + (["hand reveals"] if has_hand_rev else []) + (["pulls"] if has_pulls else []))
     rows.append(
-        f"<tr class='best'><td>Total card luck (own draws + pulls){card_note}</td><td class='n'>{_fmt_signed(s['card_own'])}</td></tr>"
+        f"<tr class='best'><td>Total card luck ({card_parts}){card_note}</td><td class='n'>{_fmt_signed(s['card_own'])}</td></tr>"
     )
     rows.append(
         f"<tr class='best'><td>Dice luck (all {s['dice_count']} rolls: yours {_fmt_signed(s['dice_own'])}, opponent {_fmt_signed(s['dice_opp'])})</td>"
@@ -815,7 +826,7 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
             )
     comb_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['combined_with_reveal'])})</span>" if has_rev else ""
     rows.append(
-        f"<tr class='you'><td><b>Combined luck (own cards + dice)</b>{comb_note}</td><td class='n'><b>{_fmt_signed(s['combined_own'])}</b></td></tr>"
+        f"<tr class='you'><td><b>Combined luck (cards + dice)</b>{comb_note}</td><td class='n'><b>{_fmt_signed(s['combined_own'])}</b></td></tr>"
     )
     out.append(
         "<table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
@@ -825,6 +836,8 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
 
     # 2. Turn-by-turn breakdown
     t_head = "<tr><th>Turn</th><th class='n'>Own deal</th>"
+    if has_hand_rev:
+        t_head += "<th class='n'>Hand reveal</th>"
     if has_rev:
         t_head += "<th class='n'>Reshuffle reveal</th>"
     if has_pulls:
@@ -834,6 +847,9 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
     for row in luck["by_turn"]:
         t = row["turn"]
         cells = f"<td><a href='#t{t}'>T{t}</a></td><td class='n'>{_fmt_signed(row['own_deal'])}</td>"
+        if has_hand_rev:
+            hr_txt = _fmt_signed(row.get("hand_reveals", 0.0)) if any(r["turn"] == t for r in reveals_list) else "—"
+            cells += f"<td class='n'>{hr_txt}</td>"
         if has_rev:
             rev_txt = _fmt_signed(row["reshuffle_reveal"]) if row.get("reshuffle") else "—"
             cells += f"<td class='n'>{rev_txt}</td>"
@@ -856,6 +872,13 @@ def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]])
             oa = d.get("own_after", ob + d["own_luck"])
             swings.append(dict(href=f"#t{d['turn']}", when=f"T{d['turn']} deal", desc=desc,
                                before=ob, after=oa, luck=d["own_luck"]))
+    for rv in reveals_list:
+        if abs(rv["luck"]) >= 1.0:
+            href = f"#s{rv['step']}" if rv["step"] in chunk_steps else f"#t{rv['turn']}"
+            ar_lbl = "HL" if rv["ar"] == 0 else f"AR{rv['ar']}"
+            when = f"T{rv['turn']} {ar_lbl}"
+            desc = f"{rv['event']} hand reveal ({rv['card_count']} cards)"
+            swings.append(dict(href=href, when=when, desc=desc, before=rv["before"], after=rv["after"], luck=rv["luck"]))
     for p in luck["pulls"]:
         if abs(p["luck"]) >= 1.0:
             href = f"#s{p['step']}" if p["step"] in chunk_steps else f"#t{p['turn']}"
