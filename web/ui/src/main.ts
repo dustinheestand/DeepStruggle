@@ -198,6 +198,11 @@ export class TSApp {
         this.session.submitted = true;
         this.storeGame();
       },
+      () => {
+        if (this.onlineRoom && this.online && (this.session?.result || this.online.abandoned?.forfeit)) {
+          try { localStorage.setItem(`ts.wb.gameover.${this.onlineRoom}`, "1"); } catch { /* no storage */ }
+        }
+      },
     );
 
     this.setReadoutShown(this.view === "DEV");
@@ -396,31 +401,73 @@ export class TSApp {
       { commit: BUILD_COMMIT, dirty: BUILD_DIRTY, engine_fingerprint: this.engine.fingerprint }, playdek, note);
   }
 
+  private onlineReviewsHtml(): string {
+    const g = this.online;
+    if (!g || !PLAY_ENDPOINT || !this.onlineRoom || !this.onlineSeat || !g.reviews) return "";
+    const parts: string[] = [];
+    for (const s of ["USSR", "US"] as const) {
+      if (g.reviews.sides?.[s]) {
+        const href = reviewUrl(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat, s);
+        parts.push(`<a class="btn btn-secondary btn-sm" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(t("app:play.reviewSide", { side: sideName(s) }))}</a>`);
+      }
+    }
+    const both = !!(g.reviews.sides?.USSR && g.reviews.sides?.US);
+    if (!both && g.reviews.status === "pending") {
+      parts.push(`<span class="online-review-note">${escapeHtml(t("app:play.reviewGenerating"))}</span>`);
+    }
+    return parts.join(" ");
+  }
+
   /** The result dialog for the game on the board, which must be over. */
   private openResult() {
     const s = this.session;
-    if (!s || !s.result) return;
+    if (!s) return;
+    const forfeit = this.online?.abandoned?.forfeit ? this.online.abandoned.by : undefined;
+    const res = s.result ?? (forfeit && this.liveState ? {
+      winner: otherSeat(forfeit),
+      margin: this.liveState.victory_points,
+      end_turn: this.liveState.turn,
+      reason: "",
+    } : null);
+    if (!res) return;
     const summary = summarize(s.record(), true);
     const model = summary.models.length === 1 ? s.models[summary.models[0]] : undefined;
     const search = summary.searches.length === 1 ? summary.searches[0] : "";
+    const online = this.online?.side ? {
+      side: this.online.side,
+      ...(forfeit ? { resignedBy: forfeit } : {}),
+      reviewsHtml: this.onlineReviewsHtml(),
+      onDownload: () => this.downloadOnlineGame(),
+    } : undefined;
     this.resultDialog.open({
-      winner: s.result.winner, margin: s.result.margin, endTurn: s.result.end_turn, reason: s.result.reason,
+      winner: res.winner, margin: res.margin, endTurn: res.end_turn, reason: res.reason,
       summary, submitted: s.submitted,
       model: !model ? "" : !search ? model.label : search === "policy" ? t("app:model.withPolicy", { model: model.label })
         : t("app:model.withRollout", { model: model.label, spec: search.replace(/^rollout:/, "") }),
+      ...(online ? { online } : {}),
     });
   }
 
   /** After a change of position: the Result button, and the dialog when the game has just ended. */
   private offerResult() {
     const s = this.session;
-    const over = !!s?.result && !this.isReplayMode;
+    const over = (!!s?.result || !!this.online?.abandoned?.forfeit) && !this.isReplayMode;
     document.getElementById("btn-game-result")?.classList.toggle("hidden", !over);
+    // Refresh an open online result dialog in place (e.g. when post-game reviews arrive).
+    if (over && this.online && this.resultDialog.isOpen) {
+      this.openResult();
+      this.wasOver = true;
+      return;
+    }
     // Once per ending: a refresh of the same finished board does not reopen it, an undo and a new
-    // ending does.
+    // ending does. For online games, also skip auto-popup if already dismissed on this browser.
     const ended = over && !this.wasOver;
     this.wasOver = over;
-    if (ended) this.openResult();
+    if (!ended) return;
+    if (this.online && this.onlineRoom) {
+      try { if (localStorage.getItem(`ts.wb.gameover.${this.onlineRoom}`) === "1") return; } catch { /* no storage */ }
+    }
+    this.openResult();
   }
 
   /**
@@ -1571,6 +1618,7 @@ export class TSApp {
       steps: () => sessionSteps(session),
       start: (seed, side, roomEngine) => {
         startOnlineGame(session, seed);
+        this.wasOver = false;
         this.loadCachedNote(side);
         this.setView(side, false);
         if (roomEngine && roomEngine !== engine.fingerprint) {
@@ -1673,22 +1721,9 @@ export class TSApp {
     if (dl) dl.disabled = !over;
     const revEl = document.getElementById("online-reviews");
     if (revEl) {
-      const rev = g.reviews;
-      const parts: string[] = [];
-      if (over && PLAY_ENDPOINT && this.onlineRoom && this.onlineSeat && rev) {
-        for (const s of ["USSR", "US"] as const) {
-          if (rev.sides?.[s]) {
-            const href = reviewUrl(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat, s);
-            parts.push(`<a class="btn btn-secondary btn-sm" href="${escapeHtml(href)}" target="_blank" rel="noopener">${escapeHtml(t("app:play.reviewSide", { side: sideName(s) }))}</a>`);
-          }
-        }
-        const both = !!(rev.sides?.USSR && rev.sides?.US);
-        if (!both && rev.status === "pending") {
-          parts.push(`<span class="online-review-note">${escapeHtml(t("app:play.reviewGenerating"))}</span>`);
-        }
-      }
-      revEl.innerHTML = parts.join(" ");
-      revEl.classList.toggle("hidden", parts.length === 0);
+      const html = over ? this.onlineReviewsHtml() : "";
+      revEl.innerHTML = html;
+      revEl.classList.toggle("hidden", !html);
     }
     if (over && g.status === "online" && !this.reviewRequested && PLAY_ENDPOINT && this.onlineRoom && this.onlineSeat) {
       const rev = g.reviews;

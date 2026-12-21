@@ -908,6 +908,75 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 .outcome-notes > div { margin: 2px 0; }
 .outcome-ok { width: 100%; }
 
+/* ---- game-over outcome modal (main.ts showGameOverModal) ---- */
+.gameover-hero {
+  text-align: center;
+  padding: 14px 12px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg);
+  margin-bottom: 12px;
+}
+.gameover-hero.gameover-us {
+  border-color: rgba(91, 155, 255, 0.55);
+  background: linear-gradient(180deg, rgba(29, 78, 216, 0.24) 0%, var(--bg) 100%);
+}
+.gameover-hero.gameover-ussr {
+  border-color: rgba(255, 92, 92, 0.55);
+  background: linear-gradient(180deg, rgba(185, 28, 28, 0.24) 0%, var(--bg) 100%);
+}
+.gameover-eyebrow {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+.gameover-headline {
+  margin: 4px 0 4px;
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.15;
+}
+.gameover-hero.gameover-us .gameover-headline { color: #93c5fd; }
+.gameover-hero.gameover-ussr .gameover-headline { color: #fca5a5; }
+.gameover-verdict {
+  font-size: 15px;
+  font-weight: 600;
+}
+.gameover-stats {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.gameover-stat {
+  font-size: 13px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border-color);
+  font-variant-numeric: tabular-nums;
+}
+.gameover-deciding-label { margin-top: 4px; }
+.gameover-pending-note { font-size: 13px; text-align: center; margin: 4px 0 10px; }
+.gameover-reviews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+.gameover-reviews .btn { text-decoration: none; display: inline-flex; align-items: center; }
+.gameover-actions {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.gameover-actions .btn { display: inline-flex; align-items: center; justify-content: center; }
+
 /* Visual die rolls inside the outcome modal (roll_tray.ts describeRoll / dieSvg). */
 .outcome-rolls { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .roll-row {

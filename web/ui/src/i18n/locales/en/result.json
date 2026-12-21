@@ -1,6 +1,10 @@
 {
   "draw": "Draw",
   "wins": "{{side}} wins",
+  "victory": "Victory!",
+  "defeat": "Defeat",
+  "resigned": "{{side}} resigned",
+  "close": "Close",
   "outcome": "<b>{{verdict}}</b>{{you}}. VP {{margin}}, turn {{turn}}{{reason}}.",
   "youWon": " -- you won",
   "youLost": " -- you lost",

@@ -278,7 +278,16 @@
     "spaceHeld": "{{side}} has it",
     "spaceCancelled": "both reached: no one has it",
     "spaceLegend": "VP: for reaching the box first / second. ★ A privilege: the side that reaches its box first has it until the other side reaches it too.",
-    "spaceAttempts": "Attempts this turn:"
+    "spaceAttempts": "Attempts this turn:",
+    "result": "Result",
+    "victory": "Victory!",
+    "defeat": "Defeat",
+    "drawTitle": "Draw",
+    "resignedReason": "{{side}} resigned",
+    "finalVp": "VP",
+    "finalTurn": "Turn {{turn}}",
+    "decidingPlay": "Final play",
+    "gameOverPending": "This move ends the game. Send it to finish, or undo to take it back."
   },
   "notes": {
     "title": "Notes",

@@ -18,6 +18,7 @@ CHERNOBYL_REGION_SHIFT = 40
 AFRICA = 3
 MISSILE_ENVY = 49
 SE_ASIA_SCORING = 38
+WARGAMES = 100
 # Nine Late War / long-named headline-legal cards to stress the 2-column hand layout on Turn 10.
 NINE_LONG_CARDS: List[int] = [77, 89, 95, 68, 46, 52, 27, 82, 91]
 
@@ -616,4 +617,97 @@ def test_battlegrounds_are_larger_and_bg_badge_is_optional_on_play_page(play_pho
     assert play_phone.locator("[data-pref-bg-badge]").is_checked()
     play_phone.locator("[data-pref-bg-badge]").uncheck()
     assert "show-bg-labels" not in (play_phone.locator("body").get_attribute("class") or "").split()
+
+
+def test_game_over_outcome_modal_on_play_page(play_phone: Any) -> None:
+    """Finishing a game (by engine win, live opponent move, or resignation) opens a centered
+    outcome modal on play.html with verdict, reason, VP/turn, deciding play, and Result reopen."""
+    # Set up Turn 1 US AR1 with Wargames (card #100) at DEFCON 2 and US leading +10 VP so playing
+    # Wargames for its Event (branch 0 = end game) ends the game immediately for the US.
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["defcon"] = 2
+    save["victory_points"] = 10
+    s = ts.state_from_save_dict(save)
+    s.set_card_location(WARGAMES, ts.hand_of(ts.Player.US))
+    _load(play_phone, s)
+
+    # 1. Uncommitted online game-ending move opens the modal with Send move + Undo.
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      app.practice = false;
+      app.room = "roomgameovertest01";
+      app.seat = "us-seat";
+      app.online = {{
+        side: "US", seed: 7, status: "online",
+        online: {{ US: true, USSR: true }}, seen: {{ US: "here", USSR: "here" }},
+        abandoned: null, headline: null, reviews: null, push() {{}},
+      }};
+      app.wasOver = false;
+      app.committed = app.session.steps.length;
+      app.update(false);
+      const L = app.engine.layout;
+      const from = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {WARGAMES}, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.CHOOSE_BRANCH, primary_id: 0, secondary_id: 0, flags: 0 }}, 0);
+      app.__testRange = {{ from, to: app.session.steps.length }};
+      app.update(false);
+    }}""")
+
+    sheet = play_phone.locator("#play-sheet")
+    assert sheet.is_visible()
+    assert "play-sheet-gameover" in (sheet.get_attribute("class") or "").split()
+    assert sheet.locator("[data-send]").is_visible()
+    assert sheet.locator("[data-undo]").is_visible()
+
+    # 2. Committing / receiving the live ending updates the modal to the committed outcome view.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      const { from, to } = app.__testRange;
+      app.committed = to;
+      app.update(false);
+      app.onLiveMoves({ from, to, by: "US", resolvedHeadline: false });
+    }""")
+
+    assert sheet.is_visible()
+    assert "play-sheet-gameover" in (sheet.get_attribute("class") or "").split()
+    assert sheet.locator("[data-send]").count() == 0
+    text = sheet.inner_text()
+    assert "Victory!" in text, text
+    assert "US wins" in text, text
+    assert "wargames" in text.lower(), text
+    assert "Wargames" in text, text
+
+    # Dismissing persists ts.play.gameover.<room>; update() does not re-open it, Result button does.
+    play_phone.tap("#play-sheet [data-close-sheet]")
+    assert not sheet.is_visible()
+    assert play_phone.evaluate("localStorage.getItem('ts.play.gameover.roomgameovertest01')") == "1"
+    play_phone.evaluate("window.__play.update(false)")
+    assert not sheet.is_visible()
+
+    play_phone.tap("#play-commit [data-show-result]")
+    assert sheet.is_visible()
+    assert "Victory!" in sheet.inner_text()
+    play_phone.keyboard.press("Escape")
+    assert not sheet.is_visible()
+
+    # Resignation on a fresh room also opens the Game Over modal with the resignation reason.
+    s2 = _us_action_round(7)
+    _load(play_phone, s2)
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.room = "roomresigntest0002";
+      app.wasOver = false;
+      app.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: { by: "USSR", at: "now", forfeit: true }, headline: null, reviews: null, push() {},
+      };
+      app.update(false);
+    }""")
+    assert sheet.is_visible()
+    rtext = sheet.inner_text()
+    assert "Victory!" in rtext and "US wins" in rtext and "USSR resigned" in rtext, rtext
+
 

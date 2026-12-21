@@ -48,6 +48,7 @@ import { SHORT_NAMES } from "../map_view";
 import { describeRoll } from "../roll_tray";
 import { ABBR, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
 import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
+import { endingLabel } from "../i18n/enums";
 import {
   Count, HistoryEntry, HistoryPart, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot,
   cardWhere, countText, history, isEmptyUpshot, isSeaScoringRemoved, notableLines, outcomeForSteps, regionCountries,
@@ -203,14 +204,20 @@ class PlayApp {
   private scores: RegionScores | null = null;
   private viewSide: Seat = "US";
   private wasMine = false;
+  /** The game was over at the last update: the game-over modal opens once when it ends. */
+  private wasOver = false;
   /** The online game started or played steps since the board was drawn. */
   private boardDirty = true;
   private collapsed = false;
   private baseTitle = document.title;
-  /** Kind of sheet currently open: "outcome" extends in place on further live moves, "form" is never clobbered. */
-  private sheetKind: "outcome" | "form" | "other" | null = null;
+  /** Kind of sheet currently open: "outcome" extends in place on further live moves, "gameover"
+   *  refreshes in place on review/send updates, "form" is never clobbered. */
+  private sheetKind: "outcome" | "gameover" | "form" | "other" | null = null;
   /** Step range currently shown in an open outcome modal (1-based, inclusive). */
   private outcomeRange: { from: number; to: number } | null = null;
+  /** Step range shown as the deciding play in an open game-over modal (1-based, inclusive). */
+  private gameOverRange: { from: number; to: number } | null = null;
+  private gameOverDismissedMemo = false;
   /** Private per-seat scratchpad notes for the active game (synced via the relay online). */
   private noteText = "";
   private noteDirty = false;
@@ -320,6 +327,7 @@ class PlayApp {
       if (what === "practice") {
         document.body.classList.remove("play-starting");
         this.practice = true;
+        this.wasOver = false;
         this.loadCachedNote();
         startOnlineGame(this.session, Math.floor(Math.random() * 1_000_000));
         this.update();
@@ -476,8 +484,10 @@ class PlayApp {
         this.boardDirty = true;
         this.committed = 0;
         this.pendingHeadline = null;
+        this.wasOver = false;
+        this.gameOverRange = null;
         this.loadCachedNote(side);
-        if (this.sheetKind === "outcome") this.closeSheet();
+        if (this.sheetKind === "outcome" || this.sheetKind === "gameover") this.closeSheet();
         queueMicrotask(() => {
           this.rememberGame();
           this.refreshNotifications();
@@ -1044,7 +1054,7 @@ class PlayApp {
       }
     }
     this.update();
-    if (outcome.rolled || (outcome.random && outcome.facts.length)) {
+    if (!this.over && (outcome.rolled || (outcome.random && outcome.facts.length))) {
       const step = this.session.steps.length;
       this.showOutcomeRange(step, step, t("app:play.outcomeTitle"), false, side);
     }
@@ -1065,6 +1075,12 @@ class PlayApp {
     if (info.by === this.me && !info.resolvedHeadline) return;
     if (document.visibilityState !== "visible") return;
     if (this.sheetKind === "form") return;
+    if (this.over) {
+      if (this.sheetKind === "gameover" || !this.isGameOverDismissed()) {
+        this.showGameOverModal({ from: info.from, to: info.to });
+      }
+      return;
+    }
     const extending = this.sheetKind === "outcome" && this.outcomeRange !== null;
     const from = extending ? Math.min(this.outcomeRange!.from, info.from) : info.from;
     const to = Math.max(extending ? this.outcomeRange!.to : 0, info.to);
@@ -1072,6 +1088,151 @@ class PlayApp {
       ? t("app:play.liveHeadlinesTitle")
       : t("app:play.liveMoveTitle", { side: `<span class="${sideCls(info.by)}">${escapeHtml(sideName(info.by))}</span>` });
     this.showOutcomeRange(from, to, titleHtml, true);
+  }
+
+  private get gameOverKey(): string | null {
+    return this.room && !this.practice ? `ts.play.gameover.${this.room}` : null;
+  }
+
+  private isGameOverDismissed(): boolean {
+    const k = this.gameOverKey;
+    if (!k) return false;
+    try { return localStorage.getItem(k) === "1"; } catch { return this.gameOverDismissedMemo; }
+  }
+
+  private markGameOverDismissed() {
+    this.gameOverDismissedMemo = true;
+    const k = this.gameOverKey;
+    if (!k) return;
+    try { localStorage.setItem(k, "1"); } catch { /* no storage */ }
+  }
+
+  /** Winner, margin, turn and ending reason for a finished or resigned game; null while in play. */
+  private gameOverInfo(): {
+    winner: "US" | "USSR" | "DRAW";
+    margin: number;
+    turn: number;
+    reasonText: string;
+    resignedBy?: Seat;
+  } | null {
+    if (!this.full) return null;
+    if (this.online?.abandoned?.forfeit) {
+      const loser = this.online.abandoned.by;
+      return {
+        winner: otherSeat(loser),
+        margin: this.full.victory_points,
+        turn: this.full.turn,
+        reasonText: t("app:play.resignedReason", { side: sideName(loser) }),
+        resignedBy: loser,
+      };
+    }
+    if (!this.full.is_terminal) return null;
+    const res = this.session.result;
+    const winner: "US" | "USSR" | "DRAW" = res
+      ? (res.winner === "US" || res.winner === "USSR" ? res.winner : "DRAW")
+      : (() => {
+          const u = this.engine.terminalUtility();
+          return u > 0 ? "US" : u < 0 ? "USSR" : "DRAW";
+        })();
+    const reason = res?.reason || this.engine.endingReason();
+    return {
+      winner,
+      margin: res ? res.margin : this.full.victory_points,
+      turn: res ? res.end_turn : this.full.turn,
+      reasonText: reason ? endingLabel(reason) : "",
+    };
+  }
+
+  /** Open the game-over modal once when a game finishes (or refresh it in place if already open). */
+  private maybeOfferGameOver() {
+    if (!this.over) {
+      this.wasOver = false;
+      this.gameOverRange = null;
+      if (this.sheetKind === "gameover") this.closeSheet();
+      return;
+    }
+    if (this.sheetKind === "gameover") {
+      this.showGameOverModal(this.gameOverRange ?? undefined);
+      return;
+    }
+    if (this.wasOver) return;
+    this.wasOver = true;
+    if (this.pending() === 0 && this.isGameOverDismissed()) return;
+    if (this.sheetKind === "form") return;
+    this.showGameOverModal();
+  }
+
+  /** Centered game-over modal: verdict, reason, final VP/turn, deciding play, reviews and download. */
+  private showGameOverModal(range?: { from: number; to: number }) {
+    const info = this.gameOverInfo();
+    if (!info) return;
+    const winCls = info.winner === "US" ? "us" : info.winner === "USSR" ? "ussr" : "draw";
+    const headline = info.winner === "DRAW"
+      ? t("app:play.drawTitle")
+      : this.me
+        ? (info.winner === this.me ? t("app:play.victory") : t("app:play.defeat"))
+        : t("app:play.wins", { side: sideName(info.winner) });
+    const verdict = info.winner === "DRAW"
+      ? t("app:play.drawTitle")
+      : `<span class="${winCls}">${escapeHtml(t("app:play.wins", { side: sideName(info.winner) }))}</span>`;
+    const vpVal = info.margin === 0
+      ? escapeHtml(t("app:play.vpEven"))
+      : `<span class="${info.margin > 0 ? "us" : "ussr"}">${Math.abs(info.margin)} ${escapeHtml(sideName(info.margin > 0 ? "US" : "USSR"))}</span>`;
+
+    let decidingHtml = "";
+    const stepCount = this.session.steps.length;
+    if (!info.resignedBy && this.session.start && stepCount > 0 && this.shown) {
+      let from = range?.from ?? stepCount;
+      let to = range?.to ?? stepCount;
+      if (!range) {
+        const logs = this.shown.action_logs || [];
+        const entries = groupLog(logs).filter(e => e.phase !== "GAME_OVER" && e.player !== "DEBUG");
+        // Include the last action entry (plus Turn End / Final Scoring if the final step crossed into it).
+        let anchor = entries.length - 1;
+        if (anchor > 0 && entries[anchor].phase === "TURN_END") anchor--;
+        const firstStep = entries[anchor]?.steps.find((s): s is number => s !== null && s > 0);
+        if (firstStep !== undefined) from = Math.min(from, firstStep);
+      }
+      this.gameOverRange = { from, to };
+      const items = outcomeForSteps(this.engine, this.session.start, this.session.steps, this.shown.action_logs || [], from, to)
+        .filter(it => it.entry.phase !== "GAME_OVER");
+      if (items.length) {
+        decidingHtml = `<div class="play-label gameover-deciding-label">${escapeHtml(t("app:play.decidingPlay"))}</div>
+          <div class="outcome-items">${items.map(it => this.outcomeItemHtml(it)).join("")}</div>`;
+      }
+    } else {
+      this.gameOverRange = null;
+    }
+
+    const uncommitted = !!this.online && !this.practice && this.pending() > 0 && !this.online.abandoned;
+    const revHtml = !uncommitted && this.online && !this.practice
+      ? this.reviewsLinksHtml(this.room, this.seat, this.online.reviews, true)
+      : "";
+    const footerHtml = uncommitted
+      ? `<p class="play-dim gameover-pending-note">${escapeHtml(t("app:play.gameOverPending"))}</p>
+         <div class="gameover-actions">
+           <button type="button" class="btn btn-secondary" data-undo>${escapeHtml(t("app:play.undo"))}</button>
+           <button type="button" class="btn btn-primary btn-big" data-send>${escapeHtml(t("app:play.send"))}</button>
+         </div>`
+      : `${revHtml ? `<div class="gameover-reviews">${revHtml}</div>` : ""}
+         <div class="gameover-actions">
+           <button type="button" class="btn btn-secondary" data-download>${escapeHtml(t("app:play.download"))}</button>
+           <button type="button" class="btn btn-primary btn-big" data-close-sheet>${escapeHtml(t("app:play.ok"))}</button>
+         </div>`;
+
+    this.sheet(`<div class="gameover-modal">
+      <div class="gameover-hero gameover-${winCls}">
+        <div class="gameover-eyebrow">${escapeHtml(t("app:play.gameOver"))}</div>
+        <h2 class="gameover-headline">${escapeHtml(headline)}</h2>
+        <div class="gameover-verdict">${verdict}${info.reasonText ? ` <span class="play-dim">·</span> <span class="gameover-reason">${escapeHtml(info.reasonText)}</span>` : ""}</div>
+        <div class="gameover-stats">
+          <span class="gameover-stat"><span class="play-dim">${escapeHtml(t("app:play.finalVp"))}</span> <b>${vpVal}</b></span>
+          <span class="gameover-stat"><b>${escapeHtml(t("app:play.finalTurn", { turn: info.turn }))}</b></span>
+        </div>
+      </div>
+      ${decidingHtml}
+      ${footerHtml}
+    </div>`, "gameover");
   }
 
   /** Modal summarizing steps `[from..to]` (1-based): play heading, visual dice, full board upshot,
@@ -1242,6 +1403,7 @@ class PlayApp {
     if (push) this.online?.push();
     this.maybeInvite();
     this.maybeRequestReview();
+    this.maybeOfferGameOver();
   }
 
   private isPointDecision(): boolean {
@@ -2119,6 +2281,7 @@ class PlayApp {
     const over = this.over;
     let html = "";
     if (over) {
+      html += `<button class="btn btn-secondary" data-show-result>${t("app:play.result")}</button>`;
       if (this.online && !this.practice) {
         html += this.reviewsLinksHtml(this.room, this.seat, this.online.reviews, true);
       }
@@ -2390,6 +2553,7 @@ class PlayApp {
       }
       if (el.closest("[data-resign]")) return this.askResign();
       if (el.closest("[data-resign-confirm]")) return void this.resign();
+      if (el.closest("[data-show-result]")) return this.showGameOverModal();
       if (el.closest("[data-undo]")) return this.undo();
       if (el.closest("[data-send]")) return this.send();
       if (el.closest("[data-download]")) return this.download();
@@ -2403,12 +2567,14 @@ class PlayApp {
     });
   }
 
-  private sheet(html: string, kind: "outcome" | "form" | "other" = "other") {
+  private sheet(html: string, kind: "outcome" | "gameover" | "form" | "other" = "other") {
     this.sheetKind = kind;
     if (kind !== "outcome") this.outcomeRange = null;
+    if (kind !== "gameover") this.gameOverRange = null;
     document.getElementById("play-sheet-body")!.innerHTML = html;
     const sheet = document.getElementById("play-sheet")!;
-    sheet.classList.toggle("play-sheet-outcome", kind === "outcome");
+    sheet.classList.toggle("play-sheet-outcome", kind === "outcome" || kind === "gameover");
+    sheet.classList.toggle("play-sheet-gameover", kind === "gameover");
     sheet.classList.remove("hidden");
   }
 
@@ -2417,11 +2583,15 @@ class PlayApp {
       this.noteEditing = false;
       this.flushNoteToRelay();
     }
+    if (this.sheetKind === "gameover" && this.over && this.pending() === 0) {
+      this.markGameOverDismissed();
+    }
     this.sheetKind = null;
     this.outcomeRange = null;
+    this.gameOverRange = null;
     const sheet = document.getElementById("play-sheet")!;
     sheet.classList.add("hidden");
-    sheet.classList.remove("play-sheet-outcome");
+    sheet.classList.remove("play-sheet-outcome", "play-sheet-gameover");
   }
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;

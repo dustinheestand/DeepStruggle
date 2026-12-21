@@ -107,3 +107,36 @@ def test_a_reload_keeps_the_game_and_its_history(browser: Any, static_site: str)
     assert page.evaluate("window.__wb.session.id") == before["id"]
     assert page.errors == []
     context.close()
+
+
+def test_online_resignation_opens_clean_outcome_dialog(browser: Any, static_site: str) -> None:
+    """In workbench online mode, resignation (or terminal game over) opens a clean outcome modal
+    without the AI stats database form, and #btn-game-result reopens it."""
+    page = _open(browser, f"{static_site}/?model=off&view=us")
+    page.evaluate("""() => {
+      const wb = window.__wb;
+      wb.onlineRoom = "wbresignroom00001";
+      wb.onlineSeat = "us-seat";
+      wb.wasOver = false;
+      wb.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: { by: "USSR", at: "now", forfeit: true }, headline: null, reviews: null,
+        push() {},
+      };
+      wb.refresh();
+    }""")
+    page.wait_for_selector("#result-dialog:not(.hidden)")
+    assert "result-online" in (page.get_attribute("#result-dialog", "class") or "").split()
+    outcome = page.inner_text("#result-dialog-outcome")
+    assert "Victory!" in outcome and "US wins" in outcome and "USSR resigned" in outcome, outcome
+    assert not page.locator("#result-form").is_visible()
+    assert page.locator("#result-online-download").is_visible()
+
+    page.click("#result-online-close")
+    page.wait_for_selector("#result-dialog", state="hidden")
+    assert page.evaluate("localStorage.getItem('ts.wb.gameover.wbresignroom00001')") == "1"
+    page.click("#btn-game-result")
+    page.wait_for_selector("#result-dialog:not(.hidden)")
+    assert page.errors == []
+

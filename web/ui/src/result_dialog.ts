@@ -14,6 +14,13 @@ import { endingLabel } from "./i18n/enums";
 
 const PLAYDEK_KEY = "ts.stats.playdek.v1";
 
+export interface OnlineResultInfo {
+  side: "US" | "USSR";
+  resignedBy?: "US" | "USSR";
+  reviewsHtml?: string;
+  onDownload: () => void;
+}
+
 export interface ResultView {
   winner: string;
   margin: number;
@@ -23,6 +30,8 @@ export interface ResultView {
   /** The model's name and how it searched, for the auto-played side ("" if none). */
   model: string;
   submitted: boolean;
+  /** Set for two-player online games: shows a clean outcome banner, reviews and download instead of the AI stats form. */
+  online?: OnlineResultInfo;
 }
 
 function escapeHtml(s: string): string {
@@ -91,6 +100,7 @@ export class ResultDialog {
   constructor(
     private readonly makeSubmission: (playdek: { login: string; rating: number }, note: string) => Promise<Submission>,
     private readonly onSubmitted: () => void,
+    private readonly onClose?: () => void,
   ) {
     document.getElementById("result-dialog-close")?.addEventListener("click", () => this.close());
     document.getElementById("result-skip")?.addEventListener("click", () => this.close());
@@ -114,7 +124,14 @@ export class ResultDialog {
 
   open(v: ResultView): void {
     this.view = v;
+    this.el.classList.toggle("result-online", !!v.online);
     this.render(v);
+
+    if (v.online) {
+      this.el.classList.remove("hidden");
+      document.getElementById("result-online-close")?.focus();
+      return;
+    }
 
     const p = loadPlaydek();
     this.login.value = p.login;
@@ -136,14 +153,46 @@ export class ResultDialog {
   }
 
   close(): void {
+    const wasOpen = this.isOpen;
     this.el.classList.add("hidden");
+    if (wasOpen) this.onClose?.();
   }
 
   /** The result, the facts and the notes: everything but the form. */
   private render(v: ResultView): void {
     const s = v.summary;
     const outcome = document.getElementById("result-dialog-outcome")!;
+    const onlineBox = document.getElementById("result-online-box");
     const verdict = v.winner === "DRAW" ? t("result:draw") : t("result:wins", { side: sideName(v.winner) });
+
+    if (v.online) {
+      const winCls = v.winner === "US" ? "us" : v.winner === "USSR" ? "ussr" : "draw";
+      const headline = v.winner === "DRAW" ? t("result:draw")
+        : v.winner === v.online.side ? t("result:victory") : t("result:defeat");
+      const reasonText = v.online.resignedBy
+        ? t("result:resigned", { side: sideName(v.online.resignedBy) })
+        : v.reason ? endingLabel(v.reason) : "";
+      const vpText = v.margin === 0 ? t("app:play.vpEven")
+        : `<span class="ro-${v.margin > 0 ? "us" : "ussr"}">${Math.abs(v.margin)} ${escapeHtml(sideName(v.margin > 0 ? "US" : "USSR"))}</span>`;
+      outcome.innerHTML = `<div class="ro-hero ro-${winCls}">
+        <div class="ro-headline">${escapeHtml(headline)}</div>
+        <div class="ro-verdict"><span class="ro-${winCls}">${escapeHtml(verdict)}</span>${reasonText ? ` · ${escapeHtml(reasonText)}` : ""}</div>
+        <div class="ro-stats"><span>VP <b>${vpText}</b></span><span><b>${escapeHtml(t("app:play.finalTurn", { turn: v.endTurn }))}</b></span></div>
+      </div>`;
+      if (onlineBox) {
+        onlineBox.classList.remove("hidden");
+        const rev = v.online.reviewsHtml ? `<div class="ro-reviews">${v.online.reviewsHtml}</div>` : "";
+        onlineBox.innerHTML = `${rev}<div class="ro-actions">
+          <button type="button" id="result-online-download" class="btn btn-secondary btn-sm">${escapeHtml(t("page:online.download"))}</button>
+          <button type="button" id="result-online-close" class="btn btn-primary btn-sm">${escapeHtml(t("result:close"))}</button>
+        </div>`;
+        document.getElementById("result-online-download")?.addEventListener("click", () => v.online?.onDownload());
+        document.getElementById("result-online-close")?.addEventListener("click", () => this.close());
+      }
+      return;
+    }
+
+    onlineBox?.classList.add("hidden");
     const you = s.human_side === null ? "" : v.winner === "DRAW" ? "" : v.winner === s.human_side ? t("result:youWon") : t("result:youLost");
     outcome.innerHTML = t("result:outcome", {
       verdict, you, margin: `${v.margin > 0 ? "+" : ""}${v.margin}`, turn: v.endTurn,

@@ -46,7 +46,7 @@ web/ui/
 │   ├── play/                   # the phone page (play.html): main.ts (summaries, decision, take-backs),
 │   │                           # summary.ts (region counts, each play's upshot and notable lines;
 │   │                           # no DOM), region_map.ts (a region's map layout; no DOM), play.css
-│   ├── result_dialog.ts        # Game over: the result, how it was played, submit to the stats database
+│   ├── result_dialog.ts        # Game over: the result, online outcome view, or solo stats submission
 │   ├── build_info.ts           # the commit the page was built from, the stats endpoint
 │   ├── analysis/               # model.ts (ONNX sources + onnxruntime-web), hf_catalog.ts (the
 │   │                           # Hugging Face repo's catalogue, default model and default search, no
@@ -600,11 +600,16 @@ web/ui/
      take-backs counted, not disqualifying) has a Python twin that must agree --
      `tests/web/test_game_stats.py` holds the two to it.
    - **Game over** opens `#result-dialog` once per ending (`offerResult`, from `refresh`), and the
-     *Result* button again: the result, the summary's notes in words, and the offer to add the
-     game with a Playdek login and rating (remembered in localStorage). The submission
-     (`buildSubmission`, record.ts `Submission`) goes to `${TS_STATS_ENDPOINT}/games` -- the
-     Cloudflare Worker in `web/stats_worker/`, keeping it in D1. A build without the endpoint
-     offers *Download record* only. While the dialog is open the keyboard shortcuts are off.
+     *Result* button again: in solo/AI games it shows the result, the summary's notes in words, and
+     the offer to add the game with a Playdek login and rating (remembered in localStorage). The
+     submission (`buildSubmission`, record.ts `Submission`) goes to `${TS_STATS_ENDPOINT}/games` --
+     the Cloudflare Worker in `web/stats_worker/`, keeping it in D1. A build without the endpoint
+     offers *Download record* only. In **online two-player games** (both engine endings and
+     `abandoned.forfeit` resignations), `#result-dialog.result-online` hides the AI stats form and
+     shows a styled outcome banner (`Victory!` / `Defeat` / `Draw`, winner and reason, final VP and
+     turn), review links, and *Download game*; dismissal is kept per room in
+     `ts.wb.gameover.<room>` (with `#btn-game-result` reopening it anytime) and live review updates
+     refresh an open dialog in place. While the dialog is open the keyboard shortcuts are off.
    - **Reloads keep the game.** After every move the record is stored in localStorage
      (`saved_game.ts`). On boot, a `pos=` link whose position the stored game plays to is that
      game, played back from its seed (`replayRecord`) -- id, history and undo intact -- rather
@@ -750,6 +755,20 @@ web/ui/
      Further live batches arriving while the modal is already open extend its step range in place,
      and open form/confirmation sheets (Notifications, Resign, Invite) are never clobbered. A random
      discard counts as a reveal for the take-back rule below.
+   - **Game-over outcome modal (`main.ts showGameOverModal` / `maybeOfferGameOver`)**: whenever a
+     game ends -- by an engine ending (VP track, DEFCON, Europe Control, Wargames, Final Scoring,
+     or held scoring card), a live opponent game-ending move, or resignation (`abandoned.forfeit`)
+     -- a centered modal (`#play-sheet.play-sheet-outcome.play-sheet-gameover`) opens automatically
+     with a side-tinted hero banner (`Victory!` / `Defeat` / `Draw` for online seats, `<Side> wins`
+     / `Draw` in Practice), winner and reason (`endingLabel` or `<Side> resigned`), final VP and
+     turn pills, the deciding final play (`outcomeForSteps`, excluding the redundant `GAME_OVER`
+     entry), and footer actions. If an online game-ending move is still uncommitted (`pending() >
+     0`), the modal offers *Undo* and *Send move ✓* right inside the dialog and updates in place to
+     the committed view (reviews, *Download game*, *OK*) once sent. Live opponent game-ending moves
+     upgrade the Game Over modal with the final play range instead of replacing it with `"<Side>
+     moved"`, and live review updates refresh it in place. Dismissing persists
+     `ts.play.gameover.<room>` so reloads do not nag, while the *Result* button
+     (`[data-show-result]` in `#play-commit`) reopens it anytime.
    - **Take-backs (the owner's rule)**: undo is free until new information is revealed, and the end
      of a move needs confirming. Online, steps stay on the page until sent
      (`OnlineHost.pushable`); *Undo* takes them back. A step that would roll a die or show a card
@@ -948,8 +967,8 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_rollout_spec.py` | `analysis/rollout_spec.ts`: one spelling per search, and the rules it takes are the engine's (`ts.rollout_parse_rule`) on a table of edge cases |
 | `test_i18n.py` | the language catalogs: every translation is of an English id with its parameters and the language's own plural forms, card/country/region names keyed by the rules' ids, every `data-i18n*` key in the two pages English and the markup reading as it |
 | `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`, `CHECK_FLAG` and `MISSILE_ENVY_*`), each in `EFFECT_INFO_MAP` with its words in `effects.json`, valid continent tags, and no non-NATO effect name starting with `"NATO"` |
-| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, multi-player History entries split by player, the die-roll / live-opponent-move / simultaneous-headline outcome modal, prominent pinned notes card + non-clobbered editor sheet, and larger zero-overlap battleground region-map cards with optional `BG` badge setting |
-| `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
+| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, multi-player History entries split by player, the die-roll / live-opponent-move / simultaneous-headline outcome modal, prominent pinned notes card + non-clobbered editor sheet, larger zero-overlap battleground region-map cards with optional `BG` badge setting, and the centered game-over outcome modal (uncommitted Send/Undo, committed/live ending, persisted dismissal, Result reopen, and resignation) |
+| `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; an online resignation opens the clean `.result-online` outcome modal without the AI stats form; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
 
 The TypeScript under test in node (`tests/web/js/*.ts`) is bundled with the esbuild that ships
 with Vite (`tests/web/js_runner.py`).
