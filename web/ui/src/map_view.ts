@@ -5,6 +5,7 @@ import { CARDS_METADATA, MAP_METADATA } from "./metadata";
 import { engineLayout, namesByValue, titleCase } from "./engine/layout";
 import { escapeHtml } from "./html";
 import { cardDescription, cardName, countryName, onLanguageChange, regionName, render, sideName, t } from "./i18n";
+import { getShowBgBadge } from "./ui_prefs";
 
 /** A scoring card's badge and summary: the engine's scoring (RegionScore) with names and colours. */
 export interface RegionScoreAudit {
@@ -108,14 +109,27 @@ function textWidth(text: string, narrow: number, wide: number): number {
 
 const NS = "http://www.w3.org/2000/svg";
 
-/** A country's box on the map, in map units, and its parts. */
-const BOX_W = 38;
-const BOX_H = 22;
-const BAND_H = 7.4;
-const STAB_W = 6.4;
-const NAME_FONT = 4.4;
-const MARKER_W = 12.2;
-const MARKER_H = 12.2;
+/** A country's box on the map, in map units: battlegrounds are larger so they jump out at a glance. */
+const BOX_W = 35;
+const BOX_H = 20;
+const BAND_H = 6.8;
+const STAB_W = 5.8;
+const NAME_FONT = 4.1;
+const MARKER_W = 10.6;
+const MARKER_H = 10.6;
+const MARKER_GAP = 0.7;
+const MARKER_PAD = 1.2;
+
+const BG_BOX_W = 39;
+const BG_BOX_H = 25;
+const BG_BAND_H = 8.4;
+const BG_STAB_W = 6.8;
+const BG_NAME_FONT = 4.6;
+const BG_MARKER_W = 12.6;
+const BG_MARKER_H = 12.6;
+const BG_MARKER_GAP = 0.8;
+const BG_MARKER_PAD = 1.4;
+const BG_PILL_W = 9.4;
 /** More countries than this changing at once is a jump (a new game, a link), not a move. */
 const MAX_FLASHED = 12;
 /** The view's width bounds in map units: 8x in, half out. */
@@ -225,12 +239,13 @@ function markRoll(g: SVGGElement, r: RecentRoll, left: number, top: number) {
  * white, or -- flipped, when that influence controls the country -- white on the side's colour,
  * outlined in white. Empty, it is a faint dashed space with no number.
  */
-function influenceMarker(side: "us" | "ussr", inf: number, x: number, y: number, controls: boolean): SVGGElement {
+function influenceMarker(side: "us" | "ussr", inf: number, x: number, y: number, controls: boolean,
+                         w = MARKER_W, h = MARKER_H): SVGGElement {
   const colour = side === "us" ? "#2563EB" : "#DC2626";
   const ink = side === "us" ? "#1D4ED8" : "#B91C1C";
   const g = svgEl("g", { class: `inf-marker inf-marker-${side}` });
   g.appendChild(svgEl("rect", {
-    class: `inf-box inf-${side}${inf > 0 ? "" : " empty"}`, x, y, width: MARKER_W, height: MARKER_H, rx: 1.4,
+    class: `inf-box inf-${side}${inf > 0 ? "" : " empty"}`, x, y, width: w, height: h, rx: 1.4,
     fill: inf === 0 ? "rgba(148, 163, 184, 0.06)" : controls ? colour : "#F8FAFC",
     stroke: controls ? "#FFFFFF" : inf > 0 ? colour : "rgba(148, 163, 184, 0.35)",
     "stroke-width": controls ? 1.1 : inf > 0 ? 0.9 : 0.5,
@@ -238,8 +253,8 @@ function influenceMarker(side: "us" | "ussr", inf: number, x: number, y: number,
   }));
   if (inf > 0) {
     g.appendChild(svgText(inf.toString(), {
-      class: `inf-num inf-num-${side}`, x: x + MARKER_W / 2, y: y + MARKER_H / 2 + 3.3, "text-anchor": "middle",
-      fill: controls ? "#FFFFFF" : ink, "font-size": inf >= 10 ? 7.6 : 9.2, "font-weight": 900,
+      class: `inf-num inf-num-${side}`, x: x + w / 2, y: y + h / 2 + h * 0.27, "text-anchor": "middle",
+      fill: controls ? "#FFFFFF" : ink, "font-size": inf >= 10 ? +(w * 0.62).toFixed(1) : +(w * 0.75).toFixed(1), "font-weight": 900,
     }));
   }
   return g;
@@ -338,8 +353,8 @@ export class MapView {
     if (!cs.length) return;
     const xs = cs.map(c => c.pos[0]), ys = cs.map(c => c.pos[1]);
     const pad = 34;
-    let x0 = Math.min(...xs) - BOX_W / 2 - pad, x1 = Math.max(...xs) + BOX_W / 2 + pad;
-    let y0 = Math.min(...ys) - BOX_H / 2 - pad, y1 = Math.max(...ys) + BOX_H / 2 + pad;
+    let x0 = Math.min(...xs) - BG_BOX_W / 2 - pad, x1 = Math.max(...xs) + BG_BOX_W / 2 + pad;
+    let y0 = Math.min(...ys) - BG_BOX_H / 2 - pad, y1 = Math.max(...ys) + BG_BOX_H / 2 + pad;
     // The view keeps the map's aspect, so zooming in and out from here does not stretch.
     const w = Math.max(x1 - x0, (y1 - y0) * (1000 / 650)), h = w * (650 / 1000);
     const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
@@ -619,68 +634,128 @@ export class MapView {
     }
 
     const changed = this.influenceChanges(state);
+    const showBgBadge = getShowBgBadge();
     countries.forEach(c => {
       const stateC = state.countries ? state.countries[c.name] : null;
       const usInf = stateC ? stateC.us_influence : 0;
       const ussrInf = stateC ? stateC.ussr_influence : 0;
       const controlledBy = stateC ? stateC.controlled_by : "NONE";
       const isLegal = legalNodes.has(c.id);
+      const isBg = !!c.battleground;
+      const boxW = isBg ? BG_BOX_W : BOX_W;
+      const boxH = isBg ? BG_BOX_H : BOX_H;
+      const bandH = isBg ? BG_BAND_H : BAND_H;
+      const stabW = isBg ? BG_STAB_W : STAB_W;
+      const nameFont = isBg ? BG_NAME_FONT : NAME_FONT;
+      const markerW = isBg ? BG_MARKER_W : MARKER_W;
+      const markerH = isBg ? BG_MARKER_H : MARKER_H;
+      const markerGap = isBg ? BG_MARKER_GAP : MARKER_GAP;
+      const markerPad = isBg ? BG_MARKER_PAD : MARKER_PAD;
       const x = c.pos[0];
       const y = c.pos[1];
-      const left = x - BOX_W / 2;
-      const top = y - BOX_H / 2;
+      const left = x - boxW / 2;
+      const top = y - boxH / 2;
 
       const g = svgEl("g", {
-        class: `svg-country-node${isLegal ? " legal-target" : ""}${c.battleground ? " battleground" : ""}`
+        class: `svg-country-node${isLegal ? " legal-target" : ""}${isBg ? " battleground" : ""}`
           + (changed.has(c.id) ? " inf-changed" : ""),
         "data-id": c.id,
         "data-name": c.name,
         "data-control": controlledBy,
       });
 
+      // Persistent purple battleground halo around the card so battlegrounds stay unmistakably
+      // framed in purple even when US or USSR control fills the card in blue or red.
+      if (isBg) {
+        g.appendChild(svgEl("rect", {
+          class: "bg-outer-frame", x: left - 0.5, y: top - 0.5, width: boxW + 1.0, height: boxH + 1.0, rx: 3.0,
+          fill: "none", stroke: "#C084FC", "stroke-width": 1.35,
+        }));
+      }
+
       // Control is carried by the fill, not only the border: a country that is a legal target has
       // its border overridden by the pulsing highlight (style.css), which is exactly when it
       // matters most who holds it.
       const fill = controlledBy === "US" ? "#1E40AF"
         : controlledBy === "USSR" ? "#991B1B"
-        : c.battleground ? "#1E1B4B" : "#0F172A";
+        : isBg ? "#2E1065" : "#0F172A";
       const border = controlledBy === "US" ? "#3B82F6"
         : controlledBy === "USSR" ? "#EF4444"
-        : c.battleground ? "#A855F7" : "#475569";
+        : isBg ? "#A855F7" : "#475569";
       g.appendChild(svgEl("rect", {
-        class: "country-card-bg", x: left, y: top, width: BOX_W, height: BOX_H, rx: 2.5,
-        fill, stroke: border, "stroke-width": controlledBy !== "NONE" ? 2.2 : c.battleground ? 1.6 : 1.0,
+        class: "country-card-bg", x: left, y: top, width: boxW, height: boxH, rx: 2.5,
+        fill, stroke: border, "stroke-width": controlledBy !== "NONE" ? 2.1 : isBg ? 1.8 : 1.0,
       }));
 
-      // The name band, in the region's colour, as the board colours its regions.
-      const r = 2.2, bl = left + 0.6, br = left + BOX_W - 0.6, bt = top + 0.6, bb = top + BAND_H;
+      // The name band: region colour on non-battlegrounds; rich battleground purple (with a left
+      // region-colour accent stripe) on battlegrounds, echoing the Deluxe board's purple banners.
+      const regBand = regionStyle(c.region, c.subregions).band;
+      const r = 2.2, bl = left + 0.6, br = left + boxW - 0.6, bt = top + 0.6, bb = top + bandH;
       g.appendChild(svgEl("path", {
         class: "country-band",
         d: `M ${bl} ${bb} V ${bt + r} Q ${bl} ${bt} ${bl + r} ${bt} H ${br - r} Q ${br} ${bt} ${br} ${bt + r} V ${bb} Z`,
-        fill: regionStyle(c.region, c.subregions).band,
+        fill: isBg ? "#5B21B6" : regBand,
       }));
+      if (isBg) {
+        g.appendChild(svgEl("path", {
+          class: "country-region-stripe",
+          d: `M ${bl} ${bb} V ${bt + r} Q ${bl} ${bt} ${bl + r} ${bt} H ${bl + 2.5} V ${bb} Z`,
+          fill: regBand,
+        }));
+        g.appendChild(svgEl("line", {
+          class: "bg-band-divider", x1: bl, y1: bb, x2: br, y2: bb, stroke: "#C084FC", "stroke-width": 0.6,
+        }));
+      }
 
-      // Stability, at the band's right end: solid purple on a battleground.
-      const stabX = left + BOX_W - STAB_W - 1.2;
+      // Stability, at the band's right end: solid purple with bright rim on a battleground.
+      const stabX = left + boxW - stabW - 1.2;
       const stabY = top + 1.2;
       g.appendChild(svgEl("rect", {
-        class: "country-stability", x: stabX, y: stabY, width: STAB_W, height: BAND_H - 1.8, rx: 1.0,
-        fill: c.battleground ? "#7C3AED" : "#E2E8F0",
-        stroke: c.battleground ? "#DDD6FE" : "none", "stroke-width": 0.5,
+        class: "country-stability", x: stabX, y: stabY, width: stabW, height: bandH - 1.8, rx: 1.0,
+        fill: isBg ? "#7C3AED" : "#E2E8F0",
+        stroke: isBg ? "#F3E8FF" : "none", "stroke-width": isBg ? 0.7 : 0,
       }));
       g.appendChild(svgText(c.stability.toString(), {
-        x: stabX + STAB_W / 2, y: stabY + (BAND_H - 1.8) / 2 + 1.75, "text-anchor": "middle",
-        fill: c.battleground ? "#FFFFFF" : "#0F172A", "font-size": 5.0, "font-weight": 900,
+        x: stabX + stabW / 2, y: stabY + (bandH - 1.8) / 2 + (isBg ? 1.9 : 1.65), "text-anchor": "middle",
+        fill: isBg ? "#FFFFFF" : "#0F172A", "font-size": isBg ? 5.4 : 4.6, "font-weight": 900,
       }));
+
+      // Battleground marker: a gold ★ beside the name by default, or an explicit purple ★BG pill
+      // beside the stability box when the per-device BG badge preference is enabled.
+      let nameX = left + 1.6;
+      let nameRight = stabX - 0.8;
+      if (isBg && showBgBadge) {
+        const pillX = stabX - BG_PILL_W - 0.8;
+        const pillH = bandH - 2.0;
+        const pillY = top + 1.3;
+        const pill = svgEl("g", { class: "svg-bg-pill" });
+        pill.appendChild(svgEl("rect", {
+          x: pillX, y: pillY, width: BG_PILL_W, height: pillH, rx: 1.1,
+          fill: "#9333EA", stroke: "#F3E8FF", "stroke-width": 0.55,
+        }));
+        pill.appendChild(svgText("★BG", {
+          x: pillX + BG_PILL_W / 2, y: pillY + pillH / 2 + 1.45, "text-anchor": "middle",
+          fill: "#FFFFFF", "font-size": 4.0, "font-weight": 900,
+        }));
+        g.appendChild(pill);
+        nameX = left + 3.6;
+        nameRight = pillX - 0.6;
+      } else if (isBg) {
+        g.appendChild(svgText("★", {
+          class: "svg-bg-star", x: left + 3.4, y: top + bandH / 2 + 1.85,
+          fill: "#FDE047", "font-size": 4.9, "font-weight": 900,
+        }));
+        nameX = left + 8.1;
+      }
 
       // The name, squeezed rather than cut when it is long.
       const label = countryName(c.id, SHORT_NAMES[c.name] ?? c.name);
-      const room = stabX - (left + 1.6) - 0.8;
+      const room = Math.max(8, nameRight - nameX);
       const name = svgText(label, {
-        class: "country-name", x: left + 1.6, y: top + BAND_H / 2 + 1.75,
-        fill: "#FFFFFF", "font-size": NAME_FONT, "font-weight": 800,
+        class: "country-name", x: nameX, y: top + bandH / 2 + (isBg ? 1.85 : 1.55),
+        fill: "#FFFFFF", "font-size": nameFont, "font-weight": 800,
       });
-      if (textWidth(label, NAME_FONT * 0.56, NAME_FONT) > room) {
+      if (textWidth(label, nameFont * 0.56, nameFont) > room) {
         name.setAttribute("textLength", room.toString());
         name.setAttribute("lengthAdjust", "spacingAndGlyphs");
       }
@@ -688,14 +763,14 @@ export class MapView {
 
       // Influence: US left, USSR right, as on the board. A marker that controls the country is
       // flipped -- white on its colour -- and an empty space shows no number at all.
-      const markerY = top + BAND_H + (BOX_H - BAND_H - MARKER_H) / 2;
-      const usX = left + 1.4;
-      const ussrX = usX + MARKER_W + 0.9;
-      g.appendChild(influenceMarker("us", usInf, usX, markerY, controlledBy === "US"));
-      g.appendChild(influenceMarker("ussr", ussrInf, ussrX, markerY, controlledBy === "USSR"));
+      const markerY = top + bandH + (boxH - bandH - markerH) / 2;
+      const usX = left + markerPad;
+      const ussrX = usX + markerW + markerGap;
+      g.appendChild(influenceMarker("us", usInf, usX, markerY, controlledBy === "US", markerW, markerH));
+      g.appendChild(influenceMarker("ussr", ussrInf, ussrX, markerY, controlledBy === "USSR", markerW, markerH));
 
       const lc = lastTurn.get(c.id);
-      if (lc) this.markLastTurn(g, lc, x, y, ussrX, usX);
+      if (lc) this.markLastTurn(g, lc, x, y, ussrX, usX, boxW, boxH, markerW);
       const roll = rolledIn.get(c.id);
       if (roll) markRoll(g, roll, left, top);
 
@@ -735,16 +810,17 @@ export class MapView {
    * Mark a country the other side's latest turn touched: a dashed ring around it and the signed
    * change under each influence marker (the hover card says it in words).
    */
-  private markLastTurn(g: SVGGElement, lc: LastTurnCountry, x: number, y: number, ussrX: number, usX: number) {
+  private markLastTurn(g: SVGGElement, lc: LastTurnCountry, x: number, y: number, ussrX: number, usX: number,
+                       boxW: number, boxH: number, markerW: number) {
     g.classList.add("last-turn");
     g.insertBefore(svgEl("rect", {
-      class: "last-turn-ring", x: x - BOX_W / 2 - 1.6, y: y - BOX_H / 2 - 1.6,
-      width: BOX_W + 3.2, height: BOX_H + 3.2, rx: 3.5,
+      class: "last-turn-ring", x: x - boxW / 2 - 1.6, y: y - boxH / 2 - 1.6,
+      width: boxW + 3.2, height: boxH + 3.2, rx: 3.5,
     }), g.firstChild);
     const chip = (delta: number, boxX: number, side: "us" | "ussr") => {
       if (!delta) return;
       g.appendChild(svgText(delta > 0 ? `+${delta}` : `\u2212${-delta}`, {
-        class: `last-turn-delta ${side}`, x: boxX + MARKER_W / 2, y: y + BOX_H / 2 + 5.4, "text-anchor": "middle",
+        class: `last-turn-delta ${side}`, x: boxX + markerW / 2, y: y + boxH / 2 + 5.4, "text-anchor": "middle",
       }));
     };
     chip(lc.ussr, ussrX, "ussr");

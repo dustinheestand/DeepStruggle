@@ -161,6 +161,7 @@
           <button id="btn-zoom-in" class="btn-icon" title="Zoom In" data-i18n-title="page:map.zoomIn">+</button>
           <button id="btn-zoom-out" class="btn-icon" title="Zoom Out" data-i18n-title="page:map.zoomOut">−</button>
           <button id="btn-zoom-reset" class="btn-icon" title="Reset View" data-i18n-title="page:map.resetView">⟲</button>
+          <button id="btn-bg-labels" class="btn-icon btn-bg-toggle" title="Toggle explicit BG labels on battleground countries" data-i18n-title="page:map.bgBadgeTitle" aria-pressed="false">BG</button>
           <div class="map-legend-toggle" id="map-legend"></div>
         </div>
         <!-- Frame one region (map_view.ts zoomToRegion), like the region buttons of the app. -->
@@ -192,6 +193,21 @@
           </div>
           <div class="decision-body" id="decision-body">
             <!-- Rendered by action_hud.ts -->
+          </div>
+        </div>
+
+        <!-- Section 1n: Prominent Private Notes Panel (synced per seat online, saved locally otherwise). -->
+        <div class="panel notes-panel" id="notes-panel">
+          <div class="panel-header notes-panel-header">
+            <h3 class="notes-panel-title">📝 <span data-i18n="page:panels.notes">NOTES</span></h3>
+            <div class="notes-panel-controls">
+              <span id="notes-sync-status" class="notes-sync-status"></span>
+              <button id="btn-notes-clear" class="btn btn-secondary btn-xs" title="Clear notes" data-i18n="page:notes.clear" data-i18n-title="page:notes.clearTitle" disabled>Clear</button>
+              <button id="btn-notes-toggle" class="btn-icon btn-xs" title="Collapse or expand notes" data-i18n-title="page:notes.collapseTitle" aria-expanded="true">▾</button>
+            </div>
+          </div>
+          <div class="notes-panel-body" id="notes-panel-body">
+            <textarea id="notes-textarea" class="notes-textarea" rows="4" maxlength="4000" placeholder="Track opponent's hand, scoring cards, headlines, plans…" data-i18n-placeholder="page:notes.placeholder"></textarea>
           </div>
         </div>
 

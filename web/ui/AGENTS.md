@@ -37,10 +37,12 @@ web/ui/
 │   │                           # record.ts (a game for the stats database: log, tags, summary),
 │   │                           # sha256.ts (SHA-256: crypto.subtle, else the page's own),
 │   │                           # saved_game.ts (the game kept in the browser, for a reload),
+│   │                           # notes.ts (private per-seat/per-game notes cache & relay reconciliation),
 │   │                           # seats.ts (the rule bits a side plays: live and played back),
 │   │                           # resume.ts (a reload's playback: models' bits, person rules),
 │   │                           # online.ts / online_protocol.ts / online_session.ts (a game
 │   │                           # against a friend through the play relay, web/play_worker/)
+│   ├── ui_prefs.ts             # per-device UI preferences shared by index.html and play.html (ts.ui.bgBadge)
 │   ├── play/                   # the phone page (play.html): main.ts (summaries, decision, take-backs),
 │   │                           # summary.ts (region counts, each play's upshot and notable lines;
 │   │                           # no DOM), region_map.ts (a region's map layout; no DOM), play.css
@@ -105,12 +107,17 @@ web/ui/
 ## 3. Key Frontend Features & Capabilities
 
 1. **Interactive SVG Deluxe Map (`map_view.ts`)**:
-   - Each country is a 38x22 box: a band in its region's colour (`REGION_STYLE`; Southeast Asia
-     from `subregions`) with the name and the stability (purple for a battleground), over two
-     **influence markers as on the physical board**: US left, USSR right; a number in the side's
-     colour on white, *flipped* (white on the side's colour, `rect.inf-box` stroked white) when
-     that influence controls the country; an empty space is a faint dashed outline with no
-     number (`influenceMarker`). Long names are shortened (`SHORT_NAMES`) or squeezed.
+   - Each country is a box (`35x20` for non-battlegrounds, larger `39x25` for battlegrounds): a band
+     in its region's colour (`REGION_STYLE`; Southeast Asia from `subregions`) on non-battlegrounds,
+     or a battleground-purple band with a left region-colour stripe, gold `★`, persistent purple
+     outer frame (`rect.bg-outer-frame`, visible even when US/USSR controlled) and purple stability
+     box on battlegrounds, over two **influence markers as on the physical board**: US left, USSR
+     right; a number in the side's colour on white, *flipped* (white on the side's colour,
+     `rect.inf-box` stroked white) when that influence controls the country; an empty space is a
+     faint dashed outline with no number (`influenceMarker`). Long names are shortened (`SHORT_NAMES`)
+     or squeezed. An optional per-device **BG** toggle (`#btn-bg-labels`, `ui_prefs.ts`
+     `ts.ui.bgBadge`, off by default, shared with `play.html`) adds an explicit purple `★BG` pill on
+     every battleground (and `BG` pills in HUD target lists).
    - **Control is the card's fill**: blue for a US-controlled country, red for a USSR one, the
      controller's influence box outlined in white (`data-control` on the node). Not the border
      alone, because a legal target's border is replaced by the pulsing highlight.
@@ -195,9 +202,11 @@ web/ui/
      the search radios apply depends on the dialog (*How the model plays a side* below).
    - `.main-content` is a three-column grid: `#cards-sidebar` (the hands panel -- USSR / US /
      Piles / All tabs, the switch unchanged) the full height of the board on the left, the map in
-     the middle, and the right rail with the Decision HUD, model analysis / replay readout and
-     active effects. Below 1280px the side columns narrow; below 960px it becomes one scrolling
-     column: map, HUD rail, cards.
+     the middle, and the right rail with the Decision HUD, a prominent private **Notes** panel
+     (`#notes-panel`, `game/notes.ts` -- synced privately per seat via the play relay in online games
+     and stored per game id in `localStorage` otherwise, with inline editing, collapse and Clear),
+     model analysis / replay readout and active effects. Below 1280px the side columns narrow; below
+     960px it becomes one scrolling column: map, HUD rail, cards.
    - **Phones (720px and narrower)**: the whole page scrolls, nothing is wider than the screen.
      The bars wrap, the map is `clamp(380px, 65vw + 150px, 72svh)` tall with the zoom buttons in
      a row at its top left and the region buttons along its bottom, the action log and replay bar
@@ -664,7 +673,12 @@ web/ui/
      shows no round), DEFCON, VP, Mil Ops, Space Race, China Card; the connection
      and whose move it is (including simultaneous headline readiness and your committed headline;
      the tab title too; a vibration on Android when it becomes yours).
-   - **Board**: a tile per region -- each side's `battlegrounds-countries` controlled, as the
+   - **Board**: a prominent pinned **Notes** card (`.notes-card`, `game/notes.ts`) sits at the top
+     of the Board (plus a `📝` shortcut button in the tab bar, lit when non-empty): one tap opens the
+     notes sheet (`sheetKind: "form"`, never clobbered by live opponent moves), privately synced per
+     seat across devices via the play relay (with `localStorage` offline cache and dirty-push on
+     reconnect; local-only in Practice). Below it, a tile per region -- each side's
+     `battlegrounds-countries` controlled, as the
      engine's scoring counts them (`regionScores`), US blue / USSR red; the standings, the net if
      scored now, where its scoring card is as you may know it (`cardWhere`), the open decision's
      targets there, ● where the other side's last turn changed something (`lastTurnOf`). Above
@@ -801,7 +815,11 @@ web/ui/
      pushed apart, mostly downwards, until none overlap; then a card a neighbour line would pass
      behind is nudged off it and the cards pushed apart again, and a line still blocked is drawn as a
      curve around the card (`routeLink`: Europe's UK-France round Benelux, East Germany-Austria round
-     West Germany). Battlegrounds are purple cards on the map and in the grid. Lines join neighbours in the region; a tag
+     West Germany). Battlegrounds are physically larger purple framed cards (`58x42` vs `48x33` on
+     the map, larger type/influence boxes in the grid) with a gold `★` and purple stability badge;
+     an optional per-device **Show BG badges** setting (`ts.ui.bgBadge`, toggled from the start
+     screen's *Display* section or the `BG` button beside *Grid / Map*, off by default) adds an
+     explicit purple `★ BG` / `BG` pill (visually distinct from Bulgaria's plain `BG` code). Lines join neighbours in the region; a tag
      under a card names its neighbours abroad (`→ALG`); each superpower is a pill placed where its
      dashed lines to the countries beside it are shortest without crossing a card or sitting on a
      neighbour line (Europe's USSR between FI, PL and RO). Southeast Asia is tinted, its counts on a
@@ -914,7 +932,7 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_wasm_engine.py` | the WebAssembly engine is the native one: 200 whole games, and display JSON / save JSON / observations / masks at every step of games driven by clicks |
 | `test_e2e_action_log.py` | in Chromium: the turn's last realignment keeps its dice and the turn's end is its own entry; a click that rolls twice (a realignment with the opponent's war card) logs both dice; the card Aldrich Ames has the US discard in the headline is a discard, not a headline; Five Year Plan's and Terrorism's random discards are their own lines, with whether Five Year Plan's event fires; Missile Envy's exchange says the card taken and how it resolves; Chernobyl's options are region names in the HUD and the log |
 | `test_describe_golden.py` | the TypeScript action log, rendered in English, writes what the Python session wrote (1,529 steps); after an engine change refuses a recorded action, re-record with `fixtures/make_describe_golden.py` |
-| `test_e2e_board_display.py` | in Chromium: this turn's effects on top of the map (not permanent ones, not Space Race attempts), control as the country's fill (a highlighted target included), an empty influence space blank with the US marker left and the controlling one flipped, the hover card's control arithmetic and neighbour highlight, and the roll tray and the rolled country's die (no roll from an earlier turn; a Space Race roll marks no country), a redraw putting a tapped country's card away, a drag whose release was outside the window ending, the space perks named as their boxes |
+| `test_e2e_board_display.py` | in Chromium: this turn's effects on top of the map (not permanent ones, not Space Race attempts), control as the country's fill (a highlighted target included), larger purple-framed battlegrounds with `★` and optional `#btn-bg-labels` `★BG` pill, prominent `#notes-panel` below `#decision-panel`, an empty influence space blank with the US marker left and the controlling one flipped, the hover card's control arithmetic and neighbour highlight, and the roll tray and the rolled country's die (no roll from an earlier turn; a Space Race roll marks no country), a redraw putting a tapped country's card away, a drag whose release was outside the window ending, the space perks named as their boxes |
 | `test_e2e_mobile.py` | in Chromium at 390px with touch: one column with the map first and nothing wider than the screen, the region buttons clear of the zoom buttons and framing their region, a tap showing a non-target country's card and a tap on open map closing it, a badge opening the region's scoring summary with the right rows, and the space pills' next Ops and roll |
 | `test_position_tokens.py` | a `pos=` token means the same position to the page and to Python's zlib |
 | `test_local_server.py` | the local server lists and exports checkpoints, serves replays, and nothing outside its trees |
@@ -930,7 +948,7 @@ PYTHONPATH=.:build/release .venv/bin/python -m pytest -q tests/web
 | `test_rollout_spec.py` | `analysis/rollout_spec.ts`: one spelling per search, and the rules it takes are the engine's (`ts.rollout_parse_rule`) on a table of edge cases |
 | `test_i18n.py` | the language catalogs: every translation is of an English id with its parameters and the language's own plural forms, card/country/region names keyed by the rules' ids, every `data-i18n*` key in the two pages English and the markup reading as it |
 | `test_effects_panel.py` | the "in effect" panel covers every effect flag the display state exports (`bindings/state_json.cpp`, `CHECK_FLAG` and `MISSILE_ENVY_*`), each in `EFFECT_INFO_MAP` with its words in `effects.json`, valid continent tags, and no non-NATO effect name starting with `"NATO"` |
-| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, multi-player History entries split by player, and the die-roll / live-opponent-move / simultaneous-headline outcome modal |
+| `test_e2e_play_page.py` | in Chromium on `play.html` at mobile viewports: regional effect chips inside their continent tiles and region headers (including dynamic Chernobyl and multi-region Shuttle Diplomacy / Death Squads), global chips below the tiles, Willy Brandt deduplication and spent-prerequisite hiding, chip tap opening the sheet without opening the region, Turn 10 Headline 9-card hand fitting without clipping, the scroll cue on short viewports, removed SEA scoring hidden, Android standalone nav-bar clearance, multi-player History entries split by player, the die-roll / live-opponent-move / simultaneous-headline outcome modal, prominent pinned notes card + non-clobbered editor sheet, and larger zero-overlap battleground region-map cards with optional `BG` badge setting |
 | `test_e2e_game_stats.py` | in Chromium: a finished game opens the result dialog once with its notes (download only without an endpoint), Escape closes it without a take-back, the Result button reopens it; a forced die goes back to Auto once it has rolled; a reload plays the stored game back (same id, steps and undo) |
 
 The TypeScript under test in node (`tests/web/js/*.ts`) is bundled with the esbuild that ships

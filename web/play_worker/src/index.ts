@@ -31,9 +31,9 @@ import {
 } from "../../ui/src/game/online_protocol";
 import {
   DiscordTarget, MAX_INDEX_ENTRIES, NtfyTarget, RoomData, RoomIndexEntry, addPushTarget, applyHeadline, applyMove,
-  handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf, recordReviewUpload,
-  removePushTarget, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, setDiscordTarget,
-  setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
+  applyNote, handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf,
+  recordReviewUpload, removePushTarget, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify,
+  seatOf, setDiscordTarget, setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "./room";
 import {
   DEFAULT_NTFY_ORIGIN, isNtfyTopic, isPushEndpoint, isSubscription, normalizeDiscordWebhook, sendDiscord, sendNtfy, sendPush,
@@ -826,6 +826,14 @@ export class Room extends DurableObject<Env> {
       const p = d.pendingNotify;
       if (p && p.stage === "probe" && p.side === a.side) {
         await this.finishProbe(d, ws, a.side, p.id, true);
+      }
+      return;
+    }
+    if (msg.t === "note") {
+      const note = applyNote(d, msg.text, a.side, Date.now());
+      await this.save();
+      for (const s of this.sockets()) {
+        if (s.a.side === a.side) this.send(s.ws, { t: "note", note });
       }
       return;
     }

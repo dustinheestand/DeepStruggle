@@ -38,7 +38,9 @@ import { SEATS, sideRules } from "./game/seats";
 import { ResultDialog } from "./result_dialog";
 import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
 import { OnlineGame, createRoomAsking, requestReview, reviewUrl, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
-import { Seat, otherSeat } from "./game/online_protocol";
+import { MAX_PLAYER_NOTE, Seat, SeatNote, otherSeat } from "./game/online_protocol";
+import { loadLocalNote, localNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "./game/notes";
+import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "./ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -141,8 +143,14 @@ export class TSApp {
   private invitedOnce = false;
   /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
   private reviewRequested = false;
+  /** Private game notes (synced per seat via the relay online, stored per game id locally). */
+  private noteText = "";
+  private noteDirty = false;
+  private noteSendTimer: number | null = null;
+  private notesCollapsed = false;
 
   constructor() {
+    initUiPrefs();
     this.parseQueryParams();
 
     const tracksContainer = document.getElementById("global-tracks")!;
@@ -200,6 +208,8 @@ export class TSApp {
       this.renderModelModeLabels();
     };
     this.setupSearchChoice();
+    this.setupNotesPanel();
+    this.setupBgBadgeToggle();
     this.setupGlobalControls();
     this.setupBottomResizer();
     this.setupFileDrop();
@@ -212,6 +222,7 @@ export class TSApp {
       this.renderSearchTexts();
       this.renderModelModeLabels();
       this.renderModeNote();
+      this.renderNotesUi();
       this.renderState();
       this.renderOnlineBar();
       if (this.isReplayMode) this.renderTrace();
@@ -258,6 +269,7 @@ export class TSApp {
       }
     }
     this.checkEngineFreshness();
+    this.loadCachedNote();
     this.refresh();
     // A replay that arrived before the engine was shown without its log, its decision panel and its
     // region scores, which need the engine; refresh() leaves a replay alone.
@@ -578,6 +590,7 @@ export class TSApp {
     if (!this.session) return;
     if (mode !== this.view) this.setView(mode, false);
     this.session.newGame(Math.floor(Math.random() * 1_000_000));
+    this.loadCachedNote();
     if (this.isReplayMode) this.setReplayMode(false);
     renderTracePanel([], 0);
     this.refresh();
@@ -1558,6 +1571,7 @@ export class TSApp {
       steps: () => sessionSteps(session),
       start: (seed, side, roomEngine) => {
         startOnlineGame(session, seed);
+        this.loadCachedNote(side);
         this.setView(side, false);
         if (roomEngine && roomEngine !== engine.fingerprint) {
           window.alert(t("app:online.otherEngine", { room: roomEngine.slice(0, 8), page: engine.fingerprint.slice(0, 8) }));
@@ -1567,9 +1581,11 @@ export class TSApp {
         this.noteSettings();
         return applyWireSteps(session, steps);
       },
+      noteChanged: (note, fromSync) => this.onRemoteNote(note, fromSync),
       changed: () => {
         if (this.online?.seed === null) this.renderOnlineBar();
         else this.refresh();
+        this.renderNotesUi();
         this.maybeInvite();
       },
       // The side to move once the steps are in: the relay notifies that player's phone.
@@ -1593,11 +1609,15 @@ export class TSApp {
       const visible = document.visibilityState === "visible";
       this.online?.setVisible(visible);
       if (visible) this.online?.wake(true);
+      else this.flushNoteToRelay();
     };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     window.addEventListener("pageshow", (e) => { if (e.persisted) wake(); });
-    window.addEventListener("pagehide", () => this.online?.setVisible(false));
+    window.addEventListener("pagehide", () => {
+      this.flushNoteToRelay();
+      this.online?.setVisible(false);
+    });
   }
 
   /** The page title before an online game marked it with whose move it is. */
@@ -1771,6 +1791,136 @@ export class TSApp {
         document.execCommand("copy");
       }
       if (copy) copy.textContent = t("app:online.copied");
+    });
+  }
+
+  // ---- Private game notes & battleground badge toggle -------------------------------------------
+
+  private noteStorageKey(sideOverride?: Seat): string | null {
+    if (this.onlineRoom) {
+      const side = sideOverride ?? this.online?.side ?? null;
+      return side ? roomNoteKey(this.onlineRoom, side) : null;
+    }
+    return this.session ? localNoteKey(this.session.id) : null;
+  }
+
+  private loadCachedNote(sideOverride?: Seat) {
+    const key = this.noteStorageKey(sideOverride);
+    const saved = key ? loadLocalNote(key) : null;
+    this.noteText = saved?.text ?? "";
+    this.noteDirty = !!saved?.dirty;
+    this.renderNotesUi(true);
+  }
+
+  private onRemoteNote(remote: SeatNote | null, fromSync: boolean) {
+    const key = this.noteStorageKey();
+    if (!key) return;
+    const prev = this.noteText;
+    const r = reconcileRemoteNote(key, remote, fromSync);
+    this.noteText = r.text;
+    this.noteDirty = r.dirty;
+    if (r.pushToRelay) this.online?.sendNote(r.text);
+    const textarea = document.getElementById("notes-textarea") as HTMLTextAreaElement | null;
+    const syncTextarea = !this.noteDirty && (!textarea || document.activeElement !== textarea || textarea.value === prev);
+    this.renderNotesUi(syncTextarea);
+  }
+
+  private editNoteLocally(text: string) {
+    const clean = text.slice(0, MAX_PLAYER_NOTE);
+    this.noteText = clean;
+    const key = this.noteStorageKey();
+    const isOnline = !!this.online;
+    this.noteDirty = isOnline;
+    if (key) saveLocalNote(key, clean, isOnline);
+    this.renderNotesUi(false);
+    if (isOnline) {
+      if (this.noteSendTimer !== null) window.clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = window.setTimeout(() => this.flushNoteToRelay(), 400);
+    }
+  }
+
+  private flushNoteToRelay() {
+    if (this.noteSendTimer !== null) {
+      window.clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = null;
+    }
+    if (this.online && this.noteDirty) {
+      this.online.sendNote(this.noteText);
+    }
+  }
+
+  private renderNotesUi(syncTextarea = false) {
+    const panel = document.getElementById("notes-panel");
+    const textarea = document.getElementById("notes-textarea") as HTMLTextAreaElement | null;
+    const status = document.getElementById("notes-sync-status");
+    const clearBtn = document.getElementById("btn-notes-clear") as HTMLButtonElement | null;
+    const toggleBtn = document.getElementById("btn-notes-toggle");
+    const body = document.getElementById("notes-panel-body");
+    const hasNotes = this.noteText.trim().length > 0;
+    panel?.classList.toggle("has-notes", hasNotes);
+    panel?.classList.toggle("collapsed", this.notesCollapsed);
+    body?.classList.toggle("hidden", this.notesCollapsed);
+    if (toggleBtn) {
+      toggleBtn.textContent = this.notesCollapsed ? "▸" : "▾";
+      toggleBtn.setAttribute("aria-expanded", String(!this.notesCollapsed));
+    }
+    if (textarea && syncTextarea && textarea.value !== this.noteText) {
+      textarea.value = this.noteText;
+    }
+    if (clearBtn) clearBtn.disabled = this.noteText.length === 0;
+    if (status) {
+      if (this.online) {
+        status.textContent = this.noteDirty
+          ? (this.online.status === "online" ? t("app:notes.statusSyncing") : t("app:notes.statusOffline"))
+          : t("app:notes.statusSynced");
+      } else {
+        status.textContent = hasNotes ? t("app:notes.statusLocal") : "";
+      }
+    }
+  }
+
+  private setupNotesPanel() {
+    const textarea = document.getElementById("notes-textarea") as HTMLTextAreaElement | null;
+    textarea?.addEventListener("input", () => this.editNoteLocally(textarea.value));
+    textarea?.addEventListener("blur", () => this.flushNoteToRelay());
+    textarea?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        textarea.blur();
+      }
+    });
+    document.getElementById("btn-notes-clear")?.addEventListener("click", () => {
+      if (textarea) textarea.value = "";
+      this.editNoteLocally("");
+      this.flushNoteToRelay();
+      textarea?.focus();
+    });
+    document.getElementById("btn-notes-toggle")?.addEventListener("click", () => {
+      this.notesCollapsed = !this.notesCollapsed;
+      this.renderNotesUi(false);
+    });
+    this.renderNotesUi(true);
+  }
+
+  private syncBgBadgeButton() {
+    const btn = document.getElementById("btn-bg-labels");
+    if (!btn) return;
+    const on = getShowBgBadge();
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+
+  private setupBgBadgeToggle() {
+    this.syncBgBadgeButton();
+    document.getElementById("btn-bg-labels")?.addEventListener("click", () => {
+      setShowBgBadge(!getShowBgBadge());
+    });
+    onShowBgBadgeChange(() => {
+      this.syncBgBadgeButton();
+      if (this.shown) {
+        this.mapView.render(this.shown);
+        this.redecorate();
+      }
     });
   }
 

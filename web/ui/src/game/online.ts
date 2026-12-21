@@ -12,8 +12,9 @@
  */
 import {
   AbandonRequest, Abandoned, ClientMessage, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest,
-  HeadlineStatus, MAX_BATCH, NextToMove, NtfyRequest, Presence, PushKeyResponse, PushTestRequest, PushTestResponse,
-  ReviewMeta, RoomSnapshot, Seat, ServerMessage, SubscribeRequest, UnsubscribeRequest, WireStep, sameSteps,
+  HeadlineStatus, MAX_BATCH, MAX_PLAYER_NOTE, NextToMove, NtfyRequest, Presence, PushKeyResponse, PushTestRequest,
+  PushTestResponse, ReviewMeta, RoomSnapshot, Seat, SeatNote, ServerMessage, SubscribeRequest, UnsubscribeRequest,
+  WireStep, sameSteps,
 } from "./online_protocol";
 
 export interface Link {
@@ -62,6 +63,8 @@ export interface OnlineHost {
   activity?(by: Seat): void;
   /** Whether this page is currently open and focused in front of its player (live notification check). */
   inFront?(): boolean;
+  /** This seat's private scratchpad note arrived from the relay (`fromSync` on connect/reconnect). */
+  noteChanged?(note: SeatNote | null, fromSync: boolean): void;
 }
 
 export type OnlineStatus = "connecting" | "online" | "offline" | "desync";
@@ -96,6 +99,10 @@ export class OnlineGame {
   abandoned: Abandoned | null = null;
   /** Post-game AI reviews stored on the relay (or currently generating). */
   reviews: ReviewMeta | null = null;
+  /** This seat's private scratchpad note as last received from the relay. */
+  note: SeatNote | null = null;
+  /** Locally edited note text waiting for relay ack (re-sent on reconnect if edited offline). */
+  private pendingNote: string | null = null;
   /** Pending simultaneous headline at the current step count, if either seat has committed. */
   headline: HeadlineStatus | null = null;
   /** Simultaneous headline committed locally (including while offline), waiting for relay ack. */
@@ -178,6 +185,18 @@ export class OnlineGame {
     }
     const { at, step, next } = this.queuedHeadline;
     this.link.send({ t: "headline", at, step, rewinds: this.rewinds, ...(next ? { next } : {}) });
+  }
+
+  /** Save this seat's private scratchpad note on the relay (queued until reconnect if offline). */
+  sendNote(text: string): void {
+    const clean = text.slice(0, MAX_PLAYER_NOTE);
+    this.pendingNote = clean;
+    this.pushNote();
+  }
+
+  private pushNote(): void {
+    if (!this.connected || !this.link || this.pendingNote === null) return;
+    this.link.send({ t: "note", text: this.pendingNote });
   }
 
   /** The page came in front of its player, or went behind something. */
@@ -286,6 +305,19 @@ export class OnlineGame {
       this.host.changed();
       return;
     }
+    if (m.t === "note") {
+      this.note = m.note;
+      if (this.pendingNote !== null) {
+        if (this.pendingNote === m.note.text) {
+          this.pendingNote = null;
+        } else {
+          // A newer local edit is still in flight: ignore the stale echo.
+          return;
+        }
+      }
+      this.host.noteChanged?.(this.note, false);
+      return;
+    }
     if (m.t === "error") {
       console.warn("play relay:", m.why);
       return;
@@ -297,6 +329,7 @@ export class OnlineGame {
       this.setPresence(m.online, m.seen);
       this.abandoned = m.abandoned ?? null;
       this.reviews = m.reviews ?? null;
+      this.note = m.note ?? null;
       if (!this.visible) this.link?.send({ t: "visible", visible: false });
       if (this.seed !== m.seed || this.side !== m.side) {
         this.seed = m.seed;
@@ -328,9 +361,11 @@ export class OnlineGame {
           this.headline = { at: localLen, mine: this.queuedHeadline.step, otherPicked: this.headline?.otherPicked ?? false };
         }
       }
+      this.host.noteChanged?.(this.note, true);
       this.host.changed();
       this.push();
       this.pushHeadline();
+      this.pushNote();
       return;
     }
     // Moves: the other side's, or this page's own coming back.

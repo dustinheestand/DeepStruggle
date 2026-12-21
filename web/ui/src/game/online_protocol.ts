@@ -69,6 +69,16 @@ export interface ReviewMeta {
   error?: string;
 }
 
+/** Max length of a player's private per-seat game note (synced via the relay). */
+export const MAX_PLAYER_NOTE = 4000;
+
+/** One seat's private scratchpad note, stored per seat on the relay so it follows that player across devices. */
+export interface SeatNote {
+  text: string;
+  /** Epoch ms when the relay last saved this note (strictly increasing per seat). */
+  updatedAt: number;
+}
+
 /** GET /rooms/<room>?seat=<secret>: the game so far, for a download or a script. */
 export interface RoomSnapshot {
   room: string;
@@ -84,6 +94,8 @@ export interface RoomSnapshot {
   headline?: HeadlineStatus;
   /** Post-game AI reviews uploaded for this room (HTML served at GET /rooms/<room>/review/<side>). */
   reviews?: ReviewMeta;
+  /** This seat's private scratchpad note (never sent to the other seat). */
+  note?: SeatNote;
 }
 
 /** A game one player gave up on, its steps kept: abandoned, it leaves both players' lists; resigned
@@ -107,11 +119,15 @@ export type ServerMessage =
       /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
       headline?: HeadlineStatus;
       /** Post-game AI reviews uploaded or generating for this room. */
-      reviews?: ReviewMeta }
+      reviews?: ReviewMeta;
+      /** This seat's private scratchpad note (never sent to the other seat). */
+      note?: SeatNote }
   /** Steps appended at `at`, by `by`: sent to both pages, so the mover's copy is its ack. */
   | { t: "moves"; at: number; steps: WireStep[]; by: Seat }
   /** One seat committed its simultaneous headline; the other side's card stays hidden on the relay. */
   | { t: "headline"; headline: HeadlineStatus }
+  /** This seat's private scratchpad note was saved (sent only to this seat's own sockets). */
+  | { t: "note"; note: SeatNote }
   /** Post-game AI review status changed (started generating, uploaded, or failed). */
   | { t: "reviews"; reviews: ReviewMeta }
   | { t: "presence"; online: Record<Seat, boolean>; seen?: Record<Seat, Presence> }
@@ -147,7 +163,9 @@ export type ClientMessage =
   /** Reply to `{ t: "check", id }`: whether this page is currently open and focused (`here`). */
   | { t: "here"; id: number; here: boolean }
   /** The player tapped something (throttled by the page); passed on to the other seat, not kept. */
-  | { t: "activity" };
+  | { t: "activity" }
+  /** Update this seat's private scratchpad note (stored on the relay and synced only to this seat). */
+  | { t: "note"; text: string };
 
 /** A browser's push subscription (PushSubscription.toJSON()), and the seat's page to open from it. */
 export interface PushSubscriptionJSON {

@@ -11,7 +11,8 @@ import { pathToFileURL } from "node:url";
 import { WasmEngine } from "../../../web/ui/src/engine/wasm_engine";
 import { GameSession } from "../../../web/ui/src/game/session";
 import { Connect, LinkHandlers, LiveMovesEvent, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
-import { NextToMove, Seat, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
+import { NextToMove, MAX_PLAYER_NOTE, Seat, SeatNote, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
+import { loadLocalNote, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "../../../web/ui/src/game/notes";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
   validateSimultaneousHeadline, viewForSimultaneousHeadline,
@@ -19,9 +20,9 @@ import {
 import { redactState } from "../../../web/ui/src/game/view";
 import {
   NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, REVIEW_PENDING_TTL_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove,
-  handleNotifyProbeReply, headlineFor, isPendingNotifyValid, notifyBody, onlineOf, parseClientMessage, presenceOf,
-  recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify, seatOf, snapshot,
-  stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
+  applyNote, handleNotifyProbeReply, headlineFor, isPendingNotifyValid, noteFor, notifyBody, onlineOf,
+  parseClientMessage, presenceOf, recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry,
+  schedulePendingNotify, seatOf, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "../../../web/play_worker/src/room";
 
 const base = pathToFileURL(process.argv[2]).href;
@@ -69,6 +70,11 @@ class MemoryRelay {
             if (!sock.open) return;
             const msg = parseClientMessage(raw);
             if (!msg) throw new Error(`the relay refused ${raw}`);
+            if (msg.t === "note") {
+              const note = applyNote(this.data, msg.text, side, Date.now());
+              for (const o of this.sockets) if (o.open && o.side === side) this.deliver(o, { t: "note", note });
+              return;
+            }
             if (msg.t === "notify") {
               if (!this.data.abandoned && msg.at === this.data.steps.length && msg.next.side !== side && (this.data.notifiedAt ?? -1) < msg.at) {
                 this.data.notifiedAt = msg.at;
@@ -140,18 +146,20 @@ interface Page {
   game: OnlineGame;
   starts: number;
   liveEvents: LiveMovesEvent[];
+  noteEvents: Array<{ note: SeatNote | null; fromSync: boolean }>;
 }
 
 async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Page> {
   const engine = await WasmEngine.load(base);
   const session = new GameSession(engine);
-  const p: Page = { side, engine, session, game: null as unknown as OnlineGame, starts: 0, liveEvents: [] };
+  const p: Page = { side, engine, session, game: null as unknown as OnlineGame, starts: 0, liveEvents: [], noteEvents: [] };
   p.game = new OnlineGame(relay.connect(secret), {
     steps: () => sessionSteps(session),
     start: (seed) => { p.starts++; startOnlineGame(session, seed); },
     apply: (steps) => applyWireSteps(session, steps),
     changed: () => {},
     liveMoves: (ev) => { p.liveEvents.push(ev); },
+    noteChanged: (note, fromSync) => { p.noteEvents.push({ note, fromSync }); },
     next: () => {
       const full = session.state();
       if (isSimultaneousHeadline(full)) {
@@ -593,6 +601,93 @@ const reviewLifecycleOk =
   !up3.justCompleted &&
   reviewRequestDecision(up2.reviews, revT0 + 5 * 60_000) === "ready";
 
+// ---- private per-seat notes (applyNote, noteFor, multi-device sync, strict secrecy, offline) ------
+const noteRelay = new MemoryRelay(777, probe.fingerprint);
+const noteUs1 = await page(noteRelay, "us-secret", "US");
+const noteUs2 = await page(noteRelay, "us-secret", "US");
+const noteUssr = await page(noteRelay, "ussr-secret", "USSR");
+noteUs1.game.start();
+noteUssr.game.start();
+noteRelay.pump();
+
+// US device 1 writes a private note: stored for US, NEVER visible to USSR (sync, snapshot, or live).
+noteUs1.game.sendNote("USSR holds Asia Scoring; watch Pakistan");
+noteRelay.pump();
+const usNoteStored = noteFor(noteRelay.data, "US")?.text === "USSR holds Asia Scoring; watch Pakistan"
+  && noteFor(noteRelay.data, "USSR") === undefined
+  && noteUs1.game.note?.text === "USSR holds Asia Scoring; watch Pakistan"
+  && noteUssr.game.note === null
+  && noteUssr.noteEvents.every(e => e.note === null)
+  && snapshot(noteRelay.data, "US").note?.text === "USSR holds Asia Scoring; watch Pakistan"
+  && snapshot(noteRelay.data, "USSR").note === undefined;
+
+// Second US device connects: gets US's note immediately on sync, and live edits flow between US devices only.
+noteUs2.game.start();
+noteRelay.pump();
+const usSecondDeviceSync = noteUs2.game.note?.text === "USSR holds Asia Scoring; watch Pakistan";
+noteUs2.game.sendNote("Updated from desktop");
+noteRelay.pump();
+const usLiveCrossDevice = noteUs1.game.note?.text === "Updated from desktop"
+  && noteUs2.game.note?.text === "Updated from desktop"
+  && noteUssr.game.note === null;
+
+// USSR writes its own note: independent from US, and US never sees it.
+noteUssr.game.sendNote("Headline Red Scare");
+noteRelay.pump();
+const ussrPrivateOk = noteUssr.game.note?.text === "Headline Red Scare"
+  && noteUs1.game.note?.text === "Updated from desktop"
+  && snapshot(noteRelay.data, "USSR").note?.text === "Headline Red Scare"
+  && snapshot(noteRelay.data, "US").note?.text === "Updated from desktop";
+
+// Offline note edit on US device 1 pushes on reconnect and propagates to US device 2.
+noteUs1.game.stop();
+noteRelay.pump();
+noteUs1.game.sendNote("Edited offline on phone");
+noteUs1.game.start();
+noteRelay.pump();
+const noteOfflineSync = noteUs1.game.note?.text === "Edited offline on phone"
+  && noteUs2.game.note?.text === "Edited offline on phone"
+  && noteUssr.game.note?.text === "Headline Red Scare";
+
+// Explicit clear propagates to other devices of the same seat (and does not touch the other seat).
+noteUs1.game.sendNote("");
+noteRelay.pump();
+const noteClearPropagates = noteUs1.game.note?.text === ""
+  && noteUs2.game.note?.text === ""
+  && noteUssr.game.note?.text === "Headline Red Scare";
+
+// Clamping & bad payload rejection & rewind preservation.
+const overlong = "x".repeat(MAX_PLAYER_NOTE + 200);
+const parsedOverlong = parseClientMessage(JSON.stringify({ t: "note", text: overlong }));
+const badNoteRejected = parseClientMessage(JSON.stringify({ t: "note", text: 123 })) === null
+  && parsedOverlong?.t === "note" && parsedOverlong.text.length === MAX_PLAYER_NOTE;
+const rewindNoteRoom: RoomData = {
+  room: "notesRewind000001", seed: 1, engine: "eng", created: "now",
+  seats: { US: "u", USSR: "r" }, steps: [[1, 2, 3, 4]],
+};
+applyNote(rewindNoteRoom, "Keep across rewind", "US", 1000);
+const rewindPreservesNote = rewindRoom(rewindNoteRoom, 0, 1) === null
+  && noteFor(rewindNoteRoom, "US")?.text === "Keep across rewind";
+
+// LocalStorage reconciliation (reconcileRemoteNote): offline dirty edit wins on sync; clean device adopts remote clear.
+const memStore = new Map<string, string>();
+(globalThis as unknown as { localStorage: Storage }).localStorage = {
+  get length() { return memStore.size; },
+  clear() { memStore.clear(); },
+  getItem(k: string) { return memStore.get(k) ?? null; },
+  key(i: number) { return [...memStore.keys()][i] ?? null; },
+  removeItem(k: string) { memStore.delete(k); },
+  setItem(k: string, v: string) { memStore.set(k, v); },
+};
+const rk = roomNoteKey("r".repeat(16), "US");
+saveLocalNote(rk, "Offline draft", true, 500);
+const recDirty = reconcileRemoteNote(rk, { text: "Older server text", updatedAt: 400 }, true);
+const recAck = reconcileRemoteNote(rk, { text: "Offline draft", updatedAt: 600 }, false);
+const recClear = reconcileRemoteNote(rk, { text: "", updatedAt: 700 }, true);
+const noteReconcileOk = recDirty.text === "Offline draft" && recDirty.pushToRelay && recDirty.dirty
+  && recAck.text === "Offline draft" && !recAck.dirty && loadLocalNote(rk)?.dirty === false
+  && recClear.text === "" && !recClear.pushToRelay && !recClear.dirty;
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -630,5 +725,11 @@ Object.assign(checks, {
   index_preserves_newer_updated: indexPreservesNewerUpdated,
   index_cap_evicts_oldest: indexCapOk,
   review_upload_and_dispatch: reviewLifecycleOk,
+  notes_seat_secrecy: usNoteStored && ussrPrivateOk,
+  notes_cross_device_sync: usSecondDeviceSync && usLiveCrossDevice,
+  notes_offline_sync: noteOfflineSync,
+  notes_clear_propagates: noteClearPropagates,
+  notes_clamp_and_rewind: badNoteRejected && rewindPreservesNote,
+  notes_local_reconcile: noteReconcileOk,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

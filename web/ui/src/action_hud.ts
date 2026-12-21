@@ -340,9 +340,9 @@ export class ActionHud {
           const usInf = num(country?.us_influence ?? 0);
           const ussrInf = num(country?.ussr_influence ?? 0);
           targetsHtml += `
-            <button class="btn btn-secondary btn-block btn-hud-action btn-target-card" data-primary="${cid}" data-secondary="${this.selectedDieRoll}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.12);">
+            <button class="btn btn-secondary btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${this.selectedDieRoll}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.12);">
               <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-weight: bold; font-size: 13px;">${isBg ? '★ ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}</span>
+                <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}${isBg ? '<span class="bg-pill">BG</span>' : ''}</span>
                 <span style="font-size: 11px; opacity: 0.85;">${this.influenceHtml ? this.influenceHtml(usInf, ussrInf) : t("hud:target.influence", { us: usInf, ussr: ussrInf })}</span>
               </div>
             </button>

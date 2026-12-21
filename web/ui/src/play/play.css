@@ -536,13 +536,155 @@ body.play-starting .play-decision { display: none; }
   transition: height 0.15s;
 }
 .play-main { overscroll-behavior-y: contain; }
-/* The way back to this device's games, at the end of the tabs. */
-.play-games, .play-resign { flex: 0 0 44px; text-align: center; text-decoration: none; }
+/* The way back to this device's games, notes, and resign at the end of the tabs. */
+.play-games, .play-resign, .play-notes-btn { flex: 0 0 42px; text-align: center; text-decoration: none; cursor: pointer; }
+.play-notes-btn { position: relative; }
+.play-notes-btn.has-notes { color: var(--accent); }
+.play-notes-btn.has-notes::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
 .play-resign[hidden] { display: none; }
 
-/* One region's countries as cards: battlegrounds' names in purple, the controller's box filled, a
-   target's whole card a button (outlined, its action tagged in the name row). */
-.ccards { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; margin-top: 8px; }
+/* ---- prominent private notes (top of Board + editor sheet) ---- */
+.notes-card {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  border-radius: 10px;
+  margin-bottom: 10px;
+  cursor: pointer;
+}
+.notes-card.has-notes {
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  border-left: 4px solid var(--accent);
+  padding: 8px 10px 9px;
+}
+.notes-card.notes-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px dashed rgba(245, 158, 11, 0.45);
+  padding: 8px 10px;
+}
+.notes-card-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.notes-card-title {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.notes-card-placeholder {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notes-card-sync {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-left: 2px;
+}
+.notes-card-edit {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.notes-card-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+  max-height: 160px;
+  overflow-y: auto;
+}
+.notes-sheet h2 { margin: 0 0 2px; padding-right: 30px; }
+.notes-privacy { margin: 0 0 10px; font-size: 13px; }
+.notes-textarea {
+  width: 100%;
+  min-height: 150px;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 10px 12px;
+  resize: vertical;
+}
+.notes-textarea:focus { outline: none; border-color: var(--accent); }
+.notes-sheet-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+.notes-status { font-size: 12px; }
+.notes-sheet-actions { display: flex; gap: 8px; }
+
+/* ---- start-screen display preference row ---- */
+.pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.pref-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pref-title { font-weight: 600; font-size: 14px; }
+.pref-desc { font-size: 12px; }
+.pref-check { width: 20px; height: 20px; flex: none; accent-color: #a855f7; }
+
+/* ---- shared battleground accents (star always; explicit BG pill controlled by show-bg-labels) ---- */
+.bg-star { color: #fde047; font-size: 12px; line-height: 1; flex: none; }
+.bg-pill {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  color: #ffffff;
+  background: #9333ea;
+  border: 1px solid #e9d5ff;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+body.show-bg-labels .bg-pill { display: inline-flex; }
+.btn-target-bg {
+  border-left: 3px solid #a855f7 !important;
+  background: linear-gradient(90deg, rgba(124, 58, 237, 0.22) 0%, var(--panel-2) 100%) !important;
+}
+.btn-target-bg .bg-pill { margin-left: 5px; vertical-align: 1px; }
+
+/* One region's countries as cards: battlegrounds stand out with larger type/boxes, rich purple
+   framing and a star (plus an explicit BG pill when enabled). */
+.ccards { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 7px; margin-top: 8px; align-items: stretch; }
 .ccard {
   font: inherit;
   color: inherit;
@@ -554,16 +696,25 @@ body.play-starting .play-decision { display: none; }
   min-width: 0;
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
   gap: 4px;
 }
 .ccard-head { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .ccard-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ccard-bg { background: #2a1f4d; border-color: #7c5cc4; }
-.ccard-bg .ccard-name { color: #e2d4ff; }
+.ccard-bg {
+  background: linear-gradient(180deg, #3b2672 0%, #241847 100%);
+  border: 2px solid #a855f7;
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.35), 0 3px 10px rgba(124, 58, 237, 0.35);
+  padding: 6px 7px 7px;
+}
+.ccard-bg .ccard-name { color: #f5f0ff; font-size: 14px; font-weight: 800; }
+.ccard-bg .stab { background: #7c3aed; color: #fff; border-color: #d8b4fe; font-weight: 800; }
+.ccard-bg .inf { height: 30px; font-size: 16px; }
 .ccard-row { display: grid; grid-template-columns: auto 1fr 1fr; gap: 4px; align-items: center; }
 .ccard-row .stab { margin: 0; }
-.ccard .inf { height: 26px; font-size: 15px; }
+.ccard .inf { height: 24px; font-size: 14px; }
 .ccard-legal { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; cursor: pointer; }
+.ccard-legal.ccard-bg { box-shadow: 0 0 0 1px var(--accent) inset, 0 0 10px rgba(168, 85, 247, 0.55); }
 .ccard-legal:active { background: var(--panel-2); }
 .ccard-act {
   flex: none;
@@ -600,7 +751,26 @@ div.ccard[data-info] { cursor: pointer; }
 .card-choice.side-ussr { border-left-color: var(--ussr) !important; }
 
 /* ---- a region as a map (region_map.ts) ---- */
-.view-toggle { display: inline-flex; margin-left: auto; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; vertical-align: middle; }
+.region-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.region-controls { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.btn-bg-toggle {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  background: none;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.btn-bg-toggle.on {
+  background: #7c3aed;
+  border-color: #d8b4fe;
+  color: #ffffff;
+}
+.view-toggle { display: inline-flex; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; vertical-align: middle; }
 .view-toggle button { font: inherit; font-size: 12px; background: none; color: var(--text-dim); border: 0; padding: 3px 10px; }
 .view-toggle button.on { background: var(--panel-2); color: var(--text); }
 .rmap { position: relative; margin: 10px auto 0; }
@@ -608,8 +778,8 @@ div.ccard[data-info] { cursor: pointer; }
 .rmap-links line, .rmap-links path.link { stroke: #475569; stroke-width: 1.5; fill: none; }
 .mcard {
   position: absolute;
-  width: 50px;
-  height: 34px;
+  width: 48px;
+  height: 33px;
   box-sizing: border-box;
   font: inherit;
   color: inherit;
@@ -622,16 +792,34 @@ div.ccard[data-info] { cursor: pointer; }
   flex-direction: column;
   justify-content: space-between;
 }
-/* A battleground: a purple card, so the ones that score stand out from the rest at a glance. */
-.mcard-bg { background: #2a1f4d; border-color: #7c5cc4; }
-.mcard-bg .mc-name { color: #ddd0ff; }
+/* A battleground: physically larger card (58x42), rich purple framing + glow, star, and bold
+   purple stability badge (plus an optional explicit BG top pill when show-bg-labels is active). */
+.mcard-bg {
+  background: linear-gradient(180deg, #3c2675 0%, #241847 100%);
+  border: 2px solid #a855f7;
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.35), 0 2px 8px rgba(124, 58, 237, 0.4);
+  border-radius: 6px;
+  padding: 2px 3px;
+}
+.mcard-bg .mc-name { color: #f5f0ff; font-size: 12px; }
+.mcard-bg .mc-stab { background: #7c3aed; color: #ffffff; border-color: #d8b4fe; font-weight: 800; }
+.mcard-bg .mc-row .inf { height: 18px; font-size: 12px; }
+.mc-bg-star { color: #fde047; font-size: 10px; line-height: 1; flex: none; }
+.mc-bg-bar { display: none; align-items: center; justify-content: flex-start; line-height: 1; }
+.mc-bg-bar .bg-pill { font-size: 7.5px; padding: 1px 4px; border-radius: 3px; }
+body.show-bg-labels .mcard-bg { padding: 1px 3px 2px; }
+body.show-bg-labels .mcard-bg .mc-bg-bar { display: flex; }
+body.show-bg-labels .mcard-bg .mc-bg-star { display: none; }
+body.show-bg-labels .mcard-bg .mc-name { font-size: 11px; }
+body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 .mcard-legal { border: 2px solid var(--accent); padding: 1px 2px; }
+.mcard-legal.mcard-bg { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.6), 0 0 10px rgba(168, 85, 247, 0.65); }
 .mc-head { display: flex; align-items: center; gap: 2px; }
-.mc-name { flex: 1; min-width: 0; font-size: 11px; font-weight: 800; line-height: 1.1; white-space: nowrap; }
+.mc-name { flex: 1; min-width: 0; font-size: 10.5px; font-weight: 800; line-height: 1.1; white-space: nowrap; }
 .mc-moved { font-size: 7px; color: var(--accent); }
 .mc-stab { flex: none; font-size: 9px; line-height: 1.1; color: var(--text-dim); border: 1px solid var(--border-color); border-radius: 3px; padding: 0 2px; }
 .mc-row { display: flex; gap: 2px; align-items: center; }
-.mc-row .inf { flex: 1; height: 15px; min-width: 0; font-size: 11px; display: flex; align-items: center; justify-content: center; border-radius: 3px; }
+.mc-row .inf { flex: 1; height: 14px; min-width: 0; font-size: 11px; display: flex; align-items: center; justify-content: center; border-radius: 3px; }
 .mc-away { position: absolute; left: 1px; bottom: -12px; font-size: 9px; color: var(--text-dim); white-space: nowrap; }
 .rmap-links line.sp-link { stroke-width: 2; stroke-dasharray: 4 3; }
 .rmap-links line.sp-us { stroke: var(--us); }

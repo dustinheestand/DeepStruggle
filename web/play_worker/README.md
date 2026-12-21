@@ -78,6 +78,11 @@ list and pushes each new step to both pages over a WebSocket.
   notification check.
 * Presence: each socket's `visible` message makes its seat `here`, `away` or `offline` (`seen` in
   `sync` and `presence`). An `activity` message is passed to the other seat and not kept.
+* **Private per-seat notes.** A seat may send `{t: "note", text}` (up to 4,000 characters, allowed
+  even after the game ends or is abandoned). The relay stores `{text, updatedAt}` under that seat
+  alone, echoes `{t: "note", note}` only to that seat's own open sockets (so phone and desktop stay
+  in sync live), and includes only that seat's note in its `sync` and `GET /rooms/<room>` snapshot.
+  The other seat never receives it, and `POST /rewind` leaves notes untouched.
 * `POST /rooms/<room>/review-request?seat=<secret>`: idempotently trigger the GitHub Actions
   post-game review workflow (`GH_REPO` / `GH_REVIEW_WORKFLOW`) when `GH_WORKFLOW_TOKEN` is set;
   also triggered automatically when a player resigns (`forfeit: true`).

@@ -505,3 +505,115 @@ def test_live_opponent_move_and_headline_modals(play_phone: Any) -> None:
     assert "Headlines revealed" in hl_text, hl_text
     assert "East European Unrest" in hl_text and "De-Stalinization" in hl_text, hl_text
     assert "Resolution Order:" in hl_text, hl_text
+
+
+def test_prominent_notes_card_and_editor_on_play_page(play_phone: Any) -> None:
+    """The Board pins a prominent notes card right at the top, opens a form sheet on one tap,
+    persists edits across reloads, lights up the tab indicator, and is not clobbered by live moves."""
+    card = play_phone.locator("#play-main .notes-card")
+    assert card.is_visible()
+    assert "notes-empty" in (card.get_attribute("class") or "").split()
+    # Pinned above the region tiles.
+    card_box = card.bounding_box()
+    tiles_box = play_phone.locator(".tiles").bounding_box()
+    assert card_box is not None and tiles_box is not None and card_box["y"] < tiles_box["y"]
+
+    # One tap opens the editor sheet; typing updates the pinned card, tab badge, and localStorage.
+    card.tap()
+    sheet = play_phone.locator("#play-sheet")
+    assert sheet.is_visible()
+    textarea = play_phone.locator("#play-notes-input")
+    textarea.fill("Watch Asia Scoring\nHold 4-op for Blockade")
+    assert "has-notes" in (play_phone.locator(".play-notes-btn").get_attribute("class") or "").split()
+
+    # Live opponent move arriving while editing must not clobber the form sheet.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.onLiveMoves({ from: 1, to: 1, by: "USSR", resolvedHeadline: false });
+    }""")
+    assert textarea.is_visible()
+    assert textarea.input_value() == "Watch Asia Scoring\nHold 4-op for Blockade"
+
+    play_phone.tap("[data-close-sheet]")
+    assert not sheet.is_visible()
+    assert "has-notes" in (card.get_attribute("class") or "").split()
+    assert "Watch Asia Scoring" in card.locator(".notes-card-body").inner_text()
+    assert "Hold 4-op for Blockade" in card.locator(".notes-card-body").inner_text()
+
+    # Persists in localStorage across reload into practice.
+    play_phone.reload()
+    play_phone.wait_for_selector("[data-start='practice']")
+    play_phone.click("[data-start='practice']")
+    play_phone.wait_for_selector("#play-main .notes-card.has-notes")
+    assert "Watch Asia Scoring" in play_phone.locator("#play-main .notes-card-body").inner_text()
+
+    # Quick-access button in tabs opens editor from any tab; Clear empties it.
+    play_phone.tap("button.play-tab[data-tab='hand']")
+    play_phone.tap(".play-notes-btn")
+    assert play_phone.locator("#play-notes-input").input_value() == "Watch Asia Scoring\nHold 4-op for Blockade"
+    play_phone.tap("[data-notes-clear]")
+    assert play_phone.locator("#play-notes-input").input_value() == ""
+    play_phone.tap("[data-close-sheet]")
+    assert "has-notes" not in (play_phone.locator(".play-notes-btn").get_attribute("class") or "").split()
+
+
+def test_battlegrounds_are_larger_and_bg_badge_is_optional_on_play_page(play_phone: Any) -> None:
+    """Battlegrounds are physically larger purple starred cards on play.html's region maps (with
+    zero card overlaps across all six regions), and explicit BG badges are off by default until
+    enabled via the toggle or start-screen Display setting (keeping Bulgaria 'BG' distinct)."""
+    # Off by default.
+    assert "show-bg-labels" not in (play_phone.locator("body").get_attribute("class") or "").split()
+
+    for region in ("Europe", "Asia", "Middle East", "Africa", "Central America", "South America"):
+        play_phone.tap(f".tile[data-region='{region}'] .tile-name")
+        play_phone.wait_for_selector(".rmap .mcard")
+        metrics = play_phone.evaluate("""() => {
+          const cards = [...document.querySelectorAll('.rmap .mcard')].map(el => ({
+            title: el.getAttribute('title') || '',
+            bg: el.classList.contains('mcard-bg'),
+            x: parseFloat(el.style.left), y: parseFloat(el.style.top),
+            w: parseFloat(el.style.width), h: parseFloat(el.style.height),
+          }));
+          let overlaps = 0;
+          for (let i = 0; i < cards.length; i++) {
+            for (let j = i + 1; j < cards.length; j++) {
+              const a = cards[i], b = cards[j];
+              if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) overlaps++;
+            }
+          }
+          return { cards, overlaps };
+        }""")
+        assert metrics["overlaps"] == 0, (region, metrics)
+        bgs = [c for c in metrics["cards"] if c["bg"]]
+        non_bgs = [c for c in metrics["cards"] if not c["bg"]]
+        assert bgs and non_bgs, region
+        assert all(c["w"] > non_bgs[0]["w"] and c["h"] > non_bgs[0]["h"] for c in bgs), (region, bgs[0], non_bgs[0])
+        play_phone.tap("[data-back]")
+
+    # Inspect Europe specifically: BG pills hidden by default, star visible, Bulgaria stays non-BG.
+    play_phone.tap(".tile[data-region='Europe'] .tile-name")
+    assert play_phone.locator(".mcard-bg .mc-bg-star").first.is_visible()
+    assert not play_phone.locator(".mcard-bg .mc-bg-bar").first.is_visible()
+    bulgaria = play_phone.locator(".mcard[title$='Bulgaria']")
+    assert bulgaria.count() == 1 and "mcard-bg" not in (bulgaria.get_attribute("class") or "").split()
+
+    # Toggle explicit BG badges ON in region view: BG pills appear on battlegrounds (not Bulgaria)
+    # and persist in localStorage + Grid view + Start screen checkbox.
+    play_phone.tap("[data-toggle-bg-badge]")
+    assert "show-bg-labels" in (play_phone.locator("body").get_attribute("class") or "").split()
+    assert play_phone.locator(".mcard-bg .mc-bg-bar .bg-pill").first.is_visible()
+    assert play_phone.locator(".mcard-bg .mc-bg-bar .bg-pill").first.inner_text() == "★ BG"
+    assert bulgaria.locator(".bg-pill").count() == 0
+
+    # Grid view shows ★ and BG pill on battlegrounds only.
+    play_phone.tap("[data-region-view='grid']")
+    assert play_phone.locator(".ccard-bg .bg-pill").first.is_visible()
+    assert play_phone.locator(".ccard:not(.ccard-bg) .bg-pill").count() == 0
+
+    # Start screen checkbox reflects the persisted preference and can turn it back off.
+    play_phone.tap(".play-games")
+    play_phone.wait_for_selector("[data-pref-bg-badge]")
+    assert play_phone.locator("[data-pref-bg-badge]").is_checked()
+    play_phone.locator("[data-pref-bg-badge]").uncheck()
+    assert "show-bg-labels" not in (play_phone.locator("body").get_attribute("class") or "").split()
+

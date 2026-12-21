@@ -233,3 +233,73 @@ def test_the_space_perks_are_named_as_their_boxes(browser: Any, site: str) -> No
     assert {"US: Man in Earth Orbit (#4)", "US: Eagle Has Landed (#6)", "US: Space Station (#8)"} <= set(titles)
     assert page.locator(".pill-next").all_inner_texts()[1] == "done"
     page.close()
+
+
+def test_battlegrounds_are_larger_framed_and_have_optional_bg_badge(browser: Any, site: str, mid_game_token: str) -> None:
+    """Battlegrounds on the SVG map are larger than non-battlegrounds, keep a purple outer frame
+    even when US/USSR controlled, show ★ by default, and toggle explicit ★BG pills via #btn-bg-labels."""
+    page = _open(browser, site, f"pos={mid_game_token}")
+    bg_box = page.evaluate("""() => {
+      const box = name => {
+        const r = document.querySelector(`.svg-country-node[data-name='${name}'] rect.country-card-bg`);
+        return { w: parseFloat(r.getAttribute('width')), h: parseFloat(r.getAttribute('height')) };
+      };
+      return { bg: box('West Germany'), nonBg: box('Austria') };
+    }""")
+    assert bg_box["bg"]["w"] > bg_box["nonBg"]["w"] and bg_box["bg"]["h"] > bg_box["nonBg"]["h"], bg_box
+    # Controlled battlegrounds still carry the purple outer frame and ★ by default, with no BG pill.
+    assert page.locator(".svg-country-node[data-name='West Germany'] rect.bg-outer-frame").count() == 1
+    assert page.locator(".svg-country-node[data-name='East Germany'] rect.bg-outer-frame").count() == 1
+    assert page.locator(".svg-country-node[data-name='Austria'] rect.bg-outer-frame").count() == 0
+    assert page.locator(".svg-country-node[data-name='West Germany'] .svg-bg-star").count() == 1
+    assert page.locator(".svg-country-node .svg-bg-pill").count() == 0
+
+    # Toggling #btn-bg-labels enables explicit ★BG pills on every battleground and persists in localStorage.
+    btn = page.locator("#btn-bg-labels")
+    assert btn.get_attribute("aria-pressed") == "false"
+    btn.click()
+    assert btn.get_attribute("aria-pressed") == "true"
+    assert page.locator(".svg-country-node.battleground .svg-bg-pill").count() == 29
+    assert page.locator(".svg-country-node:not(.battleground) .svg-bg-pill").count() == 0
+    assert page.evaluate("localStorage.getItem('ts.ui.bgBadge')") == "1"
+
+    # Toggle back off cleans up.
+    btn.click()
+    assert btn.get_attribute("aria-pressed") == "false"
+    assert page.locator(".svg-country-node .svg-bg-pill").count() == 0
+    page.close()
+
+
+def test_prominent_notes_panel_on_workbench(browser: Any, site: str, mid_game_token: str) -> None:
+    """The right sidebar shows a prominent Notes panel below Current Action that saves locally,
+    ignores game keyboard shortcuts while typing, and supports clearing and collapsing."""
+    page = _open(browser, site, f"pos={mid_game_token}")
+    decision_box = page.locator("#decision-panel").bounding_box()
+    notes_box = page.locator("#notes-panel").bounding_box()
+    assert decision_box is not None and notes_box is not None
+    assert notes_box["y"] >= decision_box["y"] + decision_box["height"] - 1
+
+    ta = page.locator("#notes-textarea")
+    assert ta.is_visible()
+    ta.click()
+    ta.type("Hold China Card for Asia; press f safely")
+    assert "has-notes" in (page.locator("#notes-panel").get_attribute("class") or "").split()
+    assert not page.locator("#btn-notes-clear").is_disabled()
+    # Pressing Escape inside the textarea blurs it without triggering undo.
+    steps_before = page.evaluate("window.__wb.session.steps.length")
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.activeElement?.id") != "notes-textarea"
+    assert page.evaluate("window.__wb.session.steps.length") == steps_before
+
+    # Collapse and expand.
+    page.click("#btn-notes-toggle")
+    assert not ta.is_visible()
+    page.click("#btn-notes-toggle")
+    assert ta.is_visible()
+
+    # Clear removes note text and resets highlight.
+    page.click("#btn-notes-clear")
+    assert ta.input_value() == ""
+    assert "has-notes" not in (page.locator("#notes-panel").get_attribute("class") or "").split()
+    page.close()
+

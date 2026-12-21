@@ -8,8 +8,9 @@
  * room is at, so the list cannot fork.
  */
 import {
-  Abandoned, ClientMessage, HeadlineStatus, MAX_BATCH, MAX_NOTE, MAX_STEPS, NextToMove, Presence, PushSubscriptionJSON,
-  ReviewMeta, RoomSnapshot, SEAT_NAMES, Seat, ServerMessage, WireStep, isSeat, isWireStep, otherSeat, sameSteps,
+  Abandoned, ClientMessage, HeadlineStatus, MAX_BATCH, MAX_NOTE, MAX_PLAYER_NOTE, MAX_STEPS, NextToMove, Presence,
+  PushSubscriptionJSON, ReviewMeta, RoomSnapshot, SEAT_NAMES, Seat, SeatNote, ServerMessage, WireStep, isSeat,
+  isWireStep, otherSeat, sameSteps,
 } from "../../ui/src/game/online_protocol";
 
 export interface RoomData {
@@ -45,6 +46,8 @@ export interface RoomData {
   notifySeq?: number;
   /** Post-game AI reviews stored in this room's SQLite table (`reviews_html`) or in flight. */
   reviews?: ReviewMeta;
+  /** Private per-seat scratchpad notes (never sent to the other seat). */
+  notes?: Partial<Record<Seat, SeatNote>>;
 }
 
 /** How long to wait after the other side moves before checking whether this seat is in the app. */
@@ -137,11 +140,18 @@ export function headlineFor(d: RoomData, side: Seat): HeadlineStatus | undefined
   return mine || otherPicked ? { at: d.headline.at, ...(mine ? { mine } : {}), otherPicked } : undefined;
 }
 
+/** What `side` may read of its own private scratchpad note (never the other seat's). */
+export function noteFor(d: RoomData, side: Seat): SeatNote | undefined {
+  return d.notes?.[side];
+}
+
 export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence>): ServerMessage {
   const headline = headlineFor(d, side);
+  const note = noteFor(d, side);
   return { t: "sync", seed: d.seed, engine: d.engine, side, steps: d.steps, online: onlineOf(seen), seen,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
-           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}) };
+           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}),
+           ...(note ? { note } : {}) };
 }
 
 /** Connected at all, from the presences (what pages before `seen` read). */
@@ -264,9 +274,11 @@ export function handleNotifyProbeReply(
 
 export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
   const headline = headlineFor(d, side);
+  const note = noteFor(d, side);
   return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, side, steps: d.steps,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
-           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}) };
+           ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}),
+           ...(note ? { note } : {}) };
 }
 
 function parseNext(v: unknown): NextToMove | null {
@@ -293,6 +305,9 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       : null;
   }
   if (m.t === "activity") return { t: "activity" };
+  if (m.t === "note") {
+    return typeof m.text === "string" ? { t: "note", text: m.text.slice(0, MAX_PLAYER_NOTE) } : null;
+  }
   if (m.t === "notify") {
     if (!Number.isInteger(m.at)) return null;
     const next = parseNext(m.next);
@@ -325,6 +340,14 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     msg.next = next;
   }
   return msg;
+}
+
+/** Save `side`'s private scratchpad note (never visible to the other seat; allowed even after game end). */
+export function applyNote(d: RoomData, text: string, side: Seat, now: number): SeatNote {
+  const prev = d.notes?.[side]?.updatedAt ?? 0;
+  const note: SeatNote = { text: text.slice(0, MAX_PLAYER_NOTE), updatedAt: Math.max(now, prev + 1) };
+  (d.notes ??= {})[side] = note;
+  return note;
 }
 
 /** Append `msg`'s steps if they start where the room is; changes `d` only when they do. */

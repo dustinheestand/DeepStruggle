@@ -6,14 +6,17 @@
  * America tall -- and the phone is held upright. So a region is fitted to the page's width and laid
  * out as tall as it needs: its countries' map positions (rules/map.json `pos`) are scaled to the
  * width, stretched downwards, then pushed apart until no two cards overlap (mostly up and down, as
- * the width is fixed). The layout is computed once per region and is the same on every phone.
+ * the width is fixed). Battlegrounds are given larger cards so they stand out at a glance. The
+ * layout is computed once per region and is the same on every phone.
  */
 import { MAP_METADATA } from "../metadata";
 
 /** The layout's own units: CSS pixels of a card and of the width the region is fitted to. */
 export const MAP_W = 340;
-export const CARD_W = 50;
-export const CARD_H = 34;
+export const CARD_W = 48;
+export const CARD_H = 33;
+export const BG_CARD_W = 58;
+export const BG_CARD_H = 42;
 const GAP = 12;
 /** The tallest a region is laid out before its cards are pushed apart. */
 const MAX_H = 200;
@@ -45,6 +48,10 @@ export interface MapSpot {
   /** The card's top left corner, in layout units. */
   x: number;
   y: number;
+  /** Card dimensions in layout units (larger for battlegrounds). */
+  w: number;
+  h: number;
+  battleground: boolean;
 }
 
 /** A superpower beside some of the region's countries: a node in a band above the region. */
@@ -76,8 +83,8 @@ export interface RegionMap {
 
 const cache = new Map<string, RegionMap>();
 
-/** Whether the segment from (ax, ay) to (bx, by) passes through card `r` (Liang-Barsky). */
-function crosses(ax: number, ay: number, bx: number, by: number, r: { x: number; y: number }, w = CARD_W, h = CARD_H): boolean {
+/** Whether the segment from (ax, ay) to (bx, by) passes through rectangle `r` (Liang-Barsky). */
+function crosses(ax: number, ay: number, bx: number, by: number, r: { x: number; y: number }, w: number, h: number): boolean {
   const dx = bx - ax, dy = by - ay;
   let t0 = 0, t1 = 1;
   const edges: Array<[number, number]> = [[-dx, ax - r.x], [dx, r.x + w - ax], [-dy, ay - r.y], [dy, r.y + h - ay]];
@@ -97,12 +104,12 @@ function crosses(ax: number, ay: number, bx: number, by: number, r: { x: number;
  * midpoint, tried at growing offsets on both sides. Straight if nothing clears.
  */
 function routeLink(p: MapSpot, q: MapSpot, spots: MapSpot[], superpowers: SuperpowerSpot[]): string {
-  const ax = p.x + CARD_W / 2, ay = p.y + CARD_H / 2, bx = q.x + CARD_W / 2, by = q.y + CARD_H / 2;
+  const ax = p.x + p.w / 2, ay = p.y + p.h / 2, bx = q.x + q.w / 2, by = q.y + q.h / 2;
   const straight = `M${ax} ${ay}L${bx} ${by}`;
   // Each obstacle a little larger than it is drawn, so a line clears it visibly.
   const m = 3;
   const boxes = [
-    ...spots.filter(o => o.id !== p.id && o.id !== q.id).map(o => ({ x: o.x - m, y: o.y - m, w: CARD_W + 2 * m, h: CARD_H + 2 * m })),
+    ...spots.filter(o => o.id !== p.id && o.id !== q.id).map(o => ({ x: o.x - m, y: o.y - m, w: o.w + 2 * m, h: o.h + 2 * m })),
     ...superpowers.map(o => ({ x: o.x - m, y: o.y - m, w: SP_W + 2 * m, h: SP_H + 2 * m })),
   ];
   const blocked = (pts: Array<[number, number]>) => {
@@ -142,7 +149,7 @@ export function regionMap(region: string): RegionMap {
   const cs = MAP_METADATA.countries.filter(c => c.region === region && c.pos);
   const xs = cs.map(c => c.pos![0]), ys = cs.map(c => c.pos![1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys);
-  const sx = (MAP_W - CARD_W) / Math.max(1, x1 - x0);
+  const sx = (MAP_W - BG_CARD_W) / Math.max(1, x1 - x0);
   // Downwards, the map's proportion stretched -- but never taller than MAX_H before the cards are
   // pushed apart: a tall, narrow region (South America) scaled to the width would be mostly gaps.
   const y1 = Math.max(...ys);
@@ -150,22 +157,31 @@ export function regionMap(region: string): RegionMap {
   // Across, a country's place blends where the map puts it with its rank from the left: an outlier
   // (Canada, far west of Europe) would otherwise squeeze the rest into a column.
   const rank = new Map([...cs].sort((a, b) => a.pos![0] - b.pos![0]).map((c, i) => [c.id, i / Math.max(1, cs.length - 1)]));
-  const spots: MapSpot[] = cs.map(c => ({
-    id: c.id,
-    x: 0.4 * (c.pos![0] - x0) * sx + 0.6 * rank.get(c.id)! * (MAP_W - CARD_W),
-    y: (c.pos![1] - y0) * sy,
-  }));
+  const spots: MapSpot[] = cs.map(c => {
+    const bg = !!c.battleground;
+    const w = bg ? BG_CARD_W : CARD_W;
+    const h = bg ? BG_CARD_H : CARD_H;
+    return {
+      id: c.id,
+      x: 0.4 * (c.pos![0] - x0) * sx + 0.6 * rank.get(c.id)! * (MAP_W - w),
+      y: (c.pos![1] - y0) * sy,
+      w,
+      h,
+      battleground: bg,
+    };
+  });
 
   // Push overlapping cards apart, each by half the overlap, along the shorter way out -- but never
   // sideways past the width, so a crowded row turns into a column.
-  const w = CARD_W + GAP, h = CARD_H + GAP;
   const separate = () => { for (let it = 0; it < 400; it++) {
     let moved = false;
     for (let i = 0; i < spots.length; i++) {
       for (let j = i + 1; j < spots.length; j++) {
         const a = spots[i], b = spots[j];
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const ox = w - Math.abs(dx), oy = h - Math.abs(dy);
+        const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+        const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+        const ox = (a.w + b.w) / 2 + GAP - Math.abs(dx);
+        const oy = (a.h + b.h) / 2 + GAP - Math.abs(dy);
         if (ox <= 0 || oy <= 0) continue;
         moved = true;
         // Sideways only when that is clearly shorter: the page grows down, not across.
@@ -178,7 +194,7 @@ export function regionMap(region: string): RegionMap {
         }
       }
     }
-    for (const p of spots) p.x = Math.min(MAP_W - CARD_W, Math.max(0, p.x));
+    for (const p of spots) p.x = Math.min(MAP_W - p.w, Math.max(0, p.x));
     if (!moved) break;
   } };
   separate();
@@ -199,12 +215,12 @@ export function regionMap(region: string): RegionMap {
   for (let round = 0; round < 80; round++) {
     let nudged = false;
     for (const [p, q] of pairs) {
-      const ax = p.x + CARD_W / 2, ay = p.y + CARD_H / 2, bx = q.x + CARD_W / 2, by = q.y + CARD_H / 2;
+      const ax = p.x + p.w / 2, ay = p.y + p.h / 2, bx = q.x + q.w / 2, by = q.y + q.h / 2;
       for (const o of spots) {
-        if (o === p || o === q || !crosses(ax, ay, bx, by, { x: o.x - 3, y: o.y - 3 }, CARD_W + 6, CARD_H + 6)) continue;
+        if (o === p || o === q || !crosses(ax, ay, bx, by, { x: o.x - 3, y: o.y - 3 }, o.w + 6, o.h + 6)) continue;
         // Away from the nearest point of the line, or to its left if the card's centre is on it.
         const len = Math.hypot(bx - ax, by - ay) || 1;
-        const ox = o.x + CARD_W / 2 - ax, oy = o.y + CARD_H / 2 - ay;
+        const ox = o.x + o.w / 2 - ax, oy = o.y + o.h / 2 - ay;
         const t = (ox * (bx - ax) + oy * (by - ay)) / (len * len);
         let px = ox - t * (bx - ax), py = oy - t * (by - ay);
         const d = Math.hypot(px, py);
@@ -235,7 +251,7 @@ export function regionMap(region: string): RegionMap {
   // behind another card -- a gap among the cards (the USSR between Finland, Poland and Romania) or
   // a band above them (the USSR over Afghanistan and North Korea).
   const superpowers: SuperpowerSpot[] = [];
-  const bottom = Math.max(...spots.map(p => p.y)) + CARD_H;
+  const bottom = Math.max(...spots.map(p => p.y + p.h));
   for (const [side, key] of [["US", "USA"], ["USSR", "USSR"]] as const) {
     const ids = cs.filter(c => c.superpower_adjacent === key).map(c => c.id);
     if (!ids.length) continue;
@@ -244,21 +260,21 @@ export function regionMap(region: string): RegionMap {
       for (let x = 0; x <= MAP_W - SP_W; x += 4) {
         const clear = (r: { x: number; y: number }, w: number, h: number) =>
           x + SP_W + 4 <= r.x || r.x + w + 4 <= x || y + SP_H + 4 <= r.y || r.y + h + 4 <= y;
-        if (!spots.every(p => clear(p, CARD_W, CARD_H)) || !superpowers.every(o => clear(o, SP_W, SP_H))) continue;
+        if (!spots.every(p => clear(p, p.w, p.h)) || !superpowers.every(o => clear(o, SP_W, SP_H))) continue;
         let score = y < 0 ? 30 : 0;   // the band costs the region some height
         // Not on top of a neighbour line.
         const node = { x, y };
         for (const [a, b] of links) {
           const p = at.get(a)!, q = at.get(b)!;
-          if (crosses(p.x + CARD_W / 2, p.y + CARD_H / 2, q.x + CARD_W / 2, q.y + CARD_H / 2, node, SP_W, SP_H)) score += 300;
+          if (crosses(p.x + p.w / 2, p.y + p.h / 2, q.x + q.w / 2, q.y + q.h / 2, node, SP_W, SP_H)) score += 300;
         }
         for (const id of ids) {
           const q = at.get(id)!;
-          const ax = x + SP_W / 2, ay = y + SP_H / 2, bx = q.x + CARD_W / 2, by = q.y + CARD_H / 2;
+          const ax = x + SP_W / 2, ay = y + SP_H / 2, bx = q.x + q.w / 2, by = q.y + q.h / 2;
           const len = Math.hypot(bx - ax, by - ay);
           // Long enough to be seen between the node and the card (they are about 40 apart edge to centre).
           score += len + Math.max(0, 75 - len) * 6;
-          for (const o of spots) if (o.id !== id && crosses(ax, ay, bx, by, o)) score += 400;
+          for (const o of spots) if (o.id !== id && crosses(ax, ay, bx, by, o, o.w, o.h)) score += 400;
         }
         if (!best || score < best.score) best = { x, y, score };
       }
@@ -268,7 +284,7 @@ export function regionMap(region: string): RegionMap {
   const band = superpowers.some(sp => sp.y < 0) ? SP_BAND : 0;
   for (const p of spots) p.y += band;
   for (const sp of superpowers) sp.y += band;
-  const height = Math.max(...spots.map(p => p.y)) + CARD_H;
+  const height = Math.max(...spots.map(p => p.y + p.h));
   const linkPaths = links.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, spots, superpowers));
 
   const out = { spots, superpowers, height, links, linkPaths, away };

@@ -279,5 +279,26 @@
     "spaceCancelled": "both reached: no one has it",
     "spaceLegend": "VP: for reaching the box first / second. ★ A privilege: the side that reaches its box first has it until the other side reaches it too.",
     "spaceAttempts": "Attempts this turn:"
+  },
+  "notes": {
+    "title": "Notes",
+    "sheetTitle": "Your notes",
+    "edit": "Edit",
+    "add": "Add note",
+    "done": "Done",
+    "clear": "Clear",
+    "placeholderShort": "Tap to jot down cards, plans, or reminders…",
+    "placeholder": "Track opponent's hand, scoring cards, headlines, plans…",
+    "privacyOnline": "Private to {{side}} · synced across your devices",
+    "privacyLocal": "Private · saved in this browser",
+    "statusSynced": "Synced",
+    "statusSyncing": "Saving…",
+    "statusOffline": "Saved offline — will sync",
+    "statusLocal": "Saved locally"
+  },
+  "prefs": {
+    "displayTitle": "Display",
+    "bgBadgeTitle": "Show BG badges",
+    "bgBadgeDesc": "Show an explicit BG label on battleground countries on maps and lists"
   }
 }

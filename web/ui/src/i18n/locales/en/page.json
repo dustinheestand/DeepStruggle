@@ -44,6 +44,7 @@
     "zoomIn": "Zoom In",
     "zoomOut": "Zoom Out",
     "resetView": "Reset View",
+    "bgBadgeTitle": "Toggle explicit BG labels on battleground countries",
     "regionJump": "Zoom to a region",
     "regionShort": {
       "europe": "Eu",
@@ -66,9 +67,16 @@
   },
   "panels": {
     "currentAction": "CURRENT ACTION",
+    "notes": "NOTES",
     "modelAnalysis": "MODEL ANALYSIS",
     "modelReadout": "MODEL READOUT",
     "activeEffects": "ACTIVE EFFECTS & CONTEXT"
+  },
+  "notes": {
+    "placeholder": "Track opponent's hand, scoring cards, headlines, plans…",
+    "clear": "Clear",
+    "clearTitle": "Clear notes",
+    "collapseTitle": "Collapse or expand notes"
   },
   "analysis": {
     "playFavourite": "★ Play favourite",

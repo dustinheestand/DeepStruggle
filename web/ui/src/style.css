@@ -1192,6 +1192,85 @@ body.player-view .view-select {
 .svg-country-node:hover {
   filter: brightness(1.25);
 }
+.svg-country-node.battleground rect.bg-outer-frame {
+  pointer-events: none;
+  filter: drop-shadow(0 0 2.2px rgba(168, 85, 247, 0.85));
+}
+.svg-country-node .svg-bg-star,
+.svg-country-node .svg-bg-pill {
+  pointer-events: none;
+}
+
+/* Map BG label toggle button (shared preference ts.ui.bgBadge). */
+.btn-bg-toggle {
+  font-size: 10px !important;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+}
+.btn-bg-toggle.on {
+  background: #7C3AED !important;
+  border-color: #E9D5FF !important;
+  color: #FFFFFF !important;
+}
+
+/* Shared battleground accents in HUD target list. */
+.bg-star { color: #FDE047; margin-right: 1px; }
+.bg-pill {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  margin-left: 5px;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  color: #FFFFFF;
+  background: #9333EA;
+  border: 1px solid #E9D5FF;
+  border-radius: 3px;
+  padding: 1px 4px;
+  vertical-align: 1px;
+}
+body.show-bg-labels .bg-pill { display: inline-flex; }
+.btn-target-bg {
+  border-left: 3px solid #A855F7 !important;
+  background: linear-gradient(90deg, rgba(124, 58, 237, 0.22) 0%, var(--bg-card) 100%) !important;
+}
+
+/* Prominent Private Notes Panel in the right sidebar. */
+.notes-panel {
+  border-left: 3px solid rgba(245, 158, 11, 0.45);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.06) 0%, var(--bg-card) 100%);
+}
+.notes-panel.has-notes {
+  border-color: rgba(245, 158, 11, 0.55);
+  border-left: 4px solid var(--border-highlight);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.12) 0%, var(--bg-card) 100%);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.15);
+}
+.notes-panel.collapsed .notes-panel-header { margin-bottom: 0; }
+.notes-panel-title { color: var(--border-highlight); display: flex; align-items: center; gap: 4px; }
+.notes-panel-controls { display: flex; align-items: center; gap: 5px; }
+.notes-sync-status { font-size: 10px; color: var(--text-muted); white-space: nowrap; }
+.btn-xs { font-size: 10px; padding: 2px 6px; min-height: 20px; }
+.notes-panel-controls .btn-icon.btn-xs { width: 22px; height: 22px; padding: 0; font-size: 11px; }
+.notes-textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  font: 12.5px/1.45 var(--font-sans);
+  color: var(--text-main);
+  background: rgba(9, 13, 22, 0.72);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 7px 9px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.notes-textarea:focus {
+  outline: none;
+  border-color: var(--border-highlight);
+}
 
 /* Hovering a country lights it and its neighbours, and the lines between them. */
 #ts-map-svg.country-hovering .svg-country-node:not(.hover-focus):not(.hover-neighbour) {
@@ -2587,7 +2666,7 @@ body.drop-target #map-container { outline: 3px dashed var(--warning); outline-of
 
 /* Region buttons under the zoom controls (map_view.ts zoomToRegion), each in its region's colour. */
 .map-region-jump {
-  position: absolute; top: 120px; left: 12px; z-index: 5;
+  position: absolute; top: 156px; left: 12px; z-index: 5;
   display: flex; flex-direction: column; gap: 3px;
 }
 .map-region-jump button {
@@ -2637,7 +2716,7 @@ body.drop-target #map-container { outline: 3px dashed var(--warning); outline-of
 /* Touch: bigger targets for the map's buttons. */
 @media (pointer: coarse) {
   .map-viewport-controls .btn-icon { width: 36px; height: 36px; font-size: 16px; }
-  .map-region-jump { top: 150px; }
+  .map-region-jump { top: 188px; }
   .map-region-jump button { width: 36px; height: 28px; font-size: 11px; }
 }
 
@@ -2673,7 +2752,7 @@ body.drop-target #map-container { outline: 3px dashed var(--warning); outline-of
   .map-viewport-controls .btn-icon { width: 32px; height: 32px; }
   .map-region-jump { top: auto; bottom: 8px; left: 8px; right: 8px; flex-direction: row; justify-content: space-between; }
   .map-region-jump button { width: auto; flex: 1; height: 30px; }
-  .map-turn-effects { top: 12px; left: 124px; right: 8px; justify-content: flex-end; }
+  .map-turn-effects { top: 12px; left: 162px; right: 8px; justify-content: flex-end; }
   .map-rolls { top: 48px; right: 8px; max-width: calc(100% - 16px); }
   .map-last-turn { left: 8px; right: 8px; bottom: 46px; }
   .bottom-bar-resizer { display: none; }

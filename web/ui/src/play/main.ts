@@ -30,7 +30,9 @@ import {
   LiveMovesEvent, OnlineGame, abandonRoom, createRoomAsking, fetchRoom, pushKey, requestReview, reviewUrl, roomSocketUrl, seatLink, setDiscordSeat, setNtfySeat,
   subscribeSeat, testDiscordWebhook, testPushSeat, unsubscribeSeat, webSocketConnect,
 } from "../game/online";
-import { ReviewMeta, RoomSnapshot, Seat, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
+import { MAX_PLAYER_NOTE, ReviewMeta, RoomSnapshot, Seat, SeatNote, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
+import { loadLocalNote, practiceNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "../game/notes";
+import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "../ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -44,7 +46,7 @@ import { EFFECT_INFO_MAP, activeEffectFlags, effectRegions, effectText } from ".
 import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
 import { describeRoll } from "../roll_tray";
-import { ABBR, CARD_H, CARD_W, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
+import { ABBR, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
 import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
 import {
   Count, HistoryEntry, HistoryPart, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot,
@@ -209,6 +211,11 @@ class PlayApp {
   private sheetKind: "outcome" | "form" | "other" | null = null;
   /** Step range currently shown in an open outcome modal (1-based, inclusive). */
   private outcomeRange: { from: number; to: number } | null = null;
+  /** Private per-seat scratchpad notes for the active game (synced via the relay online). */
+  private noteText = "";
+  private noteDirty = false;
+  private noteSendTimer: ReturnType<typeof setTimeout> | null = null;
+  private noteEditing = false;
   /** A region as a grid of cards or as a map (region_map.ts); this device's choice. */
   private regionView: "grid" | "map" = (() => {
     // "cards" is what the grid was called at first.
@@ -216,6 +223,8 @@ class PlayApp {
   })();
 
   async boot() {
+    initUiPrefs();
+    onShowBgBadgeChange(() => this.syncBgBadgeToggles());
     const p = new URLSearchParams(location.search);
     this.room = p.get("room") || "";
     this.seat = p.get("seat") || "";
@@ -272,11 +281,20 @@ class PlayApp {
            <button class="btn btn-secondary" data-notify>${t("app:play.notifyConfigure")}</button>
          </div>`
       : "";
+    const displaySection = `<h2>${t("app:prefs.displayTitle")}</h2>
+      <label class="pref-row">
+        <span class="pref-text">
+          <span class="pref-title">${t("app:prefs.bgBadgeTitle")}</span>
+          <span class="play-dim pref-desc">${t("app:prefs.bgBadgeDesc")}</span>
+        </span>
+        <input type="checkbox" class="pref-check" data-pref-bg-badge ${getShowBgBadge() ? "checked" : ""}>
+      </label>`;
     this.main().innerHTML = `<div class="play-start">
       <h1>Twilight Struggle</h1>
       ${online}
       ${this.gamesHtml()}
       ${notifySection}
+      ${displaySection}
       <h2>${t("app:play.practiceTitle")}</h2>
       <p class="play-dim">${t("app:play.practiceText")}</p>
       <button class="btn btn-secondary btn-big" data-start="practice">${t("app:play.practice")}</button>
@@ -302,6 +320,7 @@ class PlayApp {
       if (what === "practice") {
         document.body.classList.remove("play-starting");
         this.practice = true;
+        this.loadCachedNote();
         startOnlineGame(this.session, Math.floor(Math.random() * 1_000_000));
         this.update();
         return;
@@ -452,11 +471,12 @@ class PlayApp {
     const s = this.session;
     this.online = new OnlineGame(webSocketConnect(roomSocketUrl(PLAY_ENDPOINT, this.room, this.seat)), {
       steps: () => sessionSteps(s),
-      start: (seed, _side, roomEngine) => {
+      start: (seed, side, roomEngine) => {
         startOnlineGame(s, seed);
         this.boardDirty = true;
         this.committed = 0;
         this.pendingHeadline = null;
+        this.loadCachedNote(side);
         if (this.sheetKind === "outcome") this.closeSheet();
         queueMicrotask(() => {
           this.rememberGame();
@@ -489,6 +509,7 @@ class PlayApp {
         this.lastReviewsKey = revKey;
       },
       liveMoves: (info) => this.onLiveMoves(info),
+      noteChanged: (note, fromSync) => this.onRemoteNote(note, fromSync),
       pushable: () => this.committed,
       next: () => this.nextToMove(),
       activity: () => {
@@ -504,11 +525,15 @@ class PlayApp {
       const visible = document.visibilityState === "visible";
       this.online?.setVisible(visible);
       if (visible) this.online?.wake(true);
+      else this.flushNoteToRelay();
     };
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("online", wake);
     window.addEventListener("pageshow", e => { if (e.persisted) wake(); });
-    window.addEventListener("pagehide", () => this.online?.setVisible(false));
+    window.addEventListener("pagehide", () => {
+      this.flushNoteToRelay();
+      this.online?.setVisible(false);
+    });
     // Any tap is a sign of life for the other player (no more than that is sent).
     document.addEventListener("pointerdown", () => this.online?.activity(), { passive: true });
   }
@@ -1330,12 +1355,157 @@ class PlayApp {
   private renderTabs() {
     const resign = document.querySelector<HTMLElement>("[data-resign]");
     if (resign) resign.hidden = !this.online?.side || this.online.seed === null || !!this.online.abandoned || !!this.full?.is_terminal;
+    const notesBtn = document.querySelector<HTMLButtonElement>(".play-notes-btn");
+    if (notesBtn) {
+      const hasNotes = this.noteText.trim().length > 0;
+      notesBtn.classList.toggle("has-notes", hasNotes);
+      notesBtn.setAttribute("aria-label", t("app:notes.title"));
+      notesBtn.title = t("app:notes.title");
+    }
     const handCount = this.shown?.hands?.[this.viewSide]?.length ?? 0;
     document.querySelectorAll<HTMLButtonElement>("button.play-tab[data-tab]").forEach(b => {
       b.classList.toggle("active", b.dataset.tab === this.tab);
       if (b.dataset.tab === "hand") b.textContent = `${t("app:play.tabHand")} (${handCount})`;
       if (b.dataset.tab === "board") b.textContent = t("app:play.tabBoard");
       if (b.dataset.tab === "history") b.textContent = t("app:play.tabHistory");
+    });
+  }
+
+  // ---- notes ----------------------------------------------------------------------------------
+
+  private noteStorageKey(sideOverride?: Seat): string | null {
+    if (this.practice) return practiceNoteKey();
+    const side = sideOverride ?? this.me;
+    if (this.room && side) return roomNoteKey(this.room, side);
+    return null;
+  }
+
+  private loadCachedNote(sideOverride?: Seat) {
+    const key = this.noteStorageKey(sideOverride);
+    const saved = key ? loadLocalNote(key) : null;
+    this.noteText = saved?.text ?? "";
+    this.noteDirty = !!saved?.dirty;
+  }
+
+  private noteSyncStatusText(): string {
+    if (!this.online || this.practice) return t("app:notes.statusLocal");
+    if (this.noteDirty) return this.online.status === "online" ? t("app:notes.statusSyncing") : t("app:notes.statusOffline");
+    return t("app:notes.statusSynced");
+  }
+
+  private onRemoteNote(remote: SeatNote | null, fromSync: boolean) {
+    const key = this.noteStorageKey();
+    if (!key) return;
+    const prev = this.noteText;
+    const r = reconcileRemoteNote(key, remote, fromSync);
+    this.noteText = r.text;
+    this.noteDirty = r.dirty;
+    if (r.pushToRelay) this.online?.sendNote(r.text);
+    this.renderTabs();
+    this.refreshNotesCardInPlace();
+    if (this.noteEditing) {
+      const input = document.getElementById("play-notes-input") as HTMLTextAreaElement | null;
+      if (input && !this.noteDirty && (document.activeElement !== input || input.value === prev)) {
+        input.value = this.noteText;
+      }
+      this.refreshNotesSheetMeta();
+    }
+  }
+
+  private editNoteLocally(text: string) {
+    const clean = text.slice(0, MAX_PLAYER_NOTE);
+    this.noteText = clean;
+    const key = this.noteStorageKey();
+    const isOnline = !!this.online && !this.practice;
+    this.noteDirty = isOnline;
+    if (key) saveLocalNote(key, clean, isOnline);
+    this.renderTabs();
+    this.refreshNotesCardInPlace();
+    this.refreshNotesSheetMeta();
+    if (isOnline) {
+      if (this.noteSendTimer) clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = setTimeout(() => this.flushNoteToRelay(), 400);
+    }
+  }
+
+  private flushNoteToRelay() {
+    if (this.noteSendTimer) {
+      clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = null;
+    }
+    if (this.online && !this.practice && this.noteDirty) {
+      this.online.sendNote(this.noteText);
+    }
+  }
+
+  private notesCardHtml(): string {
+    const hasNotes = this.noteText.trim().length > 0;
+    if (!hasNotes) {
+      return `<button type="button" class="notes-card notes-empty" data-edit-notes>
+        <span class="notes-card-title">📝 ${escapeHtml(t("app:notes.title"))}</span>
+        <span class="notes-card-placeholder">${escapeHtml(t("app:notes.placeholderShort"))}</span>
+        <span class="notes-card-edit">+ ${escapeHtml(t("app:notes.add"))}</span>
+      </button>`;
+    }
+    const syncBadge = this.online && !this.practice && this.noteDirty
+      ? `<span class="notes-card-sync">${escapeHtml(this.noteSyncStatusText())}</span>` : "";
+    return `<div class="notes-card has-notes" data-edit-notes role="button" tabindex="0">
+      <div class="notes-card-head">
+        <span class="notes-card-title">📝 ${escapeHtml(t("app:notes.title"))}</span>
+        ${syncBadge}
+        <span class="notes-card-edit">${escapeHtml(t("app:notes.edit"))}</span>
+      </div>
+      <div class="notes-card-body">${escapeHtml(this.noteText)}</div>
+    </div>`;
+  }
+
+  private refreshNotesCardInPlace() {
+    const el = this.main().querySelector(".notes-card");
+    if (!el) return;
+    const wrap = document.createElement("div");
+    wrap.innerHTML = this.notesCardHtml();
+    if (wrap.firstElementChild) el.replaceWith(wrap.firstElementChild);
+  }
+
+  private refreshNotesSheetMeta() {
+    const status = document.getElementById("play-notes-status");
+    if (status) status.textContent = this.noteSyncStatusText();
+    const clearBtn = document.querySelector<HTMLButtonElement>("[data-notes-clear]");
+    if (clearBtn) clearBtn.disabled = this.noteText.length === 0;
+  }
+
+  private openNotesSheet() {
+    const privacy = this.online && !this.practice && this.me
+      ? t("app:notes.privacyOnline", { side: sideName(this.me) })
+      : t("app:notes.privacyLocal");
+    this.noteEditing = true;
+    this.sheet(`<div class="notes-sheet">
+      <h2>📝 ${escapeHtml(t("app:notes.sheetTitle"))}</h2>
+      <p class="play-dim notes-privacy">${escapeHtml(privacy)}</p>
+      <textarea id="play-notes-input" class="notes-textarea" rows="6" maxlength="${MAX_PLAYER_NOTE}"
+        placeholder="${escapeHtml(t("app:notes.placeholder"))}">${escapeHtml(this.noteText)}</textarea>
+      <div class="notes-sheet-foot">
+        <span id="play-notes-status" class="play-dim notes-status">${escapeHtml(this.noteSyncStatusText())}</span>
+        <div class="notes-sheet-actions">
+          <button type="button" class="btn btn-secondary" data-notes-clear ${this.noteText.length ? "" : "disabled"}>${escapeHtml(t("app:notes.clear"))}</button>
+          <button type="button" class="btn btn-primary" data-close-sheet>${escapeHtml(t("app:notes.done"))}</button>
+        </div>
+      </div>
+    </div>`, "form");
+    const input = document.getElementById("play-notes-input") as HTMLTextAreaElement | null;
+    if (input) {
+      input.addEventListener("input", () => this.editNoteLocally(input.value));
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  }
+
+  private syncBgBadgeToggles() {
+    const on = getShowBgBadge();
+    document.querySelectorAll<HTMLInputElement>("[data-pref-bg-badge]").forEach(el => { el.checked = on; });
+    document.querySelectorAll<HTMLButtonElement>("[data-toggle-bg-badge]").forEach(el => {
+      el.classList.toggle("on", on);
+      el.setAttribute("aria-pressed", String(on));
     });
   }
 
@@ -1448,7 +1618,8 @@ class PlayApp {
       </div>`;
     }).join("");
     const effects = globalFlags.map(f => this.effectChipHtml(f)).join("");
-    return `${this.whatHappenedHtml()}
+    return `${this.notesCardHtml()}
+      ${this.whatHappenedHtml()}
       ${this.spaceHtml()}
       <div class="tiles">${tiles}</div>
       ${effects ? `<div class="effects"><div class="play-label">${t("app:play.effects")}</div>${effects}</div>` : ""}
@@ -1544,8 +1715,10 @@ class PlayApp {
     const ctl = n?.controlled_by ?? "NONE";
     const name = escapeHtml(countryName(id, SHORT_NAMES[meta.name] ?? meta.name));
     const tag = o.legal ? "button" : "div";
+    const bgStar = meta.battleground ? `<span class="bg-star" aria-hidden="true">★</span>` : "";
+    const bgPill = meta.battleground ? `<span class="bg-pill">BG</span>` : "";
     return `<${tag} class="ccard ${o.legal ? "ccard-legal" : ""} ctl-${sideCls(ctl) || "none"} ${meta.battleground ? "ccard-bg" : ""}" data-info="${id}"${o.legal ? ` data-target="${id}"` : ""}>
-      <div class="ccard-head"><span class="ccard-name">${name}</span>${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
+      <div class="ccard-head">${bgStar}<span class="ccard-name">${name}</span>${bgPill}${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
       <div class="ccard-row"><span class="stab">${meta.stability}</span>
         <span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></div>
     </${tag}>`;
@@ -1594,10 +1767,14 @@ class PlayApp {
       : s.decision_context.resolving_card ? t("app:play.choose") : "+1";
     const changed = new Map((s.last_turn?.countries || []).map(x => [x.id, x]));
     const byId = countriesById(s);
-    const toggle = `<div class="view-toggle" role="group">
+    const bgOn = getShowBgBadge();
+    const controls = `<span class="region-controls">
+      <button type="button" class="btn-bg-toggle ${bgOn ? "on" : ""}" data-toggle-bg-badge aria-pressed="${bgOn}" title="${escapeHtml(t("app:prefs.bgBadgeDesc"))}">BG</button>
+      <span class="view-toggle" role="group">
         <button class="${this.regionView === "grid" ? "on" : ""}" data-region-view="grid">${t("app:play.viewGrid")}</button>
         <button class="${this.regionView === "map" ? "on" : ""}" data-region-view="map">${t("app:play.viewMap")}</button>
-      </div>`;
+      </span>
+    </span>`;
     const regEffects = activeEffectFlags(s)
       .filter(f => effectRegions(f, s).includes(region))
       .map(f => this.effectChipHtml(f, true))
@@ -1609,7 +1786,7 @@ class PlayApp {
         <span class="tile-net">${this.netHtml(slot)}</span>
       </div>
       <div class="tile-line">${this.valuesHtml(slot)}</div>
-      <div class="tile-line">${this.standingHtml(slot)} · ${t("app:play.scoringCard")} ${this.whereHtml(slot)} ${toggle}</div>
+      <div class="tile-line region-bar"><span>${this.standingHtml(slot)} · ${t("app:play.scoringCard")} ${this.whereHtml(slot)}</span>${controls}</div>
       ${regEffects ? `<div class="region-effects">${regEffects}</div>` : ""}`;
     const seaRemoved = isSeaScoringRemoved(s);
     if (this.regionView === "map") {
@@ -1634,10 +1811,10 @@ class PlayApp {
     const seaIds = new Set(MAP_METADATA.countries.filter(c => (c.subregions || []).includes(SE_ASIA.name)).map(c => c.id));
     const pad = 7;
     const tint = m.spots.filter(p => seaIds.has(p.id))
-      .map(p => `<rect x="${p.x - pad}" y="${p.y - pad}" width="${CARD_W + 2 * pad}" height="${CARD_H + 2 * pad}" rx="10"/>`).join("");
+      .map(p => `<rect x="${p.x - pad}" y="${p.y - pad}" width="${p.w + 2 * pad}" height="${p.h + 2 * pad}" rx="10"/>`).join("");
     const lines = m.linkPaths.map(d => `<path class="link" d="${d}"/>`).join("") + m.superpowers.flatMap(sp => sp.ids.map(id => {
       const q = at.get(id)!;
-      return `<line class="sp-link sp-${sideCls(sp.side)}" x1="${sp.x + SP_W / 2}" y1="${sp.y + SP_H / 2}" x2="${q.x + CARD_W / 2}" y2="${q.y + CARD_H / 2}"/>`;
+      return `<line class="sp-link sp-${sideCls(sp.side)}" x1="${sp.x + SP_W / 2}" y1="${sp.y + SP_H / 2}" x2="${q.x + q.w / 2}" y2="${q.y + q.h / 2}"/>`;
     })).join("");
     const powers = m.superpowers.map(sp =>
       `<span class="sp-node sp-${sideCls(sp.side)}" style="left:${sp.x}px;top:${sp.y}px">${escapeHtml(sideName(sp.side))}</span>`).join("");
@@ -1650,8 +1827,11 @@ class PlayApp {
       const tag = legal ? "button" : "div";
       const away = m.away.get(p.id);
       const full = escapeHtml(countryName(p.id, meta.name));
-      return `<${tag} class="mcard ${legal ? "mcard-legal" : ""} ${meta.battleground ? "mcard-bg" : ""}" style="left:${p.x}px;top:${p.y}px" title="${legal ? `${escapeHtml(verb)}: ` : ""}${full}" data-info="${p.id}"${legal ? ` data-target="${p.id}"` : ""}>
-        <span class="mc-head"><span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(p.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
+      const bgBar = meta.battleground ? `<span class="mc-bg-bar"><span class="bg-pill">★ BG</span></span>` : "";
+      const bgStar = meta.battleground ? `<span class="mc-bg-star" aria-hidden="true">★</span>` : "";
+      return `<${tag} class="mcard ${legal ? "mcard-legal" : ""} ${meta.battleground ? "mcard-bg" : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px" title="${legal ? `${escapeHtml(verb)}: ` : ""}${full}" data-info="${p.id}"${legal ? ` data-target="${p.id}"` : ""}>
+        ${bgBar}
+        <span class="mc-head">${bgStar}<span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(p.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
         <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
         ${away ? `<span class="mc-away">→${escapeHtml(away.join(", "))}</span>` : ""}
       </${tag}>`;
@@ -2072,7 +2252,7 @@ class PlayApp {
       }
       if (e.key !== "Enter" && e.key !== " ") return;
       const el = e.target as HTMLElement | null;
-      if (el?.matches("[data-region][role='button']")) {
+      if (el?.matches("[data-region][role='button'], [data-edit-notes][role='button']")) {
         e.preventDefault();
         el.click();
       }
@@ -2121,6 +2301,10 @@ class PlayApp {
     }));
     document.getElementById("play-sheet-close")!.addEventListener("click", () => this.closeSheet());
     document.getElementById("play-sheet")!.addEventListener("click", e => { if (e.target === e.currentTarget) this.closeSheet(); });
+    document.addEventListener("change", e => {
+      const el = e.target as HTMLInputElement;
+      if (el.matches("[data-pref-bg-badge]")) setShowBgBadge(el.checked);
+    });
     // Everything drawn from state is redrawn often: one listener on the document.
     document.addEventListener("click", e => {
       const el = e.target as HTMLElement;
@@ -2175,6 +2359,19 @@ class PlayApp {
         this.renderMain();
         return;
       }
+      if (el.closest("[data-edit-notes]")) return this.openNotesSheet();
+      if (el.closest("[data-notes-clear]")) {
+        const input = document.getElementById("play-notes-input") as HTMLTextAreaElement | null;
+        if (input) input.value = "";
+        this.editNoteLocally("");
+        this.flushNoteToRelay();
+        input?.focus();
+        return;
+      }
+      if (el.closest("[data-toggle-bg-badge]")) {
+        setShowBgBadge(!getShowBgBadge());
+        return;
+      }
       if (el.closest("[data-notify]")) return this.openNotificationsSheet();
       if (el.closest("[data-notify-browser]")) return void this.enableBrowserNotifications();
       if (el.closest("[data-notify-off]")) return void this.disableBrowserNotifications();
@@ -2216,6 +2413,10 @@ class PlayApp {
   }
 
   private closeSheet() {
+    if (this.noteEditing) {
+      this.noteEditing = false;
+      this.flushNoteToRelay();
+    }
     this.sheetKind = null;
     this.outcomeRange = null;
     const sheet = document.getElementById("play-sheet")!;
