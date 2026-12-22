@@ -275,10 +275,19 @@ class Board {
     const out: Line[] = [];
     const draws: Record<string, CardArg[]> = { US: [], USSR: [] };
     const drawKeys: Record<string, string[]> = { US: [], USSR: [] };
+    const knownDraws: Record<string, CardArg[]> = { US: [], USSR: [] };
+    const knownDrawKeys: Record<string, string[]> = { US: [], USSR: [] };
     const reshuffledKeys: string[] = [];
     const addedKeys: string[] = [];
     let reshuffled = 0;
     let added = 0;
+    let hasReshuffle = false;
+    for (const c of this.cards.values()) {
+      if (c.from === "DISCARD_PILE" && (c.to === "DRAW_DECK" || c.to === "HAND_US_UNKNOWN" || c.to === "HAND_USSR_UNKNOWN")) {
+        hasReshuffle = true;
+        break;
+      }
+    }
     for (const [id, c] of this.cards) {
       const { from, to } = c;
       if (from === to || to === "HEADLINE_COMMITTED") continue;
@@ -289,7 +298,22 @@ class Board {
       const hf = HAND.exec(from);
       const ht = HAND.exec(to);
       const key = `card:${id}`;
-      if (from === "DRAW_DECK" && ht) { draws[ht[1]].push(c.card); drawKeys[ht[1]].push(key); continue; }
+      // Cards dealt from the deck -- including cards added for a new era (UNAVAILABLE -> HAND_*)
+      // or reshuffled from the discard pile on the same step (DISCARD_PILE -> HAND_* with a
+      // reshuffle; SALT Negotiations retrieves from the discard pile with no reshuffle and stays
+      // `toHand`). Draws that end in `HAND_*_KNOWN` (deck exhaustion, Aldrich Ames) use their own
+      // message key so History shows them even when ordinary private draws are quiet.
+      const fromDeck = from === "DRAW_DECK" || from === "UNAVAILABLE" || (from === "DISCARD_PILE" && hasReshuffle);
+      if (fromDeck && ht) {
+        if (ht[2] === "KNOWN") {
+          knownDraws[ht[1]].push(c.card);
+          knownDrawKeys[ht[1]].push(key);
+        } else {
+          draws[ht[1]].push(c.card);
+          drawKeys[ht[1]].push(key);
+        }
+        continue;
+      }
       if (to === "DRAW_DECK" && from === "DISCARD_PILE") { reshuffled++; reshuffledKeys.push(key); continue; }
       if (to === "DRAW_DECK" && from === "UNAVAILABLE") { added++; addedKeys.push(key); continue; }
       let says: Message;
@@ -304,6 +328,12 @@ class Board {
       out.push([{ mark: "•", msg: says }, this.stepOf(key)]);
     }
     for (const side of ["US", "USSR"]) {
+      const kn = knownDraws[side].length;
+      if (kn) {
+        out.push([logLine("•", "log:card.drawsKnown", {
+          side: sideArg(side), other: sideArg(other(side)), count: kn, cards: list(knownDraws[side]),
+        }), this.stepOf(...knownDrawKeys[side])]);
+      }
       const n = draws[side].length;
       if (n) {
         out.push([logLine("•", "log:card.draws", { side: sideArg(side), count: n, cards: list(draws[side]) }),

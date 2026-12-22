@@ -70,6 +70,15 @@ def test_the_other_sides_deal_stays_hidden_once_grouped(game: Dict[str, Any]) ->
     named = {name for line in draws for name in line.split(": ", 1)[1].split(", ")}
     assert not named & unseen, named & unseen
     assert any(line.startswith("  • USSR draws") for line in _lines(game["ussr_view"]))
+    # Cards dealt into the US hand before deck exhaustion become known and appear on a drawsKnown line,
+    # while post-reshuffle draws into the USSR hand are grouped as draws rather than `to the USSR hand`.
+    known_us = set(game["known_us"])
+    assert known_us, "turn 3's deal should exhaust the deck and reveal US draws"
+    known_draws = [line for line in _lines(game["ussr_view"]) if line.startswith("  • US draws") and "(known to USSR):" in line]
+    known_named = {name for line in known_draws for name in line.split(": ", 1)[1].split(", ")}
+    assert known_named == known_us, (known_named, known_us)
+    turn_end_lines = [line for e in game["ussr_view"] if e["phase"] == "TURN_END" for line in e["lines"]]
+    assert not [line for line in turn_end_lines if line.endswith(" to the USSR hand")], turn_end_lines
 
 
 def test_a_line_names_the_step_it_can_be_matched_to(game: Dict[str, Any]) -> None:

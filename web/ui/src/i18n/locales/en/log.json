@@ -194,6 +194,8 @@
     },
     "draws_one": "{{side}} draws {{count}} card: {{cards}}",
     "draws_other": "{{side}} draws {{count}} cards: {{cards}}",
+    "drawsKnown_one": "{{side}} draws {{count}} card (known to {{other}}): {{cards}}",
+    "drawsKnown_other": "{{side}} draws {{count}} cards (known to {{other}}): {{cards}}",
     "newEra": "{{n}} cards of the new era shuffled into the draw deck",
     "reshuffled": "The discard pile ({{n}} cards) reshuffled into the draw deck"
   }

@@ -551,13 +551,16 @@ export function outcomeForSteps(
       const items = matched.map(m => m.item);
       const vp = items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
       const defcon = defconFromItems(items);
+      const extraFacts = notableLinesWithSteps(e)
+        .filter(n => n.step === null || inRange(n.step))
+        .map(n => n.line);
       const notes = e.lines.filter((l, idx) => (e.steps[idx] === null || inRange(e.steps[idx])) && isOutcomeNote(l, true));
       out.push({
         entry: e,
         rolls: [],
         upshot: { regions: [], countries: [], vp, defcon },
         parts: [],
-        extraFacts: [],
+        extraFacts,
         notes,
         sliced: false,
       });

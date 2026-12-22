@@ -11,7 +11,7 @@ import { GameSession } from "../../../web/ui/src/game/session";
 import { redactState } from "../../../web/ui/src/game/view";
 import { startOnlineGame, nextTurnNote } from "../../../web/ui/src/game/online_session";
 import { renderEnglish } from "../../../web/ui/src/i18n";
-import { lineEnglish } from "../../../web/ui/src/game/log";
+import { cardsIn, lineEnglish } from "../../../web/ui/src/game/log";
 import {
   REGIONS, SCORING_VALUES, countriesById, roundsIn, history, notableLines, outcomeForSteps, regionCounts, revealed,
   sinceLastMove,
@@ -447,6 +447,69 @@ const outcomeMultiAndHlOk =
   renderEnglish(hlRevealOut[0].entry.title).startsWith("Headlines: ") &&
   hlRevealOut[0].parts.some(p => p.notes.some(l => l.msg.key === "log:headline.order"));
 
+// On a Turn End deal that exhausts the deck, collapsed History (`notableLines`) and Turn End
+// outcome facts must name every card newly known in both hands (both held cards and cards drawn
+// before exhaustion), and must not leak private post-reshuffle or new-era draws as `toHand`.
+const turnEndKnownOk = (() => {
+  const DRAW_DECK = 1;
+  // Turn 2 AR6: US holds 2 cards (plays 1, holds 1); USSR holds 2 unknown cards; 6 cards in DRAW_DECK
+  // (3 dealt to USSR, 3 to US -> exhausts deck -> reshuffles discard -> finishes deal).
+  const exhaustSess = makeActionRoundSession(2, 1, [RED_SCARE, 4], [8, 9], save => {
+    save.action_round = 6;
+    (save.us_influence as number[])[ITALY] = 2;
+    (save.ussr_influence as number[])[ITALY] = 0;
+    const locs = save.card_locations as number[];
+    let kept = 0;
+    for (let cid = 1; cid <= 110; cid++) {
+      if (locs[cid] === DRAW_DECK) {
+        if (kept < 6) kept++;
+        else locs[cid] = DISCARD;
+      }
+    }
+  });
+  applyMust(exhaustSess, DT.SELECT_CARD, RED_SCARE);
+  applyMust(exhaustSess, DT.SELECT_PLAY_MODE, RES.OPS_INFLUENCE);
+  applyMust(exhaustSess, DT.POINT_NODE, ITALY);
+  applyMust(exhaustSess, DT.POINT_NODE, ITALY);
+  applyMust(exhaustSess, DT.POINT_NODE, ITALY);
+  applyMust(exhaustSess, DT.POINT_NODE, ITALY);
+  const exhaustShown = redactState(exhaustSess.state(), "US");
+  const exhaustHist = history(engine, exhaustSess.start!, exhaustSess.steps, exhaustShown.action_logs || []);
+  const exhaustTe = exhaustHist.find(e => e.entry.phase === "TURN_END");
+  if (!exhaustTe) return false;
+  const knownUssr = new Set(exhaustShown.hands.USSR);
+  if (knownUssr.size !== 5) return false; // 2 held + 3 drawn before exhaustion
+  const facts = notableLines(exhaustTe.entry);
+  if (facts.some(l => l.msg.key === "log:card.toHand")) return false;
+  if (!facts.some(l => l.msg.key === "log:card.drawsKnown")) return false;
+  const shownIds = new Set(facts.flatMap(l => cardsIn(l.msg).map(c => c.card)));
+  for (const id of knownUssr) if (!shownIds.has(id)) return false;
+  const exhaustOut = outcomeForSteps(
+    engine, exhaustSess.start!, exhaustSess.steps, exhaustShown.action_logs || [], exhaustTe.step, exhaustTe.step,
+  ).find(o => o.entry.phase === "TURN_END");
+  if (!exhaustOut) return false;
+  const outIds = new Set(exhaustOut.extraFacts.flatMap(l => cardsIn(l.msg).map(c => c.card)));
+  for (const id of knownUssr) if (!outIds.has(id)) return false;
+
+  // Turn 3 AR6 -> Turn 4 (Mid War added from UNAVAILABLE, no exhaustion): no `toHand` noise in collapsed History.
+  const midWarSess = makeActionRoundSession(3, 1, [RED_SCARE, 4], [8, 9], save => {
+    save.action_round = 6;
+    (save.us_influence as number[])[ITALY] = 2;
+    (save.ussr_influence as number[])[ITALY] = 0;
+  });
+  applyMust(midWarSess, DT.SELECT_CARD, RED_SCARE);
+  applyMust(midWarSess, DT.SELECT_PLAY_MODE, RES.OPS_INFLUENCE);
+  applyMust(midWarSess, DT.POINT_NODE, ITALY);
+  applyMust(midWarSess, DT.POINT_NODE, ITALY);
+  applyMust(midWarSess, DT.POINT_NODE, ITALY);
+  applyMust(midWarSess, DT.POINT_NODE, ITALY);
+  const midShown = redactState(midWarSess.state(), "US");
+  const midHist = history(engine, midWarSess.start!, midWarSess.steps, midShown.action_logs || []);
+  const midTe = midHist.find(e => e.entry.phase === "TURN_END");
+  if (!midTe || notableLines(midTe.entry).length !== 0) return false;
+  return true;
+})();
+
 const checks = {
   entries: h.length > 20,
   regions_told: h.some(e => e.upshot.regions.length > 0),
@@ -470,6 +533,7 @@ const checks = {
   outcome_realign_slice: outcomeRealignSliceOk,
   outcome_turn_end_cross: outcomeTurnEndCrossOk,
   outcome_multi_and_hl: outcomeMultiAndHlOk,
+  turn_end_known_draws: turnEndKnownOk,
   reveals: reveals > 0,
   scoring_values: scoringValuesOk,
   rounds: roundsOk && roundsSeen > 0,

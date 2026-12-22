@@ -40,11 +40,13 @@ const plays = s.logs.filter(l => l.kind === "play").length;
 // The cards dealt into the US hand unseen by the USSR (a deal that empties the deck reveals both
 // hands, so not every dealt card is one).
 const unseenUs = s.logs.flatMap(l => l.details ?? []).map(lineEnglish)
-  .map(d => /^  • Card #\d+ \((.*)\) moved: DRAW_DECK -> HAND_US_UNKNOWN$/.exec(d)?.[1]).filter(Boolean);
+  .map(d => /^  • Card #\d+ \((.*)\) moved: (?:DRAW_DECK|DISCARD_PILE|UNAVAILABLE) -> HAND_US_UNKNOWN$/.exec(d)?.[1]).filter(Boolean);
+const knownUs = s.logs.flatMap(l => l.details ?? []).map(lineEnglish)
+  .map(d => /^  • Card #\d+ \((.*)\) moved: DRAW_DECK -> HAND_US_KNOWN$/.exec(d)?.[1]).filter(Boolean);
 console.log(JSON.stringify({
   entries: groupLog(s.logs).map(englishEntry),
   ussr_view: groupLog(redactLogs(s.logs, "USSR")).map(englishEntry),
-  influence, plays, unseen_us: unseenUs,
+  influence, plays, unseen_us: unseenUs, known_us: knownUs,
   vp: (end.victory_points ?? 0) - (start.victory_points ?? 0),
   terminal: engine.isTerminal(),
 }));
