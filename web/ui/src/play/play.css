@@ -841,8 +841,7 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 .mcard-ghost-bg .mc-name { font-size: 9px; }
 .mcard-ghost .mc-stab { border-style: dashed; opacity: 0.8; font-size: 8.5px; padding: 0 2px; }
 .mcard-ghost .mc-ghost-star { color: rgba(253, 224, 71, 0.7); font-size: 8px; line-height: 1; flex: none; }
-.mcard-ghost .mc-row .inf { border-color: rgba(42, 54, 84, 0.7); }
-.mcard-ghost .mc-row .inf.ctl { opacity: 0.9; }
+.mcard-ghost .mc-row .inf { border-color: rgba(42, 54, 84, 0.7); opacity: 0.55; }
 .rmap-links line.sp-link { stroke-width: 2; stroke-dasharray: 4 3; }
 .rmap-links line.sp-us { stroke: var(--us); }
 .rmap-links line.sp-ussr { stroke: var(--ussr); }
