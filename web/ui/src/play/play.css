@@ -857,17 +857,17 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 .sea-tint rect { fill: #f59e0b; }
 .sea-key { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; background: rgba(245, 158, 11, 0.5); }
 
-/* Western / Eastern Europe dividing line on Europe's map (passes behind Finland and Austria). */
+/* Western / Eastern Europe dividing line on Europe's map (teal border behind Finland, Austria, and links). */
 .europe-divide-halo {
   fill: none;
-  stroke: rgba(148, 163, 184, 0.22);
+  stroke: rgba(20, 184, 166, 0.18);
   stroke-width: 7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .europe-divide-line {
   fill: none;
-  stroke: #cbd5e1;
+  stroke: #14b8a6;
   stroke-width: 2;
   stroke-dasharray: 6 4;
   stroke-linecap: round;
@@ -875,7 +875,7 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
   opacity: 0.9;
 }
 .europe-divide-label {
-  fill: #94a3b8;
+  fill: #5eead4;
   font-size: 6.5px;
   font-weight: 800;
   letter-spacing: 0.01em;
@@ -884,6 +884,7 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
   stroke: var(--bg);
   stroke-width: 3px;
   stroke-linejoin: round;
+  opacity: 0.9;
 }
 
 /* The Space Race track (showSpace), top box first. */

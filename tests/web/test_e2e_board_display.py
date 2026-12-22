@@ -312,11 +312,16 @@ def test_europe_dividing_line_runs_behind_finland_and_austria(browser: Any, site
     result = page.evaluate("""() => {
       const svg = document.getElementById('ts-map-svg');
       const divide = svg.querySelector('#europe-divide');
+      const dividePaths = divide?.querySelector('.europe-divide-paths');
+      const lines = svg.querySelector('#adjacency-lines');
       const nodes = svg.querySelector('#country-nodes');
       const line = divide?.querySelector('path.europe-divide-line');
+      const maskLines = svg.querySelectorAll('#europe-divide-mask line').length;
       const labels = [...(divide?.querySelectorAll('text.europe-divide-label') || [])].map(el => el.textContent);
-      // DOM order: #europe-divide comes before #country-nodes so the line renders behind the cards.
+      // DOM order: #europe-divide comes before both #adjacency-lines and #country-nodes.
+      const behindLines = !!(divide && lines && (divide.compareDocumentPosition(lines) & Node.DOCUMENT_POSITION_FOLLOWING));
       const behindNodes = !!(divide && nodes && (divide.compareDocumentPosition(nodes) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const masked = dividePaths?.getAttribute('mask') === 'url(#europe-divide-mask)';
       const len = line.getTotalLength();
       const samples = [];
       for (let i = 0; i <= 400; i++) {
@@ -332,9 +337,10 @@ def test_europe_dividing_line_runs_behind_finland_and_austria(browser: Any, site
           hits.push(node.getAttribute('data-name'));
         }
       }
-      return { behindNodes, labels, hits };
+      return { behindLines, behindNodes, masked, maskLines, labels, hits };
     }""")
-    assert result["behindNodes"], result
+    assert result["behindLines"] and result["behindNodes"], result
+    assert result["masked"] and result["maskLines"] > 20, result
     assert result["labels"] == ["Western Europe", "Eastern Europe"], result
     assert sorted(result["hits"]) == ["Austria", "Finland"], result
     page.close()

@@ -1976,12 +1976,21 @@ class PlayApp {
     const pad = 7;
     const tint = m.spots.filter(p => seaIds.has(p.id))
       .map(p => `<rect x="${p.x - pad}" y="${p.y - pad}" width="${p.w + 2 * pad}" height="${p.h + 2 * pad}" rx="10"/>`).join("");
+    const svgH = m.height + 4;
+    const spSegments = m.superpowers.flatMap(sp => sp.ids.map(id => {
+      const q = at.get(id)!;
+      return { side: sp.side, x1: sp.x + SP_W / 2, y1: sp.y + SP_H / 2, x2: q.x + q.w / 2, y2: q.y + q.h / 2 };
+    }));
     const lines = m.linkPaths.map(d => `<path class="link" d="${d}"/>`).join("")
       + m.ghostLinkPaths.map(d => `<path class="ghost-link" d="${d}"/>`).join("")
-      + m.superpowers.flatMap(sp => sp.ids.map(id => {
-        const q = at.get(id)!;
-        return `<line class="sp-link sp-${sideCls(sp.side)}" x1="${sp.x + SP_W / 2}" y1="${sp.y + SP_H / 2}" x2="${q.x + q.w / 2}" y2="${q.y + q.h / 2}"/>`;
-      })).join("");
+      + spSegments.map(s => `<line class="sp-link sp-${sideCls(s.side)}" x1="${s.x1}" y1="${s.y1}" x2="${s.x2}" y2="${s.y2}"/>`).join("");
+    const divideMask = m.divide
+      ? `<defs><mask id="rmap-europe-divide-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="${MAP_W}" height="${svgH}"><rect x="0" y="0" width="${MAP_W}" height="${svgH}" fill="white"/>`
+        + m.linkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="5.5" stroke-linecap="round"/>`).join("")
+        + m.ghostLinkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="5.5" stroke-linecap="round"/>`).join("")
+        + spSegments.map(s => `<line x1="${s.x1}" y1="${s.y1}" x2="${s.x2}" y2="${s.y2}" stroke="black" stroke-width="6" stroke-linecap="round"/>`).join("")
+        + `</mask></defs>`
+      : "";
     const powers = m.superpowers.map(sp =>
       `<span class="sp-node sp-${sideCls(sp.side)}" style="left:${sp.x}px;top:${sp.y}px">${escapeHtml(sideName(sp.side))}</span>`).join("");
     const cards = m.spots.map(p => {
@@ -2014,13 +2023,13 @@ class PlayApp {
       </div>`;
     }).join("");
     const dividePaths = m.divide
-      ? `<g class="europe-divide"><path class="europe-divide-halo" d="${m.divide.path}"/><path class="europe-divide-line" d="${m.divide.path}"/></g>`
+      ? `<g class="europe-divide" mask="url(#rmap-europe-divide-mask)"><path class="europe-divide-halo" d="${m.divide.path}"/><path class="europe-divide-line" d="${m.divide.path}"/></g>`
       : "";
     const divideLabels = m.divide
       ? `<g class="europe-divide-labels"><text class="europe-divide-label" x="${m.divide.westLabel[0]}" y="${m.divide.westLabel[1]}" text-anchor="end">${escapeHtml(regionName("Western Europe"))}</text><text class="europe-divide-label" x="${m.divide.eastLabel[0]}" y="${m.divide.eastLabel[1]}" text-anchor="start">${escapeHtml(regionName("Eastern Europe"))}</text></g>`
       : "";
-    return `<div class="rmap" style="width:${MAP_W}px;height:${m.height + 4}px">
-      <svg class="rmap-links" width="${MAP_W}" height="${m.height + 4}">${tint ? `<g class="sea-tint">${tint}</g>` : ""}${dividePaths}${lines}${divideLabels}</svg>${powers}${cards}${ghosts}</div>`;
+    return `<div class="rmap" style="width:${MAP_W}px;height:${svgH}px">
+      <svg class="rmap-links" width="${MAP_W}" height="${svgH}">${divideMask}${tint ? `<g class="sea-tint">${tint}</g>` : ""}${dividePaths}<g class="rmap-edge-lines">${lines}</g>${divideLabels}</svg>${powers}${cards}${ghosts}</div>`;
   }
 
   // ---- hand -----------------------------------------------------------------------------------

@@ -1284,28 +1284,28 @@ body.show-bg-labels .bg-pill { display: inline-flex; }
   stroke-dasharray: none;
 }
 
-/* Western / Eastern Europe dividing line (passes behind Finland and Austria). */
+/* Western / Eastern Europe dividing line (teal border behind Finland, Austria, and country links). */
 .europe-divide {
   pointer-events: none;
 }
 .europe-divide-halo {
   fill: none;
-  stroke: rgba(148, 163, 184, 0.22);
+  stroke: rgba(20, 184, 166, 0.18);
   stroke-width: 4.4;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .europe-divide-line {
   fill: none;
-  stroke: #CBD5E1;
+  stroke: #14B8A6;
   stroke-width: 1.5;
   stroke-dasharray: 5 3;
   stroke-linecap: round;
   stroke-linejoin: round;
-  opacity: 0.85;
+  opacity: 0.9;
 }
 .europe-divide-label {
-  fill: #94A3B8;
+  fill: #5EEAD4;
   font-size: 4.4px;
   font-weight: 800;
   letter-spacing: 0.35px;
@@ -1314,6 +1314,7 @@ body.show-bg-labels .bg-pill { display: inline-flex; }
   stroke: #0B1220;
   stroke-width: 1.8px;
   stroke-linejoin: round;
+  opacity: 0.9;
 }
 .svg-country-node.hover-neighbour rect.country-card-bg {
   stroke: #FDE68A;

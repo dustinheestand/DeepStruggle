@@ -811,7 +811,12 @@ def test_europe_dividing_line_on_play_region_map(play_phone: Any) -> None:
     info = play_phone.evaluate("""() => {
       const rmap = document.querySelector('.rmap');
       const rmapRect = rmap.getBoundingClientRect();
-      const line = rmap.querySelector('path.europe-divide-line');
+      const divide = rmap.querySelector('g.europe-divide');
+      const edges = rmap.querySelector('g.rmap-edge-lines');
+      const line = divide?.querySelector('path.europe-divide-line');
+      const behindEdges = !!(divide && edges && (divide.compareDocumentPosition(edges) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const masked = divide?.getAttribute('mask') === 'url(#rmap-europe-divide-mask)';
+      const maskShapes = rmap.querySelectorAll('#rmap-europe-divide-mask path, #rmap-europe-divide-mask line').length;
       const len = line.getTotalLength();
       const samples = [];
       for (let i = 0; i <= 400; i++) {
@@ -834,8 +839,9 @@ def test_europe_dividing_line_on_play_region_map(play_phone: Any) -> None:
           rightIn: r.right <= rmapRect.right + 1,
         };
       });
-      return { hits, labels };
+      return { behindEdges, masked, maskShapes, hits, labels };
     }""")
+    assert info["behindEdges"] and info["masked"] and info["maskShapes"] > 20, info
     assert sorted(info["hits"]) == ["AT", "FI"], info
     assert [l["text"] for l in info["labels"]] == ["Western Europe", "Eastern Europe"], info
     assert all(l["leftIn"] and l["rightIn"] for l in info["labels"]), info

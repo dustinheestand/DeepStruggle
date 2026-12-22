@@ -122,11 +122,11 @@ web/ui/
      controller's influence box outlined in white (`data-control` on the node). Not the border
      alone, because a legal target's border is replaced by the pulsing highlight.
    - **Western / Eastern Europe dividing line** (`#europe-divide`, `EUROPE_DIVIDE_POINTS` in
-     `map_view.ts`): a dashed silver-slate cartographic border drawn underneath adjacency lines
-     and country cards (with localized `Western Europe` / `Eastern Europe` captions above
-     Finland) that threads cleanly between exclusively Western and exclusively Eastern European
-     countries and passes directly behind **Finland** and **Austria** to show that both belong to
-     both subregions.
+     `map_view.ts`): a dashed teal (`#14B8A6`) cartographic border drawn underneath adjacency lines
+     and country cards (with an SVG `#europe-divide-mask` cutout so connecting lines pass cleanly
+     in front of it, and localized `Western Europe` / `Eastern Europe` captions above Finland) that
+     threads cleanly between exclusively Western and exclusively Eastern European countries and
+     passes directly behind **Finland** and **Austria** to show that both belong to both subregions.
    - **Hovering a country** dims the rest of the map, lights its neighbours and the lines to them,
      and opens a card (`showCountryTooltip`): region, subregions, stability, influence, what each
      side needs (`controlLine`: control with +n at n Ops; against the other side's control, break
@@ -847,10 +847,11 @@ web/ui/
      explicit purple `★ BG` / `BG` pill (visually distinct from Bulgaria's plain `BG` code). Solid lines join neighbours in the region; adjacent countries across region borders are shown as compact (`48x33`) dashed **ghost cards** (`.mcard-ghost`, joined by dashed `.ghost-link` paths) displaying their current US/USSR influence and control (and last-turn change dot) without counting as in-region battlegrounds or target buttons — keeping north/south ghosts outside the region perimeter (e.g. Algeria south of Europe's Spain/Italy), reserving a side lane only in sparse regions (Middle East's Afghanistan/Pakistan east of Iran) while letting Asia keep its full width with Iran tucked between Afghanistan and Pakistan, and keeping zero overlaps across all six regions. Tapping a ghost opens its details sheet (`showCountry`), which offers an *Open `<Region>` →* jump button when the country belongs to another region. Each superpower is a pill placed where its
      dashed lines to the countries beside it are shortest without crossing a card or sitting on a
      neighbour line (Europe's USSR between FI, PL and RO). Southeast Asia is tinted, its counts on a
-     line of their own. Europe's map draws a matching dashed Western / Eastern Europe dividing line
-     (`buildEuropeDivide` in `region_map.ts`, `.europe-divide-line` behind cards with localized
-     `Western Europe` / `Eastern Europe` labels) that passes behind Finland and Austria and stays
-     clear of every other card. The layout depends only on the map, so it is the same on every phone. As
+     line of their own. Europe's map draws a matching dashed teal Western / Eastern Europe dividing
+     line (`buildEuropeDivide` in `region_map.ts`, `.europe-divide-line` masked by
+     `#rmap-europe-divide-mask` so country connection lines pass cleanly in front of it, behind
+     Finland and Austria and clear of every other card, with localized `Western Europe` / `Eastern
+     Europe` labels). The layout depends only on the map, so it is the same on every phone. As
      *Grid*, the countries are a grid of cards (short names as on the map, `SHORT_NAMES`), the
      stability and both Influence boxes on each. Either way a target's whole card is the button.
    - **A country's details** (`showCountry`, the sheet): region, stability, Influence, what each side

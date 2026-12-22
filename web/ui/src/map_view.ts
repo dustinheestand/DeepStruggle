@@ -555,11 +555,21 @@ export class MapView {
     this.hideRegionTooltip();
     this.svg.innerHTML = "";
 
-    // 0. Western / Eastern Europe Dividing Line (passes behind Finland & Austria)
+    // 0. Western / Eastern Europe Dividing Line (passes behind Finland & Austria, and under country links)
+    const defs = svgEl("defs", {});
+    const divideMask = svgEl("mask", {
+      id: "europe-divide-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 1000, height: 650,
+    });
+    divideMask.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 650, fill: "white" }));
+    defs.appendChild(divideMask);
+    this.svg.appendChild(defs);
+
     const divideGroup = svgEl("g", { id: "europe-divide", class: "europe-divide" });
+    const dividePaths = svgEl("g", { class: "europe-divide-paths", mask: "url(#europe-divide-mask)" });
     const divideD = roundedPath(EUROPE_DIVIDE_POINTS, 5);
-    divideGroup.appendChild(svgEl("path", { class: "europe-divide-halo", d: divideD }));
-    divideGroup.appendChild(svgEl("path", { class: "europe-divide-line", d: divideD }));
+    dividePaths.appendChild(svgEl("path", { class: "europe-divide-halo", d: divideD }));
+    dividePaths.appendChild(svgEl("path", { class: "europe-divide-line", d: divideD }));
+    divideGroup.appendChild(dividePaths);
     divideGroup.appendChild(svgText(regionName("Western Europe"), {
       class: "europe-divide-label", x: 508, y: 35, "text-anchor": "end",
     }));
@@ -600,6 +610,12 @@ export class MapView {
         line.setAttribute("stroke-width", isInterRegion ? "1.6" : "1.2");
         line.setAttribute("stroke-dasharray", isInterRegion ? "3,3" : "2,2");
         linesGroup.appendChild(line);
+        if (c.region === "Europe" || n.region === "Europe") {
+          divideMask.appendChild(svgEl("line", {
+            x1: c.pos[0], y1: c.pos[1], x2: n.pos[0], y2: n.pos[1],
+            stroke: "black", "stroke-width": isInterRegion ? 4.2 : 3.6, "stroke-linecap": "round",
+          }));
+        }
       });
 
       // Superpower Adjacency Edges
@@ -626,6 +642,12 @@ export class MapView {
             line.setAttribute("stroke-dasharray", "4,4");
             line.setAttribute("opacity", "0.8");
             linesGroup.appendChild(line);
+            if (c.region === "Europe") {
+              divideMask.appendChild(svgEl("line", {
+                x1: c.pos[0], y1: c.pos[1], x2: sp.pos[0], y2: sp.pos[1],
+                stroke: "black", "stroke-width": 4.4, "stroke-linecap": "round",
+              }));
+            }
           }
         }
       }
