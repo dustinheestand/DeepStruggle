@@ -180,6 +180,47 @@ const REGION_BADGE_W = 104;
 const REGION_BADGE_H = 34;
 
 /**
+ * The Iron Curtain: divides Western from Eastern Europe, threading through the gaps between
+ * exclusively Western and exclusively Eastern countries and passing straight behind Finland and
+ * Austria to show that both belong to both subregions.
+ */
+const EUROPE_DIVIDE_POINTS: ReadonlyArray<[number, number]> = [
+  [515, 28],      // north of Finland
+  [515, 52],      // behind Finland (Western + Eastern Europe)
+  [504, 92],      // south of Finland, north of Poland
+  [438, 92],      // between Sweden and East Germany
+  [417, 102],     // south of Denmark, west of East Germany
+  [417, 131.5],   // west of East Germany, north of West Germany
+  [456, 131.5],   // between East Germany and West Germany
+  [456, 160],     // between West Germany and Czechoslovakia
+  [445, 180],     // behind Austria (Western + Eastern Europe)
+  [456.6, 194],   // exiting Austria between Italy and Yugoslavia
+  [456.6, 229],   // south between Italy and Yugoslavia
+  [545, 229],     // below Yugoslavia and Bulgaria, above Greece
+  [545, 200],     // between Bulgaria and Turkey
+  [555, 195],     // between Romania and Turkey
+  [582, 190],     // east toward the Black Sea / USSR border
+];
+
+/** Smooth a polyline with corner arcs of radius `radius` (capped per corner so it never overshoots). */
+function roundedPath(pts: ReadonlyArray<[number, number]>, radius: number): string {
+  const fmt = (n: number) => Number(n.toFixed(1));
+  const parts = [`M ${fmt(pts[0][0])} ${fmt(pts[0][1])}`];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [px, py] = pts[i - 1], [cx, cy] = pts[i], [nx, ny] = pts[i + 1];
+    const d1 = Math.hypot(cx - px, cy - py) || 1;
+    const d2 = Math.hypot(nx - cx, ny - cy) || 1;
+    const r = Math.min(radius, d1 * 0.45, d2 * 0.45);
+    const ax = cx - ((cx - px) / d1) * r, ay = cy - ((cy - py) / d1) * r;
+    const bx = cx + ((nx - cx) / d2) * r, by = cy + ((ny - cy) / d2) * r;
+    parts.push(`L ${fmt(ax)} ${fmt(ay)} Q ${fmt(cx)} ${fmt(cy)} ${fmt(bx)} ${fmt(by)}`);
+  }
+  const last = pts[pts.length - 1];
+  parts.push(`L ${fmt(last[0])} ${fmt(last[1])}`);
+  return parts.join(" ");
+}
+
+/**
  * What it takes `side` to control a country (or break the other side's control), in influence and
  * in Ops: a point placed in a country the other side controls costs 2 Ops until control breaks.
  */
@@ -513,6 +554,19 @@ export class MapView {
     this.svg.classList.remove("country-hovering");
     this.hideRegionTooltip();
     this.svg.innerHTML = "";
+
+    // 0. Western / Eastern Europe Dividing Line (passes behind Finland & Austria)
+    const divideGroup = svgEl("g", { id: "europe-divide", class: "europe-divide" });
+    const divideD = roundedPath(EUROPE_DIVIDE_POINTS, 5);
+    divideGroup.appendChild(svgEl("path", { class: "europe-divide-halo", d: divideD }));
+    divideGroup.appendChild(svgEl("path", { class: "europe-divide-line", d: divideD }));
+    divideGroup.appendChild(svgText(regionName("Western Europe"), {
+      class: "europe-divide-label", x: 508, y: 35, "text-anchor": "end",
+    }));
+    divideGroup.appendChild(svgText(regionName("Eastern Europe"), {
+      class: "europe-divide-label", x: 522, y: 35, "text-anchor": "start",
+    }));
+    this.svg.appendChild(divideGroup);
 
     // 1. Connection Adjacency Lines
     const linesGroup = document.createElementNS("http://www.w3.org/2000/svg", "g");

@@ -1277,10 +1277,43 @@ body.show-bg-labels .bg-pill { display: inline-flex; }
   opacity: 0.55;
 }
 #ts-map-svg.country-hovering line.adj-line:not(.hover-edge) { opacity: 0.35; }
+#ts-map-svg.country-hovering .europe-divide { opacity: 0.4; }
 #ts-map-svg line.adj-line.hover-edge {
   stroke: #FDE68A;
   stroke-width: 1.8;
   stroke-dasharray: none;
+}
+
+/* Western / Eastern Europe dividing line (passes behind Finland and Austria). */
+.europe-divide {
+  pointer-events: none;
+}
+.europe-divide-halo {
+  fill: none;
+  stroke: rgba(148, 163, 184, 0.22);
+  stroke-width: 4.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.europe-divide-line {
+  fill: none;
+  stroke: #CBD5E1;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.85;
+}
+.europe-divide-label {
+  fill: #94A3B8;
+  font-size: 4.4px;
+  font-weight: 800;
+  letter-spacing: 0.35px;
+  text-transform: uppercase;
+  paint-order: stroke;
+  stroke: #0B1220;
+  stroke-width: 1.8px;
+  stroke-linejoin: round;
 }
 .svg-country-node.hover-neighbour rect.country-card-bg {
   stroke: #FDE68A;

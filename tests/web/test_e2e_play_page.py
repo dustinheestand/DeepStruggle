@@ -798,4 +798,48 @@ def test_cross_region_ghosts_show_current_influence_on_play_region_maps(play_pho
     assert eu_ys["alg"] > max(eu_ys["fr"], eu_ys["sp"], eu_ys["it"]), eu_ys
 
 
+def test_europe_dividing_line_on_play_region_map(play_phone: Any) -> None:
+    """Europe's phone map draws a Western/Eastern Europe dividing line behind Finland and Austria
+    (the two dual-subregion countries), clear of every other card, with both labels inside the map."""
+    play_phone.tap(".tile[data-region='Asia'] .tile-name")
+    play_phone.wait_for_selector(".rmap .mcard")
+    assert play_phone.locator(".rmap .europe-divide-line").count() == 0
+
+    play_phone.tap("[data-back]")
+    play_phone.tap(".tile[data-region='Europe'] .tile-name")
+    play_phone.wait_for_selector(".rmap .europe-divide-line")
+    info = play_phone.evaluate("""() => {
+      const rmap = document.querySelector('.rmap');
+      const rmapRect = rmap.getBoundingClientRect();
+      const line = rmap.querySelector('path.europe-divide-line');
+      const len = line.getTotalLength();
+      const samples = [];
+      for (let i = 0; i <= 400; i++) {
+        const pt = line.getPointAtLength((len * i) / 400);
+        samples.push([pt.x, pt.y]);
+      }
+      const hits = [];
+      for (const card of rmap.querySelectorAll('.mcard')) {
+        const x = parseFloat(card.style.left), y = parseFloat(card.style.top);
+        const w = parseFloat(card.style.width), h = parseFloat(card.style.height);
+        if (samples.some(([px, py]) => px >= x && px <= x + w && py >= y && py <= y + h)) {
+          hits.push(card.querySelector('.mc-name')?.textContent?.trim() || '');
+        }
+      }
+      const labels = [...rmap.querySelectorAll('text.europe-divide-label')].map(el => {
+        const r = el.getBoundingClientRect();
+        return {
+          text: el.textContent,
+          leftIn: r.left >= rmapRect.left - 1,
+          rightIn: r.right <= rmapRect.right + 1,
+        };
+      });
+      return { hits, labels };
+    }""")
+    assert sorted(info["hits"]) == ["AT", "FI"], info
+    assert [l["text"] for l in info["labels"]] == ["Western Europe", "Eastern Europe"], info
+    assert all(l["leftIn"] and l["rightIn"] for l in info["labels"]), info
+
+
+
 

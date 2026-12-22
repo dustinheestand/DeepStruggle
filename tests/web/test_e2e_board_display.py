@@ -303,3 +303,40 @@ def test_prominent_notes_panel_on_workbench(browser: Any, site: str, mid_game_to
     assert "has-notes" not in (page.locator("#notes-panel").get_attribute("class") or "").split()
     page.close()
 
+
+def test_europe_dividing_line_runs_behind_finland_and_austria(browser: Any, site: str, mid_game_token: str) -> None:
+    """The workbench SVG map renders a Western/Eastern Europe dividing line behind country cards
+    that passes behind Finland and Austria (both subregions) and stays clear of every exclusively
+    Western or exclusively Eastern European country card."""
+    page = _open(browser, site, f"pos={mid_game_token}")
+    result = page.evaluate("""() => {
+      const svg = document.getElementById('ts-map-svg');
+      const divide = svg.querySelector('#europe-divide');
+      const nodes = svg.querySelector('#country-nodes');
+      const line = divide?.querySelector('path.europe-divide-line');
+      const labels = [...(divide?.querySelectorAll('text.europe-divide-label') || [])].map(el => el.textContent);
+      // DOM order: #europe-divide comes before #country-nodes so the line renders behind the cards.
+      const behindNodes = !!(divide && nodes && (divide.compareDocumentPosition(nodes) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const len = line.getTotalLength();
+      const samples = [];
+      for (let i = 0; i <= 400; i++) {
+        const pt = line.getPointAtLength((len * i) / 400);
+        samples.push([pt.x, pt.y]);
+      }
+      const hits = [];
+      for (const node of svg.querySelectorAll('.svg-country-node')) {
+        const bg = node.querySelector('rect.country-card-bg');
+        const x = parseFloat(bg.getAttribute('x')), y = parseFloat(bg.getAttribute('y'));
+        const w = parseFloat(bg.getAttribute('width')), h = parseFloat(bg.getAttribute('height'));
+        if (samples.some(([px, py]) => px >= x && px <= x + w && py >= y && py <= y + h)) {
+          hits.push(node.getAttribute('data-name'));
+        }
+      }
+      return { behindNodes, labels, hits };
+    }""")
+    assert result["behindNodes"], result
+    assert result["labels"] == ["Western Europe", "Eastern Europe"], result
+    assert sorted(result["hits"]) == ["Austria", "Finland"], result
+    page.close()
+
+

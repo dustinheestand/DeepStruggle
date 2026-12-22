@@ -2013,8 +2013,14 @@ class PlayApp {
         <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
       </div>`;
     }).join("");
+    const dividePaths = m.divide
+      ? `<g class="europe-divide"><path class="europe-divide-halo" d="${m.divide.path}"/><path class="europe-divide-line" d="${m.divide.path}"/></g>`
+      : "";
+    const divideLabels = m.divide
+      ? `<g class="europe-divide-labels"><text class="europe-divide-label" x="${m.divide.westLabel[0]}" y="${m.divide.westLabel[1]}" text-anchor="end">${escapeHtml(regionName("Western Europe"))}</text><text class="europe-divide-label" x="${m.divide.eastLabel[0]}" y="${m.divide.eastLabel[1]}" text-anchor="start">${escapeHtml(regionName("Eastern Europe"))}</text></g>`
+      : "";
     return `<div class="rmap" style="width:${MAP_W}px;height:${m.height + 4}px">
-      <svg class="rmap-links" width="${MAP_W}" height="${m.height + 4}">${tint ? `<g class="sea-tint">${tint}</g>` : ""}${lines}</svg>${powers}${cards}${ghosts}</div>`;
+      <svg class="rmap-links" width="${MAP_W}" height="${m.height + 4}">${tint ? `<g class="sea-tint">${tint}</g>` : ""}${dividePaths}${lines}${divideLabels}</svg>${powers}${cards}${ghosts}</div>`;
   }
 
   // ---- hand -----------------------------------------------------------------------------------

@@ -69,6 +69,13 @@ export const SP_H = 20;
 /** The band above the region the superpowers sit in. */
 const SP_BAND = SP_H + 22;
 
+export interface EuropeDivide {
+  /** SVG path dividing Western from Eastern Europe (passes behind Finland and Austria). */
+  path: string;
+  westLabel: [number, number];
+  eastLabel: [number, number];
+}
+
 export interface RegionMap {
   spots: MapSpot[];
   /** Neighbouring countries from adjacent regions, placed as ghosts along the border. */
@@ -83,6 +90,71 @@ export interface RegionMap {
   ghostLinks: Array<[number, number]>;
   /** Each cross-region link's line as an SVG path. */
   ghostLinkPaths: string[];
+  /** Europe's Western/Eastern dividing line, present only for the Europe map. */
+  divide?: EuropeDivide;
+}
+
+/** Smooth a polyline with corner arcs of radius `radius` (capped per corner so it never overshoots). */
+function roundedPath(pts: ReadonlyArray<[number, number]>, radius: number): string {
+  const fmt = (n: number) => Number(n.toFixed(1));
+  const parts = [`M${fmt(pts[0][0])} ${fmt(pts[0][1])}`];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [px, py] = pts[i - 1], [cx, cy] = pts[i], [nx, ny] = pts[i + 1];
+    const d1 = Math.hypot(cx - px, cy - py) || 1;
+    const d2 = Math.hypot(nx - cx, ny - cy) || 1;
+    const r = Math.min(radius, d1 * 0.45, d2 * 0.45);
+    const ax = cx - ((cx - px) / d1) * r, ay = cy - ((cy - py) / d1) * r;
+    const bx = cx + ((nx - cx) / d2) * r, by = cy + ((ny - cy) / d2) * r;
+    parts.push(`L${fmt(ax)} ${fmt(ay)}Q${fmt(cx)} ${fmt(cy)} ${fmt(bx)} ${fmt(by)}`);
+  }
+  const last = pts[pts.length - 1];
+  parts.push(`L${fmt(last[0])} ${fmt(last[1])}`);
+  return parts.join("");
+}
+
+/**
+ * The dividing line between Western and Eastern Europe, threaded through the laid-out European
+ * cards so exclusively Western and Eastern countries stay cleanly on their own side while the line
+ * passes behind Finland and Austria (which belong to both).
+ */
+function buildEuropeDivide(spots: MapSpot[]): EuropeDivide | undefined {
+  const nameById = new Map(MAP_METADATA.countries.map(c => [c.id, c.name]));
+  const byName = new Map(spots.map(p => [nameById.get(p.id) ?? "", p]));
+  const req = (name: string) => byName.get(name);
+  const fi = req("Finland"), sw = req("Sweden"), eg = req("East Germany"), wg = req("West Germany");
+  const cz = req("Czechoslovakia"), at = req("Austria"), yu = req("Yugoslavia"), it = req("Italy");
+  const bg = req("Bulgaria"), tr = req("Turkey");
+  if (!fi || !sw || !eg || !wg || !cz || !at || !yu || !it || !bg || !tr) return undefined;
+
+  const cx = (p: MapSpot) => p.x + p.w / 2;
+  const cy = (p: MapSpot) => p.y + p.h / 2;
+  const yEgSw = (sw.y + sw.h + eg.y) / 2;
+  const yEgWg = (eg.y + eg.h + wg.y) / 2;
+  const xWgCz = (wg.x + wg.w + cz.x) / 2;
+  const xEgLeft = eg.x - 10;
+  const yYuIt = (yu.y + yu.h + it.y) / 2;
+  const yBgTr = (bg.y + bg.h + tr.y) / 2;
+  const topY = Math.max(4, fi.y - 24);
+  const pts: Array<[number, number]> = [
+    [cx(fi), topY],
+    [cx(fi), cy(fi)],
+    [fi.x - 7, yEgSw + 8],
+    [cx(sw) + 16, yEgSw],
+    [xEgLeft, yEgSw],
+    [xEgLeft, yEgWg],
+    [xWgCz, yEgWg],
+    [xWgCz, wg.y + wg.h + 7],
+    [cx(at), cy(at)],
+    [yu.x - 14, yYuIt],
+    [yu.x + yu.w + 6, yYuIt],
+    [bg.x + 6, yBgTr],
+    [MAP_W - 2, yBgTr],
+  ];
+  return {
+    path: roundedPath(pts, 8),
+    westLabel: [cx(fi) - 5, topY + 8],
+    eastLabel: [cx(fi) + 5, topY + 8],
+  };
 }
 
 const cache = new Map<string, RegionMap>();
@@ -359,7 +431,8 @@ export function regionMap(region: string): RegionMap {
   const linkPaths = links.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, allSpots, superpowers));
   const ghostLinkPaths = ghostLinks.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, allSpots, superpowers));
 
-  const out = { spots, ghosts, superpowers, height, links, linkPaths, ghostLinks, ghostLinkPaths };
+  const divide = region === "Europe" ? buildEuropeDivide(spots) : undefined;
+  const out = { spots, ghosts, superpowers, height, links, linkPaths, ghostLinks, ghostLinkPaths, divide };
   cache.set(region, out);
   return out;
 }
