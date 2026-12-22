@@ -130,8 +130,6 @@ function buildEuropeDivide(spots: MapSpot[]): EuropeDivide | undefined {
   const cy = (p: MapSpot) => p.y + p.h / 2;
   const yEgSw = (sw.y + sw.h + eg.y) / 2;
   const yEgWg = (eg.y + eg.h + wg.y) / 2;
-  const xWgCz = (wg.x + wg.w + cz.x) / 2;
-  const xEgLeft = eg.x - 10;
   const yYuIt = (yu.y + yu.h + it.y) / 2;
   const yBgTr = (bg.y + bg.h + tr.y) / 2;
   const topY = Math.max(4, fi.y - 24);
@@ -140,18 +138,20 @@ function buildEuropeDivide(spots: MapSpot[]): EuropeDivide | undefined {
     [cx(fi), cy(fi)],
     [fi.x - 7, yEgSw + 8],
     [cx(sw) + 16, yEgSw],
-    [xEgLeft, yEgSw],
-    [xEgLeft, yEgWg],
-    [xWgCz, yEgWg],
-    [xWgCz, wg.y + wg.h + 7],
+    [eg.x - 5.5, yEgSw],                      // east of Denmark-West Germany link
+    [eg.x - 4.5, yEgWg],                      // clear of Denmark-West Germany and East Germany
+    [wg.x + wg.w + 4.5, yEgWg],               // west of East Germany-Austria curved link
+    [wg.x + wg.w + 4.5, wg.y + wg.h + 2],     // hugging West Germany, clear of East Germany-Austria
+    [wg.x + wg.w - 11, wg.y + wg.h + 18],     // curving into Austria clear of East Germany-Austria
     [cx(at), cy(at)],
-    [yu.x - 14, yYuIt],
+    [yu.x - 8, yu.y + 2],                     // east of Austria-Italy link, west of Yugoslavia
+    [yu.x - 6, yYuIt],                        // turning east below Yugoslavia
     [yu.x + yu.w + 6, yYuIt],
     [bg.x + 6, yBgTr],
     [MAP_W - 2, yBgTr],
   ];
   return {
-    path: roundedPath(pts, 8),
+    path: roundedPath(pts, 7),
     westLabel: [cx(fi) - 5, topY + 8],
     eastLabel: [cx(fi) + 5, topY + 8],
   };

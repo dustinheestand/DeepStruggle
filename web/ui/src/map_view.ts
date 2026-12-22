@@ -189,14 +189,14 @@ const EUROPE_DIVIDE_POINTS: ReadonlyArray<[number, number]> = [
   [515, 52],      // behind Finland (Western + Eastern Europe)
   [504, 92],      // south of Finland, north of Poland
   [438, 92],      // between Sweden and East Germany
-  [417, 102],     // south of Denmark, west of East Germany
-  [417, 131.5],   // west of East Germany, north of West Germany
+  [421.5, 99],    // east of Denmark-West Germany link, west of East Germany
+  [422.5, 131.5], // west of East Germany, north of West Germany
   [456, 131.5],   // between East Germany and West Germany
   [456, 160],     // between West Germany and Czechoslovakia
   [445, 180],     // behind Austria (Western + Eastern Europe)
   [456.6, 194],   // exiting Austria between Italy and Yugoslavia
-  [456.6, 229],   // south between Italy and Yugoslavia
-  [545, 229],     // below Yugoslavia and Bulgaria, above Greece
+  [456.6, 225.5], // south between Italy and Yugoslavia
+  [545, 225.5],   // below Yugoslavia and Bulgaria, above Italy-Greece / Greece-Turkey links
   [545, 200],     // between Bulgaria and Turkey
   [555, 195],     // between Romania and Turkey
   [582, 190],     // east toward the Black Sea / USSR border
@@ -613,7 +613,7 @@ export class MapView {
         if (c.region === "Europe" || n.region === "Europe") {
           divideMask.appendChild(svgEl("line", {
             x1: c.pos[0], y1: c.pos[1], x2: n.pos[0], y2: n.pos[1],
-            stroke: "black", "stroke-width": isInterRegion ? 4.2 : 3.6, "stroke-linecap": "round",
+            stroke: "black", "stroke-width": isInterRegion ? 3.2 : 2.8, "stroke-linecap": "round",
           }));
         }
       });
@@ -645,7 +645,7 @@ export class MapView {
             if (c.region === "Europe") {
               divideMask.appendChild(svgEl("line", {
                 x1: c.pos[0], y1: c.pos[1], x2: sp.pos[0], y2: sp.pos[1],
-                stroke: "black", "stroke-width": 4.4, "stroke-linecap": "round",
+                stroke: "black", "stroke-width": 3.6, "stroke-linecap": "round",
               }));
             }
           }

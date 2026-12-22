@@ -1986,9 +1986,9 @@ class PlayApp {
       + spSegments.map(s => `<line class="sp-link sp-${sideCls(s.side)}" x1="${s.x1}" y1="${s.y1}" x2="${s.x2}" y2="${s.y2}"/>`).join("");
     const divideMask = m.divide
       ? `<defs><mask id="rmap-europe-divide-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="${MAP_W}" height="${svgH}"><rect x="0" y="0" width="${MAP_W}" height="${svgH}" fill="white"/>`
-        + m.linkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="5.5" stroke-linecap="round"/>`).join("")
-        + m.ghostLinkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="5.5" stroke-linecap="round"/>`).join("")
-        + spSegments.map(s => `<line x1="${s.x1}" y1="${s.y1}" x2="${s.x2}" y2="${s.y2}" stroke="black" stroke-width="6" stroke-linecap="round"/>`).join("")
+        + m.linkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="3.6" stroke-linecap="round"/>`).join("")
+        + m.ghostLinkPaths.map(d => `<path d="${d}" fill="none" stroke="black" stroke-width="3.6" stroke-linecap="round"/>`).join("")
+        + spSegments.map(s => `<line x1="${s.x1}" y1="${s.y1}" x2="${s.x2}" y2="${s.y2}" stroke="black" stroke-width="4.2" stroke-linecap="round"/>`).join("")
         + `</mask></defs>`
       : "";
     const powers = m.superpowers.map(sp =>
