@@ -166,16 +166,18 @@ export function regionMap(region: string): RegionMap {
     }
   }
 
-  // Reserve a side lane when a ghost sits primarily west or east of its neighbours (e.g. Iran west
-  // of Asia's Afghanistan/Pakistan; Afghanistan/Pakistan east of Middle East's Iran), leaving
-  // vertical ghosts (Europe/Africa/Americas) to sit in the north/south margin without narrowing.
+  // Reserve a side lane when a ghost sits primarily west or east of its neighbours in a sparse
+  // region (Middle East's Afghanistan/Pakistan east of Iran), while denser regions (Asia) keep
+  // their full horizontal width and let their side ghost tuck between its neighbours.
   let padL = 0, padR = 0;
-  for (const { country: o, from } of ghostAdj.values()) {
-    const dx = from.reduce((s, c) => s + (o.pos![0] - c.pos![0]), 0) / from.length;
-    const dy = from.reduce((s, c) => s + (o.pos![1] - c.pos![1]), 0) / from.length;
-    if (Math.abs(dx) > Math.abs(dy)) {
-      if (dx < 0) padL = Math.max(padL, CARD_W + GAP);
-      if (dx > 0) padR = Math.max(padR, CARD_W + GAP);
+  if (cs.length <= 12) {
+    for (const { country: o, from } of ghostAdj.values()) {
+      const dx = from.reduce((s, c) => s + (o.pos![0] - c.pos![0]), 0) / from.length;
+      const dy = from.reduce((s, c) => s + (o.pos![1] - c.pos![1]), 0) / from.length;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        if (dx < 0) padL = Math.max(padL, CARD_W + GAP);
+        if (dx > 0) padR = Math.max(padR, CARD_W + GAP);
+      }
     }
   }
 
@@ -222,10 +224,18 @@ export function regionMap(region: string): RegionMap {
     const len = Math.hypot(mdx, mdy) || 1;
     const stepX = (CARD_W + GAP) * (mdx / len);
     const stepY = (CARD_H + GAP) * (mdy / len);
+    const mapY = (o.pos![1] - y0) * sy;
+    // Keep ghosts strictly south/north of the region at least as far out as their true map y
+    // (e.g. Algeria stays south of Spain/Italy rather than tucked inside Europe).
+    let gy = my + stepY - CARD_H / 2;
+    if (o.pos![1] > y1) gy = Math.max(gy, mapY);
+    else if (o.pos![1] < y0) gy = Math.min(gy, mapY);
     const g: MapSpot = {
       id: gid,
-      x: Math.min(MAP_W - CARD_W, Math.max(0, mx + stepX - CARD_W / 2)),
-      y: my + stepY - CARD_H / 2,
+      // Leave x unclamped before separate() so an unpadded western ghost (Iran) tucks cleanly
+      // between its neighbours vertically (Afghanistan above, Pakistan below) along the left edge.
+      x: mx + stepX - CARD_W / 2,
+      y: gy,
       w: CARD_W,
       h: CARD_H,
       battleground: !!o.battleground,

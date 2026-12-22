@@ -749,7 +749,8 @@ def test_cross_region_ghosts_show_current_influence_on_play_region_maps(play_pho
         assert play_phone.locator(".rmap .mcard-ghost[data-target]").count() == 0, region
         play_phone.tap("[data-back]")
 
-    # Asia shows Iran as a ghost with USSR's controlling 3 influence right beside Afghanistan/Pakistan.
+    # Asia shows Iran as a ghost with USSR's controlling 3 influence tucked between AF and PK
+    # without compressing Asia horizontally.
     play_phone.tap(".tile[data-region='Asia'] .tile-name")
     play_phone.wait_for_selector(".rmap .mcard-ghost")
     iran = play_phone.locator(f".rmap .mcard-ghost[data-ghost='{by_name['Iran']}']")
@@ -758,6 +759,11 @@ def test_cross_region_ghosts_show_current_influence_on_play_region_maps(play_pho
     assert iran.locator(".inf.us").inner_text().strip() == ""
     assert iran.locator(".inf.ussr").inner_text().strip() == "3"
     assert "ctl" in (iran.locator(".inf.ussr").get_attribute("class") or "").split()
+    asia_ys = play_phone.evaluate("""([af, ir, pk]) => {
+      const y = sel => parseFloat(document.querySelector(sel).style.top);
+      return { af: y(`.rmap .mcard[data-info='${af}']`), ir: y(`.rmap .mcard-ghost[data-ghost='${ir}']`), pk: y(`.rmap .mcard[data-info='${pk}']`) };
+    }""", [by_name["Afghanistan"], by_name["Iran"], by_name["Pakistan"]])
+    assert asia_ys["af"] < asia_ys["ir"] < asia_ys["pk"], asia_ys
 
     # Tapping the Iran ghost opens its details sheet and offers a direct jump to Middle East.
     iran.tap()
@@ -777,6 +783,19 @@ def test_cross_region_ghosts_show_current_influence_on_play_region_maps(play_pho
     assert "ctl" not in (pak.locator(".inf.us").get_attribute("class") or "").split()
     assert afg.count() == 1 and afg.locator(".inf.ussr").inner_text().strip() == "2"
     assert "ctl" in (afg.locator(".inf.ussr").get_attribute("class") or "").split()
+
+    # Europe places Algeria south of France, Spain/Portugal, and Italy (outside Europe's interior).
+    play_phone.tap("[data-back]")
+    play_phone.tap(".tile[data-region='Europe'] .tile-name")
+    play_phone.wait_for_selector(".rmap .mcard-ghost")
+    eu_ys = play_phone.evaluate("""([fr, sp, it, alg]) => {
+      const y = sel => parseFloat(document.querySelector(sel).style.top);
+      return {
+        fr: y(`.rmap .mcard[data-info='${fr}']`), sp: y(`.rmap .mcard[data-info='${sp}']`),
+        it: y(`.rmap .mcard[data-info='${it}']`), alg: y(`.rmap .mcard-ghost[data-ghost='${alg}']`),
+      };
+    }""", [by_name["France"], by_name["Spain/Portugal"], by_name["Italy"], by_name["Algeria"]])
+    assert eu_ys["alg"] > max(eu_ys["fr"], eu_ys["sp"], eu_ys["it"]), eu_ys
 
 
 
