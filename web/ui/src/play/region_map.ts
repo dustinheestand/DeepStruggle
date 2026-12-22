@@ -71,14 +71,18 @@ const SP_BAND = SP_H + 22;
 
 export interface RegionMap {
   spots: MapSpot[];
+  /** Neighbouring countries from adjacent regions, placed as ghosts along the border. */
+  ghosts: MapSpot[];
   superpowers: SuperpowerSpot[];
   height: number;
   /** Neighbouring pairs within the region. */
   links: Array<[number, number]>;
   /** Each link's line as an SVG path: straight, or bent around a card it would pass behind. */
   linkPaths: string[];
-  /** Neighbours outside the region, by country: their names, for a tag on the card's edge. */
-  away: Map<number, string[]>;
+  /** Cross-region pairs: `[in-region country id, ghost country id]`. */
+  ghostLinks: Array<[number, number]>;
+  /** Each cross-region link's line as an SVG path. */
+  ghostLinkPaths: string[];
 }
 
 const cache = new Map<string, RegionMap>();
@@ -147,13 +151,42 @@ export function regionMap(region: string): RegionMap {
   const hit = cache.get(region);
   if (hit) return hit;
   const cs = MAP_METADATA.countries.filter(c => c.region === region && c.pos);
+  const byName = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
+  const inRegion = new Set(cs.map(c => c.id));
+  // External countries bordering this region, grouped with the in-region neighbours they connect to.
+  const ghostAdj = new Map<number, { country: (typeof cs)[number]; from: (typeof cs)[number][] }>();
+  for (const c of cs) {
+    for (const n of c.neighbours) {
+      const o = byName.get(n);
+      if (o && !inRegion.has(o.id) && o.pos) {
+        const entry = ghostAdj.get(o.id);
+        if (entry) entry.from.push(c);
+        else ghostAdj.set(o.id, { country: o, from: [c] });
+      }
+    }
+  }
+
+  // Reserve a side lane when a ghost sits primarily west or east of its neighbours (e.g. Iran west
+  // of Asia's Afghanistan/Pakistan; Afghanistan/Pakistan east of Middle East's Iran), leaving
+  // vertical ghosts (Europe/Africa/Americas) to sit in the north/south margin without narrowing.
+  let padL = 0, padR = 0;
+  for (const { country: o, from } of ghostAdj.values()) {
+    const dx = from.reduce((s, c) => s + (o.pos![0] - c.pos![0]), 0) / from.length;
+    const dy = from.reduce((s, c) => s + (o.pos![1] - c.pos![1]), 0) / from.length;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      if (dx < 0) padL = Math.max(padL, CARD_W + GAP);
+      if (dx > 0) padR = Math.max(padR, CARD_W + GAP);
+    }
+  }
+
   const xs = cs.map(c => c.pos![0]), ys = cs.map(c => c.pos![1]);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys);
-  const sx = (MAP_W - BG_CARD_W) / Math.max(1, x1 - x0);
+  const innerW = MAP_W - padL - padR;
+  const sx = (innerW - BG_CARD_W) / Math.max(1, x1 - x0);
   // Downwards, the map's proportion stretched -- but never taller than MAX_H before the cards are
   // pushed apart: a tall, narrow region (South America) scaled to the width would be mostly gaps.
   const y1 = Math.max(...ys);
-  const sy = Math.min(sx * (STRETCH[region] ?? 1.5), MAX_H / Math.max(1, y1 - y0));
+  const sy = Math.min(((MAP_W - BG_CARD_W) / Math.max(1, x1 - x0)) * (STRETCH[region] ?? 1.5), MAX_H / Math.max(1, y1 - y0));
   // Across, a country's place blends where the map puts it with its rank from the left: an outlier
   // (Canada, far west of Europe) would otherwise squeeze the rest into a column.
   const rank = new Map([...cs].sort((a, b) => a.pos![0] - b.pos![0]).map((c, i) => [c.id, i / Math.max(1, cs.length - 1)]));
@@ -163,7 +196,7 @@ export function regionMap(region: string): RegionMap {
     const h = bg ? BG_CARD_H : CARD_H;
     return {
       id: c.id,
-      x: 0.4 * (c.pos![0] - x0) * sx + 0.6 * rank.get(c.id)! * (MAP_W - w),
+      x: padL + 0.4 * (c.pos![0] - x0) * sx + 0.6 * rank.get(c.id)! * (innerW - w),
       y: (c.pos![1] - y0) * sy,
       w,
       h,
@@ -171,13 +204,44 @@ export function regionMap(region: string): RegionMap {
     };
   });
 
+  // Seed each ghost one card-step off its in-region neighbour(s) along the true map direction.
+  // Ghosts stay at compact non-battleground size so they never read as this region's battlegrounds.
+  const spMap = new Map(spots.map(p => [p.id, p]));
+  const ghosts: MapSpot[] = [];
+  for (const [gid, { country: o, from }] of ghostAdj) {
+    let mx = 0, my = 0, mdx = 0, mdy = 0;
+    for (const c of from) {
+      const p = spMap.get(c.id)!;
+      mx += p.x + p.w / 2;
+      my += p.y + p.h / 2;
+      mdx += o.pos![0] - c.pos![0];
+      mdy += o.pos![1] - c.pos![1];
+    }
+    mx /= from.length; my /= from.length;
+    mdx /= from.length; mdy /= from.length;
+    const len = Math.hypot(mdx, mdy) || 1;
+    const stepX = (CARD_W + GAP) * (mdx / len);
+    const stepY = (CARD_H + GAP) * (mdy / len);
+    const g: MapSpot = {
+      id: gid,
+      x: Math.min(MAP_W - CARD_W, Math.max(0, mx + stepX - CARD_W / 2)),
+      y: my + stepY - CARD_H / 2,
+      w: CARD_W,
+      h: CARD_H,
+      battleground: !!o.battleground,
+    };
+    ghosts.push(g);
+    spMap.set(gid, g);
+  }
+  const allSpots = [...spots, ...ghosts];
+
   // Push overlapping cards apart, each by half the overlap, along the shorter way out -- but never
   // sideways past the width, so a crowded row turns into a column.
   const separate = () => { for (let it = 0; it < 400; it++) {
     let moved = false;
-    for (let i = 0; i < spots.length; i++) {
-      for (let j = i + 1; j < spots.length; j++) {
-        const a = spots[i], b = spots[j];
+    for (let i = 0; i < allSpots.length; i++) {
+      for (let j = i + 1; j < allSpots.length; j++) {
+        const a = allSpots[i], b = allSpots[j];
         const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
         const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
         const ox = (a.w + b.w) / 2 + GAP - Math.abs(dx);
@@ -194,7 +258,7 @@ export function regionMap(region: string): RegionMap {
         }
       }
     }
-    for (const p of spots) p.x = Math.min(MAP_W - p.w, Math.max(0, p.x));
+    for (const p of allSpots) p.x = Math.min(MAP_W - p.w, Math.max(0, p.x));
     if (!moved) break;
   } };
   separate();
@@ -202,21 +266,29 @@ export function regionMap(region: string): RegionMap {
   // A neighbour line should not pass behind a third card (Europe's East Germany-Austria behind West
   // Germany): such a card is nudged off the line, away from it, and the cards are pushed apart again,
   // until no line passes behind a card. A line that still does is bent around it when drawn (routeLink).
-  const byName = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
-  const inRegion = new Set(cs.map(c => c.id));
+  const links: Array<[number, number]> = [];
+  const ghostLinks: Array<[number, number]> = [];
   const pairs: Array<[MapSpot, MapSpot]> = [];
-  {
-    const sp = new Map(spots.map(p => [p.id, p]));
-    for (const c of cs) for (const n of c.neighbours) {
+  for (const c of cs) {
+    for (const n of c.neighbours) {
       const o = byName.get(n);
-      if (o && inRegion.has(o.id) && c.id < o.id) pairs.push([sp.get(c.id)!, sp.get(o.id)!]);
+      if (!o) continue;
+      if (inRegion.has(o.id)) {
+        if (c.id < o.id) {
+          links.push([c.id, o.id]);
+          pairs.push([spMap.get(c.id)!, spMap.get(o.id)!]);
+        }
+      } else if (ghostAdj.has(o.id)) {
+        ghostLinks.push([c.id, o.id]);
+        pairs.push([spMap.get(c.id)!, spMap.get(o.id)!]);
+      }
     }
   }
   for (let round = 0; round < 80; round++) {
     let nudged = false;
     for (const [p, q] of pairs) {
       const ax = p.x + p.w / 2, ay = p.y + p.h / 2, bx = q.x + q.w / 2, by = q.y + q.h / 2;
-      for (const o of spots) {
+      for (const o of allSpots) {
         if (o === p || o === q || !crosses(ax, ay, bx, by, { x: o.x - 3, y: o.y - 3 }, o.w + 6, o.h + 6)) continue;
         // Away from the nearest point of the line, or to its left if the card's centre is on it.
         const len = Math.hypot(bx - ax, by - ay) || 1;
@@ -233,25 +305,15 @@ export function regionMap(region: string): RegionMap {
     if (!nudged) break;
     separate();
   }
-  const top = Math.min(...spots.map(p => p.y));
-  for (const p of spots) { p.x = Math.round(p.x); p.y = Math.round(p.y - top); }
+  const top = Math.min(...allSpots.map(p => p.y));
+  for (const p of allSpots) { p.x = Math.round(p.x); p.y = Math.round(p.y - top); }
 
-  const links: Array<[number, number]> = [];
-  const away = new Map<number, string[]>();
-  for (const c of cs) {
-    for (const n of c.neighbours) {
-      const o = byName.get(n);
-      if (!o) continue;
-      if (inRegion.has(o.id)) { if (c.id < o.id) links.push([c.id, o.id]); }
-      else away.set(c.id, [...(away.get(c.id) ?? []), ABBR[o.name] ?? o.name]);
-    }
-  }
-  const at = new Map(spots.map(p => [p.id, p]));
+  const at = new Map(allSpots.map(p => [p.id, p]));
   // The superpowers: each where its lines to the countries beside it are shortest without passing
   // behind another card -- a gap among the cards (the USSR between Finland, Poland and Romania) or
   // a band above them (the USSR over Afghanistan and North Korea).
   const superpowers: SuperpowerSpot[] = [];
-  const bottom = Math.max(...spots.map(p => p.y + p.h));
+  const bottom = Math.max(...allSpots.map(p => p.y + p.h));
   for (const [side, key] of [["US", "USA"], ["USSR", "USSR"]] as const) {
     const ids = cs.filter(c => c.superpower_adjacent === key).map(c => c.id);
     if (!ids.length) continue;
@@ -260,12 +322,11 @@ export function regionMap(region: string): RegionMap {
       for (let x = 0; x <= MAP_W - SP_W; x += 4) {
         const clear = (r: { x: number; y: number }, w: number, h: number) =>
           x + SP_W + 4 <= r.x || r.x + w + 4 <= x || y + SP_H + 4 <= r.y || r.y + h + 4 <= y;
-        if (!spots.every(p => clear(p, p.w, p.h)) || !superpowers.every(o => clear(o, SP_W, SP_H))) continue;
+        if (!allSpots.every(p => clear(p, p.w, p.h)) || !superpowers.every(o => clear(o, SP_W, SP_H))) continue;
         let score = y < 0 ? 30 : 0;   // the band costs the region some height
-        // Not on top of a neighbour line.
+        // Not on top of a neighbour line (in-region or cross-region).
         const node = { x, y };
-        for (const [a, b] of links) {
-          const p = at.get(a)!, q = at.get(b)!;
+        for (const [p, q] of pairs) {
           if (crosses(p.x + p.w / 2, p.y + p.h / 2, q.x + q.w / 2, q.y + q.h / 2, node, SP_W, SP_H)) score += 300;
         }
         for (const id of ids) {
@@ -274,7 +335,7 @@ export function regionMap(region: string): RegionMap {
           const len = Math.hypot(bx - ax, by - ay);
           // Long enough to be seen between the node and the card (they are about 40 apart edge to centre).
           score += len + Math.max(0, 75 - len) * 6;
-          for (const o of spots) if (o.id !== id && crosses(ax, ay, bx, by, o, o.w, o.h)) score += 400;
+          for (const o of allSpots) if (o.id !== id && crosses(ax, ay, bx, by, o, o.w, o.h)) score += 400;
         }
         if (!best || score < best.score) best = { x, y, score };
       }
@@ -282,12 +343,13 @@ export function regionMap(region: string): RegionMap {
     if (best) superpowers.push({ side, ids, x: best.x, y: best.y });
   }
   const band = superpowers.some(sp => sp.y < 0) ? SP_BAND : 0;
-  for (const p of spots) p.y += band;
+  for (const p of allSpots) p.y += band;
   for (const sp of superpowers) sp.y += band;
-  const height = Math.max(...spots.map(p => p.y + p.h));
-  const linkPaths = links.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, spots, superpowers));
+  const height = Math.max(...allSpots.map(p => p.y + p.h));
+  const linkPaths = links.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, allSpots, superpowers));
+  const ghostLinkPaths = ghostLinks.map(([a, b]) => routeLink(at.get(a)!, at.get(b)!, allSpots, superpowers));
 
-  const out = { spots, superpowers, height, links, linkPaths, away };
+  const out = { spots, ghosts, superpowers, height, links, linkPaths, ghostLinks, ghostLinkPaths };
   cache.set(region, out);
   return out;
 }

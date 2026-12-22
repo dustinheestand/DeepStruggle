@@ -1914,6 +1914,7 @@ class PlayApp {
       ${superpower ? `<p>${t("app:play.besideSuperpower", { side: `<span class="${sideCls(superpower)}">${sideName(superpower)}</span>` })}</p>` : ""}
       <div class="play-label">${t("app:play.neighbours", { n: neighbours.length })}</div>
       <div class="ccards">${neighbours.map(nid => this.countryCardHtml(nid, { legal: false, verb: "", changed: changed.has(nid), byId })).join("")}</div>
+      ${this.region && meta.region !== this.region ? `<button type="button" class="btn btn-secondary country-go-region" data-region="${escapeHtml(meta.region)}">${escapeHtml(t("app:play.openRegion", { region: regionName(meta.region) }))}</button>` : ""}
     </div>`);
   }
 
@@ -1965,7 +1966,8 @@ class PlayApp {
   }
 
   /** The region as a map (region_map.ts): tiny cards where the map puts them, neighbours joined by
-   *  lines, and each card's neighbours abroad as a tag. Taps work as on the grid's cards. */
+   *  lines, and neighbouring countries in adjacent regions shown as ghost cards with their current
+   *  Influence. Taps work as on the grid's cards; tapping a ghost opens its details sheet. */
   private regionMapHtml(region: string, targets: Set<number>, verb: string, changed: Set<number>, byId: ReturnType<typeof countriesById>): string {
     const m = regionMap(region);
     const at = new Map(m.spots.map(p => [p.id, p]));
@@ -1974,10 +1976,12 @@ class PlayApp {
     const pad = 7;
     const tint = m.spots.filter(p => seaIds.has(p.id))
       .map(p => `<rect x="${p.x - pad}" y="${p.y - pad}" width="${p.w + 2 * pad}" height="${p.h + 2 * pad}" rx="10"/>`).join("");
-    const lines = m.linkPaths.map(d => `<path class="link" d="${d}"/>`).join("") + m.superpowers.flatMap(sp => sp.ids.map(id => {
-      const q = at.get(id)!;
-      return `<line class="sp-link sp-${sideCls(sp.side)}" x1="${sp.x + SP_W / 2}" y1="${sp.y + SP_H / 2}" x2="${q.x + q.w / 2}" y2="${q.y + q.h / 2}"/>`;
-    })).join("");
+    const lines = m.linkPaths.map(d => `<path class="link" d="${d}"/>`).join("")
+      + m.ghostLinkPaths.map(d => `<path class="ghost-link" d="${d}"/>`).join("")
+      + m.superpowers.flatMap(sp => sp.ids.map(id => {
+        const q = at.get(id)!;
+        return `<line class="sp-link sp-${sideCls(sp.side)}" x1="${sp.x + SP_W / 2}" y1="${sp.y + SP_H / 2}" x2="${q.x + q.w / 2}" y2="${q.y + q.h / 2}"/>`;
+      })).join("");
     const powers = m.superpowers.map(sp =>
       `<span class="sp-node sp-${sideCls(sp.side)}" style="left:${sp.x}px;top:${sp.y}px">${escapeHtml(sideName(sp.side))}</span>`).join("");
     const cards = m.spots.map(p => {
@@ -1987,7 +1991,6 @@ class PlayApp {
       const ctl = n?.controlled_by ?? "NONE";
       const legal = targets.has(p.id);
       const tag = legal ? "button" : "div";
-      const away = m.away.get(p.id);
       const full = escapeHtml(countryName(p.id, meta.name));
       const bgBar = meta.battleground ? `<span class="mc-bg-bar"><span class="bg-pill">★ BG</span></span>` : "";
       const bgStar = meta.battleground ? `<span class="mc-bg-star" aria-hidden="true">★</span>` : "";
@@ -1995,11 +1998,23 @@ class PlayApp {
         ${bgBar}
         <span class="mc-head">${bgStar}<span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(p.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
         <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
-        ${away ? `<span class="mc-away">→${escapeHtml(away.join(", "))}</span>` : ""}
       </${tag}>`;
     }).join("");
-    return `<div class="rmap" style="width:${MAP_W}px;height:${m.height + 14}px">
-      <svg class="rmap-links" width="${MAP_W}" height="${m.height}">${tint ? `<g class="sea-tint">${tint}</g>` : ""}${lines}</svg>${powers}${cards}</div>`;
+    const ghosts = m.ghosts.map(g => {
+      const meta = COUNTRY.get(g.id)!;
+      const n = byId.get(g.id);
+      const us = n?.us_influence ?? 0, ussr = n?.ussr_influence ?? 0;
+      const ctl = n?.controlled_by ?? "NONE";
+      const full = escapeHtml(countryName(g.id, meta.name));
+      const reg = escapeHtml(regionName(meta.region));
+      const star = meta.battleground ? `<span class="mc-ghost-star" aria-hidden="true">★</span>` : "";
+      return `<div class="mcard mcard-ghost${meta.battleground ? " mcard-ghost-bg" : ""}" style="left:${g.x}px;top:${g.y}px;width:${g.w}px;height:${g.h}px" title="${full} (${reg})" data-info="${g.id}" data-ghost="${g.id}">
+        <span class="mc-head">${star}<span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(g.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
+        <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
+      </div>`;
+    }).join("");
+    return `<div class="rmap" style="width:${MAP_W}px;height:${m.height + 4}px">
+      <svg class="rmap-links" width="${MAP_W}" height="${m.height + 4}">${tint ? `<g class="sea-tint">${tint}</g>` : ""}${lines}</svg>${powers}${cards}${ghosts}</div>`;
   }
 
   // ---- hand -----------------------------------------------------------------------------------
@@ -2486,6 +2501,7 @@ class PlayApp {
       if (effect) return this.showEffect(effect.dataset.effect!);
       const region = el.closest<HTMLElement>("[data-region]");
       if (region) {
+        if (this.sheetKind) this.closeSheet();
         this.region = region.dataset.region!;
         this.renderMain();
         window.scrollTo(0, 0);

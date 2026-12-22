@@ -217,6 +217,7 @@
     "toControl": "To control:",
     "besideSuperpower": "Next to the {{side}}",
     "neighbours": "Neighbours ({{n}})",
+    "openRegion": "Open {{region}} →",
     "gameLoading": "…",
     "gameUnreachable": "could not reach the relay",
     "gameWon": "{{side}} won (T{{turn}})",

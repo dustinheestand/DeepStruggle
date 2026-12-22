@@ -7,7 +7,9 @@ clipping; when a decision overflows a short viewport, the scroll cue marks it un
 """
 from __future__ import annotations
 
-from typing import Any, Iterator, List
+import json
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Tuple
 
 import pytest
 
@@ -709,5 +711,72 @@ def test_game_over_outcome_modal_on_play_page(play_phone: Any) -> None:
     assert sheet.is_visible()
     rtext = sheet.inner_text()
     assert "Victory!" in rtext and "US wins" in rtext and "USSR resigned" in rtext, rtext
+
+
+def test_cross_region_ghosts_show_current_influence_on_play_region_maps(play_phone: Any) -> None:
+    """Region maps on play.html show adjacent cross-region countries as dashed ghost cards with
+    current influence (replacing the old text arrows), never as target buttons, and tapping a ghost
+    opens its country sheet with a jump button to its region."""
+    by_name: Dict[str, int] = {
+        c["name"]: int(c["id"])
+        for c in json.loads((Path(__file__).resolve().parents[2] / "rules" / "map.json").read_text())["countries"]
+    }
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["us_influence"][by_name["Iran"]] = 0
+    save["ussr_influence"][by_name["Iran"]] = 3
+    save["us_influence"][by_name["Pakistan"]] = 1
+    save["ussr_influence"][by_name["Pakistan"]] = 0
+    save["us_influence"][by_name["Afghanistan"]] = 0
+    save["ussr_influence"][by_name["Afghanistan"]] = 2
+    s = ts.state_from_save_dict(save)
+    _load(play_phone, s)
+
+    expected_ghosts: Dict[str, Tuple[int, int]] = {
+        "Europe": (3, 3),
+        "Middle East": (5, 5),
+        "Asia": (1, 2),
+        "Africa": (4, 4),
+        "Central America": (1, 1),
+        "South America": (1, 1),
+    }
+    for region, (want_ghosts, want_links) in expected_ghosts.items():
+        play_phone.tap(f".tile[data-region='{region}'] .tile-name")
+        play_phone.wait_for_selector(".rmap .mcard")
+        assert play_phone.locator(".rmap .mc-away").count() == 0, region
+        assert play_phone.locator(".rmap .mcard-ghost").count() == want_ghosts, region
+        assert play_phone.locator(".rmap path.ghost-link").count() == want_links, region
+        assert play_phone.locator(".rmap .mcard-ghost[data-target]").count() == 0, region
+        play_phone.tap("[data-back]")
+
+    # Asia shows Iran as a ghost with USSR's controlling 3 influence right beside Afghanistan/Pakistan.
+    play_phone.tap(".tile[data-region='Asia'] .tile-name")
+    play_phone.wait_for_selector(".rmap .mcard-ghost")
+    iran = play_phone.locator(f".rmap .mcard-ghost[data-ghost='{by_name['Iran']}']")
+    assert iran.count() == 1
+    assert iran.get_attribute("title") == "Iran (Middle East)"
+    assert iran.locator(".inf.us").inner_text().strip() == ""
+    assert iran.locator(".inf.ussr").inner_text().strip() == "3"
+    assert "ctl" in (iran.locator(".inf.ussr").get_attribute("class") or "").split()
+
+    # Tapping the Iran ghost opens its details sheet and offers a direct jump to Middle East.
+    iran.tap()
+    play_phone.wait_for_selector(".country-sheet")
+    sheet_text = play_phone.locator(".country-sheet").inner_text()
+    assert "Iran" in sheet_text and "Middle East" in sheet_text, sheet_text
+    go_btn = play_phone.locator(".country-sheet .country-go-region")
+    assert go_btn.is_visible() and "Middle East" in go_btn.inner_text()
+    go_btn.tap()
+    assert not play_phone.locator("#play-sheet").is_visible()
+    assert play_phone.locator(".region-name").inner_text() == "Middle East"
+
+    # Middle East shows Pakistan (US 1, uncontrolled) and Afghanistan (USSR 2, controlled) as ghosts.
+    pak = play_phone.locator(f".rmap .mcard-ghost[data-ghost='{by_name['Pakistan']}']")
+    afg = play_phone.locator(f".rmap .mcard-ghost[data-ghost='{by_name['Afghanistan']}']")
+    assert pak.count() == 1 and pak.locator(".inf.us").inner_text().strip() == "1"
+    assert "ctl" not in (pak.locator(".inf.us").get_attribute("class") or "").split()
+    assert afg.count() == 1 and afg.locator(".inf.ussr").inner_text().strip() == "2"
+    assert "ctl" in (afg.locator(".inf.ussr").get_attribute("class") or "").split()
+
 
 
