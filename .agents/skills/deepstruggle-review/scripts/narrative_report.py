@@ -351,6 +351,17 @@ class TurnSegmentBuilder:
 
         # Describe this micro-group cleanly using resolving_card awareness
         desc = self._describe_group(g, c_deltas, t_deltas)
+        touched_regs = {cd["region"] for cd in c_deltas}
+        if desc["card_id"] in SCORING_CARD_TO_REGION and desc["mode"] != "HEADLINE_PICK":
+            touched_regs.add(SCORING_CARD_TO_REGION[desc["card_id"]])
+        reg_before = {r: dict(g["before"]["regions"][r]) for r in touched_regs}
+        reg_after = {r: dict(g["after"]["regions"][r]) for r in touched_regs}
+        tracks_after = dict(
+            vp=g["after"]["vp"],
+            defcon=g["after"]["defcon"],
+            space=dict(g["after"]["space"]),
+            china=dict(g["after"]["china"]),
+        )
         entry = dict(
             phase=g["phase"],
             ar=g["ar"],
@@ -366,6 +377,9 @@ class TurnSegmentBuilder:
             dice=g["dice"],
             c_deltas=c_deltas,
             t_deltas=t_deltas,
+            reg_before=reg_before,
+            reg_after=reg_after,
+            tracks_after=tracks_after,
             vp_delta=g["after"]["vp"] - g["before"]["vp"],
             steps=g["steps"],
             opp_err=g.get("opp_err"),
@@ -1901,6 +1915,36 @@ th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);te
 .sub-ev{margin:3px 0 0 39px;padding:3px 7px;border-left:2px solid var(--line);font-size:12px;color:#334155;background:#f8f9fb;border-radius:0 4px 4px 0}
 .opp-err-tag{font-size:11px;color:#7a4b00;background:#fff3e0;border:1px solid #ecc086;border-radius:4px;padding:0 5px}
 
+.reg-row{margin:3px 0 0 39px;display:flex;flex-wrap:wrap;gap:4px}
+.sub-ev .reg-row{margin:3px 0 0 0}
+.reg-pill{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;line-height:1.3;padding:2px 7px;border-radius:5px;border:1px solid var(--line);background:#f7f9fc;color:#2b3648;cursor:pointer;font-family:inherit;text-align:left;font-variant-numeric:tabular-nums}
+.reg-pill:hover{background:#edf2fa;border-color:#b8c7dc}
+.reg-pill.shift{background:#eef4ff;border-color:#aac4ec;color:#1b2c48}
+.reg-pill.ctrl{background:#f3f6fb;border-color:#c6d3e6;color:#1f2d42}
+.reg-pill.quiet{background:#fafbfd;border-color:#e4e9f0;color:var(--mute)}
+.reg-pill.scored{background:var(--score-bg);border-color:var(--score-bd);color:#634705}
+.reg-pill.open{outline:2px solid var(--us);outline-offset:-1px}
+.reg-pill .caret{font-size:10px;opacity:.7;margin-left:2px}
+
+.reg-pop{margin:5px 0 2px 39px;padding:8px 10px;border:1px solid #c3d2e8;border-radius:7px;background:#fff;box-shadow:0 2px 6px rgba(15,23,42,.06);font-size:12px}
+.sub-ev .reg-pop{margin:5px 0 2px 0}
+.rp-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px;padding-bottom:5px;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.rp-title{font-weight:700;color:var(--ink)}
+.rp-tracks{font-size:11.5px;color:var(--mute);font-variant-numeric:tabular-nums}
+.rp-sec{margin-top:6px;padding-top:6px;border-top:1px dashed var(--line)}
+.rp-sec:first-of-type{margin-top:0;padding-top:0;border-top:0}
+.rp-rhead{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px;margin-bottom:4px}
+.rp-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:3px 0}
+.rp-lbl{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;color:var(--mute);min-width:44px}
+.rc{display:inline-flex;align-items:baseline;gap:3px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);background:#fff;font-size:11.5px;line-height:1.35;font-variant-numeric:tabular-nums}
+.rc.ussr{background:var(--ussr-bg);border-color:var(--ussr-bd)}
+.rc.us{background:var(--us-bg);border-color:var(--us-bd)}
+.rc.empty{background:#fafbfd;border-style:dashed;color:#8a96a6}
+.rc.chg{box-shadow:0 0 0 1.5px #d48806;background:#fffdf0}
+.rp-foot{margin-top:6px;padding-top:5px;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap}
+.rp-btn{border:1px solid var(--line);background:var(--soft);color:var(--us);border-radius:4px;padding:2px 7px;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit}
+.rp-btn:hover{background:#e9f0fb}
+
 .eot-card{margin-top:12px;border:1px solid #cbd5e1;border-radius:9px;background:#fff;padding:10px 12px}
 .eot-card h3{margin:0 0 6px;font-size:13.5px}
 .diff-list{font-size:12px;color:#334155;line-height:1.45}
@@ -1923,6 +1967,275 @@ summary:hover{color:var(--ink)}
   table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
 }
 """
+
+
+SCORING_PTS: Dict[str, Tuple[int, int, int]] = {
+    "Europe": (3, 7, 999),
+    "Asia": (3, 7, 9),
+    "Middle East": (3, 5, 7),
+    "Africa": (1, 4, 6),
+    "Central America": (1, 3, 5),
+    "South America": (2, 5, 6),
+}
+SHORT_STATUS: Dict[str, str] = {"None": "None", "Presence": "Pres", "Domination": "Dom", "Control": "Ctrl"}
+
+
+def _eval_region_from_inf(
+    inf: Dict[str, Tuple[int, int]],
+    reg: str,
+    by_region: Dict[str, List[Dict[str, Any]]],
+    shuttle: bool = False,
+    formosan: bool = False,
+) -> Dict[str, Any]:
+    """Exact Twilight Struggle regional scoring evaluation from an influence map (matching C++ engine)."""
+    cs = by_region[reg]
+    u_c = r_c = u_bg = r_bg = u_adj = r_adj = total_bg = 0
+    for c in cs:
+        u, r = inf[c["name"]]
+        st = int(c["stability"])
+        is_bg = bool(c["battleground"])
+        if reg == "Asia" and formosan and c["name"] == "Taiwan" and u - r >= st:
+            is_bg = True
+        if is_bg:
+            total_bg += 1
+        if u - r >= st:
+            u_c += 1
+            if is_bg:
+                u_bg += 1
+            if c.get("superpower_adjacent") == "USSR":
+                u_adj += 1
+        elif r - u >= st:
+            r_c += 1
+            if is_bg:
+                r_bg += 1
+            if c.get("superpower_adjacent") == "USA":
+                r_adj += 1
+    shuttle_applies = shuttle and reg in ("Asia", "Middle East") and r_bg > 0
+    eff_r_bg = (r_bg - 1) if shuttle_applies else r_bg
+    eff_r_c = (r_c - 1) if shuttle_applies else r_c
+
+    def _status(my_c: int, opp_c: int, my_bg: int, opp_bg: int) -> str:
+        if my_c == 0:
+            return "None"
+        if my_bg == total_bg and my_c > opp_c:
+            return "Control"
+        if my_bg > opp_bg and my_c > opp_c and my_c > my_bg:
+            return "Domination"
+        return "Presence"
+
+    us_st = _status(u_c, eff_r_c, u_bg, eff_r_bg)
+    su_st = _status(eff_r_c, u_c, eff_r_bg, u_bg)
+    p_vp, d_vp, c_vp = SCORING_PTS[reg]
+    pts = {"None": 0, "Presence": p_vp, "Domination": d_vp, "Control": c_vp}
+    vp = (pts[us_st] + u_bg + u_adj) - (pts[su_st] + eff_r_bg + r_adj)
+    return dict(ussr=su_st, us=us_st, ussr_bg=r_bg, us_bg=u_bg, ussr_c=r_c, us_c=u_c, vp=vp)
+
+
+def _detect_initial_scoring_flags(
+    board_start: Dict[str, Any],
+    by_region: Dict[str, List[Dict[str, Any]]],
+) -> Tuple[bool, bool]:
+    inf = {k: (int(v[0]), int(v[1])) for k, v in board_start["influence"].items()}
+    keys = ("ussr", "us", "ussr_bg", "us_bg", "ussr_c", "us_c", "vp")
+    shuttle = False
+    for reg in ("Middle East", "Asia"):
+        want = {k: board_start["regions"][reg][k] for k in keys}
+        if _eval_region_from_inf(inf, reg, by_region, shuttle=False) != want:
+            if _eval_region_from_inf(inf, reg, by_region, shuttle=True) == want:
+                shuttle = True
+    formosan = False
+    if _eval_region_from_inf(inf, "Asia", by_region, shuttle=shuttle, formosan=False)["us_bg"] != board_start["regions"]["Asia"]["us_bg"]:
+        if _eval_region_from_inf(inf, "Asia", by_region, shuttle=shuttle, formosan=True)["us_bg"] == board_start["regions"]["Asia"]["us_bg"]:
+            formosan = True
+    return shuttle, formosan
+
+
+def _tracks_tuple(snap: Dict[str, Any]) -> List[Any]:
+    ch = snap["china"]
+    ch_s = ch["holder"] + ("" if ch.get("playable", True) else " (down)")
+    return [int(snap["vp"]), int(snap["defcon"]), int(snap["space"]["USSR"]), int(snap["space"]["US"]), ch_s]
+
+
+def _advance_tracks(tracks: List[Any], p: Dict[str, Any]) -> List[Any]:
+    if p.get("tracks_after"):
+        return _tracks_tuple(p["tracks_after"])
+    vp, defcon, sr, su, ch_s = list(tracks)
+    vp += int(p.get("vp_delta") or 0)
+    for td in p.get("t_deltas") or []:
+        m = re.match(r"^DEFCON \d+→(\d+)$", td)
+        if m:
+            defcon = int(m.group(1))
+            continue
+        m = re.match(r"^(USSR|US) Space \d+→(\d+)$", td)
+        if m:
+            if m.group(1) == "USSR":
+                sr = int(m.group(2))
+            else:
+                su = int(m.group(2))
+            continue
+        m = re.match(r"^China → (.+)$", td)
+        if m:
+            ch_s = m.group(1)
+    return [vp, defcon, sr, su, ch_s]
+
+
+def _build_run_timeline(
+    run_id: str,
+    board_start: Dict[str, Any],
+    plays: Sequence[Dict[str, Any]],
+    active_regions: Sequence[str],
+    countries_ordered: Sequence[Dict[str, Any]],
+    cid_by_name: Dict[str, int],
+    by_region: Dict[str, List[Dict[str, Any]]],
+    board_runs_out: Dict[str, Any],
+) -> Dict[int, Dict[str, Any]]:
+    """Walk `plays` (and `sub_events`) sequentially from `board_start`, computing exact before/after
+    regional consequences for every move and storing compact deltas into `board_runs_out[run_id]`."""
+    inf: Dict[str, Tuple[int, int]] = {k: (int(v[0]), int(v[1])) for k, v in board_start["influence"].items()}
+    tracks = _tracks_tuple(board_start)
+    shuttle, formosan = _detect_initial_scoring_flags(board_start, by_region)
+
+    start_nz = [[cid_by_name[c["name"]], inf[c["name"]][0], inf[c["name"]][1]] for c in countries_ordered if inf[c["name"]][0] or inf[c["name"]][1]]
+    steps_js: List[Any] = []
+    meta_by_obj: Dict[int, Dict[str, Any]] = {}
+
+    def process_node(node: Dict[str, Any], ar_label: str) -> None:
+        nonlocal tracks, shuttle, formosan
+        cid = node.get("card_id")
+        mode = node.get("mode")
+        # Determine regions relevant to this move
+        touched_order: List[str] = []
+        scored_reg: Optional[str] = None
+        if cid in SCORING_CARD_TO_REGION and mode != "HEADLINE_PICK":
+            scored_reg = SCORING_CARD_TO_REGION[cid]
+            touched_order.append(scored_reg)
+        for cd in node.get("c_deltas") or []:
+            r = str(cd["region"])
+            if r not in touched_order:
+                touched_order.append(r)
+
+        # Evaluate before-state for touched regions (prefer native C++ reg_before when stored)
+        rb_map: Dict[str, Dict[str, Any]] = {}
+        native_b = node.get("reg_before") or {}
+        for r in touched_order:
+            rb_map[r] = native_b[r] if r in native_b else _eval_region_from_inf(inf, r, by_region, shuttle=shuttle, formosan=formosan)
+
+        # Apply Shuttle Diplomacy / Formosan Resolution flags & deltas
+        if cid == 73 and mode != "SPACE" and (mode == "EVENT" or node.get("actor") == "USSR"):
+            shuttle = True
+        if cid == 35 and mode != "SPACE" and (mode == "EVENT" or node.get("actor") == "USSR"):
+            formosan = True
+        step_deltas: List[List[int]] = []
+        for cd in node.get("c_deltas") or []:
+            nm = str(cd["country"])
+            u0, r0 = inf[nm]
+            u1, r1 = int(cd["u1"]), int(cd["r1"])
+            inf[nm] = (u1, r1)
+            step_deltas.append([cid_by_name[nm], u0, r0, u1, r1])
+        tracks = _advance_tracks(tracks, node)
+
+        # Evaluate after-state for touched regions (before Shuttle clears on scoring, so scored region reflects Shuttle!)
+        ra_map: Dict[str, Dict[str, Any]] = {}
+        native_a = node.get("reg_after") or {}
+        for r in touched_order:
+            ra_map[r] = native_a[r] if r in native_a else _eval_region_from_inf(inf, r, by_region, shuttle=shuttle, formosan=formosan)
+
+        step_idx = len(steps_js)
+        steps_js.append([step_deltas, list(tracks), ar_label, 1 if shuttle else 0, 1 if formosan else 0])
+
+        # Clear Shuttle Diplomacy after Middle East / Asia Scoring resolves
+        if cid in (1, 3) and mode != "HEADLINE_PICK":
+            shuttle = False
+
+        if touched_order:
+            # Order regions: scored first, then status/VP changed, then ctrl changed, then quiet
+            def reg_rank(r: str) -> Tuple[int, int, int, int]:
+                rb, ra = rb_map[r], ra_map[r]
+                is_sc = 1 if r == scored_reg else 0
+                st_vp = 1 if (rb["ussr"], rb["us"], rb["vp"]) != (ra["ussr"], ra["us"], ra["vp"]) else 0
+                ctrl_ch = 1 if (rb["ussr_bg"], rb["us_bg"], rb["ussr_c"], rb["us_c"]) != (ra["ussr_bg"], ra["us_bg"], ra["ussr_c"], ra["us_c"]) else 0
+                return (-is_sc, -st_vp, -ctrl_ch, REGION_ORDER.index(r))
+
+            ordered = sorted(touched_order, key=reg_rank)
+            meta_by_obj[id(node)] = dict(
+                run_id=run_id,
+                step_idx=step_idx,
+                scored_reg=scored_reg,
+                regions=[(r, rb_map[r], ra_map[r]) for r in ordered],
+            )
+
+    for p in plays:
+        ar_lbl = "HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}")
+        process_node(p, f"{ar_lbl} ({p['actor']})")
+        for se in p.get("sub_events") or []:
+            process_node(se, f"{ar_lbl} ({se['actor']} event)")
+
+    board_runs_out[run_id] = dict(
+        active=[REGION_ORDER.index(r) for r in active_regions if r in REGION_ORDER],
+        start=start_nz,
+        start_tracks=_tracks_tuple(board_start),
+        steps=steps_js,
+    )
+    return meta_by_obj
+
+
+def _fmt_reg_pill(
+    run_id: str,
+    step_idx: int,
+    reg: str,
+    rb: Dict[str, Any],
+    ra: Dict[str, Any],
+    is_scored: bool,
+) -> str:
+    """One concise clickable inline pill summarizing the before->after regional consequence of a move."""
+    s_b = f"{SHORT_STATUS.get(rb['ussr'], rb['ussr'])}/{SHORT_STATUS.get(rb['us'], rb['us'])}"
+    s_a = f"{SHORT_STATUS.get(ra['ussr'], ra['ussr'])}/{SHORT_STATUS.get(ra['us'], ra['us'])}"
+    st_ch = s_b != s_a
+    vp_ch = int(rb["vp"]) != int(ra["vp"])
+    bg_ch = (int(rb["ussr_bg"]), int(rb["us_bg"])) != (int(ra["ussr_bg"]), int(ra["us_bg"]))
+    c_ch = (int(rb["ussr_c"]), int(rb["us_c"])) != (int(ra["ussr_c"]), int(ra["us_c"]))
+
+    st_txt = f"<b>{s_b}→{s_a}</b>" if st_ch else s_a
+    vp_txt = f"<b>{int(rb['vp']):+d}→{int(ra['vp']):+d}</b>" if vp_ch else f"{int(ra['vp']):+d}"
+    bg_b = f"<span class='r'>{rb['ussr_bg']}</span>–<span class='u'>{rb['us_bg']}</span>"
+    bg_a = f"<span class='r'>{ra['ussr_bg']}</span>–<span class='u'>{ra['us_bg']}</span>"
+    bg_txt = f"BG {bg_b}→{bg_a}" if bg_ch else f"BG {bg_a}"
+    c_b = f"<span class='r'>{rb['ussr_c']}</span>–<span class='u'>{rb['us_c']}</span>"
+    c_a = f"<span class='r'>{ra['ussr_c']}</span>–<span class='u'>{ra['us_c']}</span>"
+    c_txt = f"Ctrl {c_b}→{c_a}" if c_ch else f"Ctrl {c_a}"
+
+    if is_scored:
+        cls = "reg-pill scored"
+        head = f"<b>{html.escape(reg)} scored</b>"
+    elif st_ch or vp_ch:
+        cls = "reg-pill shift"
+        head = f"<b>{html.escape(reg)}</b>"
+    elif bg_ch or c_ch:
+        cls = "reg-pill ctrl"
+        head = f"<b>{html.escape(reg)}</b>"
+    else:
+        cls = "reg-pill quiet"
+        head = html.escape(reg)
+
+    reg_idx = REGION_ORDER.index(reg)
+    return (
+        f"<button type='button' class='{cls}' data-run='{run_id}' data-step='{step_idx}' data-reg='{reg_idx}' "
+        f"title='Click to inspect {html.escape(reg)} countries at this moment'>"
+        f"{head}: {st_txt} ({vp_txt}) · {bg_txt} · {c_txt}<span class='caret'>▾</span></button>"
+    )
+
+
+def _render_reg_pills_row(node: Dict[str, Any], meta_by_obj: Optional[Dict[int, Dict[str, Any]]]) -> str:
+    if not meta_by_obj:
+        return ""
+    info = meta_by_obj.get(id(node))
+    if not info:
+        return ""
+    pills = [
+        _fmt_reg_pill(info["run_id"], info["step_idx"], r, rb, ra, r == info["scored_reg"])
+        for r, rb, ra in info["regions"]
+    ]
+    return f"<div class='reg-row'>{''.join(pills)}</div>"
 
 
 def _fmt_signed(x: float) -> str:
@@ -2059,6 +2372,7 @@ def _render_play_row(
     cards_by_name: Dict[str, Dict[str, Any]],
     fork_ids_by_step: Dict[int, str],
     is_actual: bool,
+    meta_by_obj: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> str:
     is_me = p["actor"] == side
     ar_lbl = "HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}")
@@ -2146,6 +2460,7 @@ def _render_play_row(
         deltas_bits.append("no inf change" if p.get("t_deltas") else "no change")
     deltas_bits.extend(html.escape(t) for t in p.get("t_deltas") or [])
     delta_html = f'<div class="delta-line">{" · ".join(deltas_bits)}</div>' if deltas_bits else ""
+    reg_pills_html = _render_reg_pills_row(p, meta_by_obj)
 
     # Sub-events (triggered opponent events / follow-ups)
     subs_html = ""
@@ -2158,9 +2473,10 @@ def _render_play_row(
             html.escape(t) for t in se.get("t_deltas") or []
         ]
         se_d_str = f" → {' · '.join(se_d)}" if se_d else ""
+        se_regs_html = _render_reg_pills_row(se, meta_by_obj)
         subs_html += (
             f'<div class="sub-ev">↳ <span class="{se_cls}">{se["actor"]}</span> '
-            f'{se_name}{se_txt} {se_dice}{se_d_str}</div>'
+            f'{se_name}{se_txt} {se_dice}{se_d_str}{se_regs_html}</div>'
         )
 
     # Expandable micro-details for raw candidates & dice table on actual plays
@@ -2184,7 +2500,7 @@ def _render_play_row(
         f'<div class="play-line"><span class="ar-tag">{ar_lbl}</span>'
         f'<span class="{actor_cls}">{p["actor"]}</span> '
         f'{card_html}{sep}{body_text} {dice_html}{eval_pill}{opp_err_html}</div>'
-        f'{delta_html}{subs_html}{micro_html}</div>'
+        f'{delta_html}{reg_pills_html}{subs_html}{micro_html}</div>'
     )
 
 
@@ -2212,7 +2528,9 @@ def _render_region_box(
     return (
         f'<div class="{cls}">'
         f'<div class="reg-top"><span class="reg-name">{html.escape(reg_name)}{sc_badge}</span>'
-        f'<span class="reg-stat">{r["ussr"]}/{r["us"]} · <b>{r["vp"]:+d} VP</b> · BG <span class="r">{r["ussr_bg"]}</span>–<span class="u">{r["us_bg"]}</span></span></div>'
+        f'<span class="reg-stat">{r["ussr"]}/{r["us"]} · <b>{r["vp"]:+d} VP</b> · '
+        f'BG <span class="r">{r["ussr_bg"]}</span>–<span class="u">{r["us_bg"]}</span> · '
+        f'Ctrl <span class="r">{r["ussr_c"]}</span>–<span class="u">{r["us_c"]}</span></span></div>'
         f'<div class="reg-inf">{", ".join(inf_bits) or "—"}</div></div>'
     )
 
@@ -2290,6 +2608,7 @@ def _render_play_list(
     cards_by_name: Dict[str, Dict[str, Any]],
     fork_ids_by_step: Dict[int, str],
     is_actual: bool,
+    meta_by_obj: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> str:
     """Render a turn's plays, compacting adjacent secret HEADLINE_PICK rows into one clean HL matchup line."""
     out: List[str] = []
@@ -2348,7 +2667,7 @@ def _render_play_list(
             )
             i += 2
             continue
-        out.append(_render_play_row(p, side, cards, cards_by_name, fork_ids_by_step, is_actual))
+        out.append(_render_play_row(p, side, cards, cards_by_name, fork_ids_by_step, is_actual, meta_by_obj))
         i += 1
     return "".join(out)
 
@@ -2467,6 +2786,12 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     turns: List[Dict[str, Any]] = doc["turns"]
     luck = doc.get("luck")
     cards_by_name: Dict[str, Dict[str, Any]] = {str(c["name"]): c for c in cards.values()}
+    countries_ordered: List[Dict[str, Any]] = list(countries.values())
+    cid_by_name: Dict[str, int] = {str(c["name"]): i for i, c in enumerate(countries_ordered)}
+    by_region: Dict[str, List[Dict[str, Any]]] = {r: [] for r in REGION_ORDER}
+    for c in countries_ordered:
+        by_region[str(c["region"])].append(c)
+    board_runs: Dict[str, Any] = {}
 
     res = meta.get("result") or {}
     if isinstance(res, dict):
@@ -2668,7 +2993,10 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         out.append(f"<details><summary>{html.escape(quiet_lbl)}</summary>{_render_full_board_table(bs, countries)}</details>")
 
         # Side-by-side: Actual Turn vs Model Turn Sample Line(s)
-        act_plays_html = _render_play_list(act["plays"], side, cards, cards_by_name, fork_ids_by_step, is_actual=True)
+        act_meta = _build_run_timeline(
+            f"t{t}-a", bs, act["plays"], td["active_regions"], countries_ordered, cid_by_name, by_region, board_runs
+        )
+        act_plays_html = _render_play_list(act["plays"], side, cards, cards_by_name, fork_ids_by_step, is_actual=True, meta_by_obj=act_meta)
         tab_btns: List[str] = []
         tab_panes: List[str] = []
         for idx_m, ml in enumerate(td["model_lines"]):
@@ -2678,7 +3006,10 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
                 f"<button type='button' class='tab-btn{active_cls}' data-tab-group='t{t}' data-tab-target='{pid}'>"
                 f"{html.escape(ml['label'])} ({_fmt_pct(ml['eot_win'])})</button>"
             )
-            m_plays_html = _render_play_list(ml["plays"], side, cards, cards_by_name, {}, is_actual=False)
+            ml_meta = _build_run_timeline(
+                f"t{t}-m{idx_m}", ml["board_start"], ml["plays"], td["active_regions"], countries_ordered, cid_by_name, by_region, board_runs
+            )
+            m_plays_html = _render_play_list(ml["plays"], side, cards, cards_by_name, {}, is_actual=False, meta_by_obj=ml_meta)
             cal_html = _render_calibration_pills(ml["calibration"], ml["kind"])
             tab_panes.append(
                 f"<div id='{pid}' class='tab-pane{active_cls}' data-tab-group='t{t}'>"
@@ -2716,14 +3047,18 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         )
 
         # Mid-Turn Disagreement Sample Continuations!
-        for fk in td["forks"]:
+        for fk_idx, fk in enumerate(td["forks"]):
             ml = fk["model_line"]
             sc_note = f" · {fk['scaled_gap']:.1f} scaled" if abs(fk["scaled_gap"] - fk["gap"]) >= 0.8 else ""
             pr_note = f" (prior {fk['prior_pct']:.0f}% #{fk['prior_rank']})" if fk.get("prior_pct") is not None else ""
             rem_my = "".join(_chip_html(c, cards) for c in fk["my_rem_hand"])
             rem_opp = "".join(_chip_html(c, cards, muted=True) for c in fk["opp_rem_hand"])
 
-            mod_rem_html = _render_play_list(ml["plays"], side, cards, cards_by_name, {}, is_actual=False)
+            fk_meta = _build_run_timeline(
+                f"t{t}-f{fk_idx}", ml["board_start"], ml["plays"], fk["active_regions"] or td["active_regions"],
+                countries_ordered, cid_by_name, by_region, board_runs,
+            )
+            mod_rem_html = _render_play_list(ml["plays"], side, cards, cards_by_name, {}, is_actual=False, meta_by_obj=fk_meta)
             cal_html = _render_calibration_pills(ml["calibration"], "matched")
 
             # Collapsible candidate table + dice table for this fork
@@ -2775,22 +3110,171 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         + "</details></div>"
     )
 
-    # Interactive JS: tabs + sortable disagreements table
-    out.append(
-        "<script>(function(){"
-        "document.querySelectorAll('.tab-btn').forEach(btn=>btn.addEventListener('click',()=>{"
-        "const grp=btn.dataset.tabGroup,tgt=btn.dataset.tabTarget;"
-        "document.querySelectorAll(`.tab-btn[data-tab-group='${grp}']`).forEach(b=>b.classList.toggle('active',b===btn));"
-        "document.querySelectorAll(`.tab-pane[data-tab-group='${grp}']`).forEach(p=>p.classList.toggle('active',p.id===tgt));"
-        "}));"
-        "const t=document.getElementById('disagreements');if(t){"
-        "const hs=t.querySelectorAll('th.sort-th'),tb=t.tBodies[0];"
-        "hs.forEach(h=>h.addEventListener('click',()=>{const k=h.dataset.sort;"
-        "[...tb.rows].sort((a,b)=>parseFloat(b.dataset[k])-parseFloat(a.dataset[k])).forEach(r=>tb.appendChild(r));"
-        "hs.forEach(x=>{const on=x===h;x.classList.toggle('active',on);"
-        "x.textContent=x.textContent.replace(/ ▾$/,'')+(on?' ▾':'');});}));}"
-        "})();</script></body></html>"
-    )
+    # Compact board-state payload for 1-click inline Region Board Inspector on any play
+    countries_js = [
+        [
+            str(c["name"]),
+            REGION_ORDER.index(str(c["region"])),
+            int(c["stability"]),
+            1 if c["battleground"] else 0,
+            1 if c.get("superpower_adjacent") == "USA" else (2 if c.get("superpower_adjacent") == "USSR" else 0),
+        ]
+        for c in countries_ordered
+    ]
+    board_payload = json.dumps(
+        dict(regions=REGION_ORDER, countries=countries_js, runs=board_runs),
+        separators=(",", ":"),
+    ).replace("</", "<\\/")
+    out.append(f"<script id='board-data' type='application/json'>{board_payload}</script>")
+
+    # Interactive JS: tabs + sortable disagreements + 1-click inline Region Board Inspector
+    inspector_js = """
+(function(){
+  document.querySelectorAll('.tab-btn').forEach(btn=>btn.addEventListener('click',()=>{
+    const grp=btn.dataset.tabGroup,tgt=btn.dataset.tabTarget;
+    document.querySelectorAll(`.tab-btn[data-tab-group='${grp}']`).forEach(b=>b.classList.toggle('active',b===btn));
+    document.querySelectorAll(`.tab-pane[data-tab-group='${grp}']`).forEach(p=>p.classList.toggle('active',p.id===tgt));
+  }));
+  const t=document.getElementById('disagreements');
+  if(t){
+    const hs=t.querySelectorAll('th.sort-th'),tb=t.tBodies[0];
+    hs.forEach(h=>h.addEventListener('click',()=>{
+      const k=h.dataset.sort;
+      [...tb.rows].sort((a,b)=>parseFloat(b.dataset[k])-parseFloat(a.dataset[k])).forEach(r=>tb.appendChild(r));
+      hs.forEach(x=>{const on=x===h;x.classList.toggle('active',on);x.textContent=x.textContent.replace(/ ▾$/,'')+(on?' ▾':'');});
+    }));
+  }
+  const el=document.getElementById('board-data');
+  if(!el)return;
+  const BD=JSON.parse(el.textContent);
+  const PTS=[[3,7,999],[3,7,9],[3,5,7],[1,4,6],[1,3,5],[2,5,6]];
+  const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const fmtSigned=v=>(v>0?'+':'')+v;
+  const fmtPair=(r,u)=>(r&&u)?`<span class="r">${r}</span>/<span class="u">${u}</span>`:(r?`<span class="r">${r}</span>`:(u?`<span class="u">${u}</span>`:'<span class="z">0</span>'));
+  const fmtRU=(r,u)=>`${r?`<span class="r">${r}</span>`:'<span class="z">0</span>'}/${u?`<span class="u">${u}</span>`:'<span class="z">0</span>'}`;
+
+  function stateAt(runId,stepIdx){
+    const run=BD.runs[runId];
+    const us=new Int16Array(BD.countries.length),su=new Int16Array(BD.countries.length);
+    for(const [cid,u,r] of run.start){us[cid]=u;su[cid]=r;}
+    let prevShuttle=0,prevForm=0;
+    for(let i=0;i<stepIdx;i++){
+      for(const [cid,_u0,_r0,u1,r1] of run.steps[i][0]){us[cid]=u1;su[cid]=r1;}
+      prevShuttle=run.steps[i][3];prevForm=run.steps[i][4];
+    }
+    const usBefore=new Int16Array(us),suBefore=new Int16Array(su);
+    const step=run.steps[stepIdx];
+    const chgMap=new Map();
+    for(const [cid,u0,r0,u1,r1] of step[0]){us[cid]=u1;su[cid]=r1;chgMap.set(cid,[u0,r0,u1,r1]);}
+    return {run,usBefore,suBefore,us,su,chgMap,tracks:step[1],label:step[2],shuttle:step[3],formosan:step[4],prevShuttle,prevForm};
+  }
+
+  function evalReg(us,su,ri,shuttle,formosan){
+    let uc=0,rc=0,ubg=0,rbg=0,uadj=0,radj=0,totBg=0;
+    for(let cid=0;cid<BD.countries.length;cid++){
+      const c=BD.countries[cid];
+      if(c[1]!==ri)continue;
+      const u=us[cid],r=su[cid],st=c[2];
+      let bg=c[3]===1;
+      if(ri===1&&formosan&&c[0]==='Taiwan'&&u-r>=st)bg=true;
+      if(bg)totBg++;
+      if(u-r>=st){uc++;if(bg)ubg++;if(c[4]===2)uadj++;}
+      else if(r-u>=st){rc++;if(bg)rbg++;if(c[4]===1)radj++;}
+    }
+    const sh=shuttle&&(ri===1||ri===2)&&rbg>0;
+    const erbg=sh?rbg-1:rbg,erc=sh?rc-1:rc;
+    const stOf=(mc,oc,mb,ob)=>mc===0?'None':(mb===totBg&&mc>oc?'Ctrl':(mb>ob&&mc>oc&&mc>mb?'Dom':'Pres'));
+    const usSt=stOf(uc,erc,ubg,erbg),suSt=stOf(erc,uc,erbg,ubg);
+    const [pv,dv,cv]=PTS[ri];
+    const pts={None:0,Pres:pv,Dom:dv,Ctrl:cv};
+    const vp=(pts[usSt]+ubg+uadj)-(pts[suSt]+erbg+radj);
+    return {suSt,usSt,rbg,ubg,rc,uc,vp,sh};
+  }
+
+  function renderRegionSection(st,ri){
+    const rb=evalReg(st.usBefore,st.suBefore,ri,st.prevShuttle,st.prevForm);
+    const ra=evalReg(st.us,st.su,ri,st.shuttle,st.formosan);
+    const bgs=[],nonBgs=[];
+    for(let cid=0;cid<BD.countries.length;cid++){
+      const c=BD.countries[cid];
+      if(c[1]!==ri)continue;
+      const u=st.us[cid],r=st.su[cid],stb=c[2],bg=c[3]===1||(ri===1&&st.formosan&&c[0]==='Taiwan'&&u-r>=stb);
+      const chg=st.chgMap.get(cid);
+      if(!bg&&u===0&&r===0&&!chg)continue;
+      const ctrl=u-r>=stb?'us':(r-u>=stb?'ussr':(u===0&&r===0?'empty':''));
+      let infHtml;
+      if(chg){
+        const [u0,r0,u1,r1]=chg;
+        const needPair=u1<u0||r1<r0||(u0>0&&r0>0)||(u1>0&&r1>0)||(u0>0&&r1>0)||(r0>0&&u1>0);
+        infHtml=needPair?`${fmtRU(r0,u0)}→${fmtRU(r1,u1)}`:(r1>r0?`<span class="r">${r0}→${r1}</span>`:`<span class="u">${u0}→${u1}</span>`);
+      }else{
+        infHtml=fmtPair(r,u);
+      }
+      const cls=`rc ${ctrl}${chg?' chg':''}`;
+      const nm=bg?`<b>${esc(c[0])}</b>`:esc(c[0]);
+      const ctrlTxt=ctrl==='us'?'US ctrl':(ctrl==='ussr'?'USSR ctrl':'uncontrolled');
+      const chip=`<span class="${cls}" title="Stability ${stb} · ${ctrlTxt}">${nm} ${infHtml}</span>`;
+      (bg?bgs:nonBgs).push(chip);
+    }
+    const chgNote=(rb.suSt!==ra.suSt||rb.usSt!==ra.usSt||rb.vp!==ra.vp||rb.rbg!==ra.rbg||rb.ubg!==ra.ubg||rb.rc!==ra.rc||rb.uc!==ra.uc)
+      ?` <span class="mute xs">(was ${rb.suSt}/${rb.usSt} ${fmtSigned(rb.vp)}, BG ${rb.rbg}–${rb.ubg}, Ctrl ${rb.rc}–${rb.uc})</span>`:'';
+    const shNote=ra.sh?' <span class="xs mute">· Shuttle Diplomacy</span>':'';
+    return `<div class="rp-sec"><div class="rp-rhead"><span><b>${esc(BD.regions[ri])}</b> · ${ra.suSt}/${ra.usSt} (<b>${fmtSigned(ra.vp)} VP</b>) · BG <span class="r">${ra.rbg}</span>–<span class="u">${ra.ubg}</span> · Ctrl <span class="r">${ra.rc}</span>–<span class="u">${ra.uc}</span>${shNote}${chgNote}</span></div>`
+      +`<div class="rp-line"><span class="rp-lbl">BG</span>${bgs.join('')}</div>`
+      +`<div class="rp-line"><span class="rp-lbl">Non-BG</span>${nonBgs.join('')||'<span class="mute xs">none</span>'}</div></div>`;
+  }
+
+  function renderPopover(pop,runId,stepIdx,regIdx,scope){
+    const st=stateAt(runId,stepIdx);
+    const [vp,defcon,sr,su,ch]=st.tracks;
+    let regList=[regIdx];
+    if(scope==='active'){
+      regList=[regIdx,...st.run.active.filter(r=>r!==regIdx)];
+    }else if(scope==='all'){
+      regList=[regIdx,...[0,1,2,3,4,5].filter(r=>r!==regIdx)];
+    }
+    const body=regList.map(ri=>renderRegionSection(st,ri)).join('');
+    const actBtn=scope==='active'
+      ?`<button type="button" class="rp-btn" data-scope="one">Only ${esc(BD.regions[regIdx])}</button>`
+      :`<button type="button" class="rp-btn" data-scope="active">Show all active regions (${st.run.active.length})</button>`;
+    const allBtn=scope==='all'
+      ?''
+      :`<button type="button" class="rp-btn" data-scope="all">All 6 regions</button>`;
+    pop.innerHTML=`<div class="rp-hdr"><span class="rp-title">Board after ${esc(st.label)}</span>`
+      +`<span class="rp-tracks">VP <b>${fmtSigned(vp)}</b> · DEFCON <b>${defcon}</b> · Space R${sr}/U${su} · China ${esc(ch)}</span></div>`
+      +body+`<div class="rp-foot">${actBtn}${allBtn}<button type="button" class="rp-btn" data-scope="close">Close</button></div>`;
+    pop.querySelectorAll('.rp-btn').forEach(b=>b.addEventListener('click',()=>{
+      const sc=b.dataset.scope;
+      if(sc==='close'){
+        const owner=pop._ownerBtn;
+        if(owner){owner.classList.remove('open');const c=owner.querySelector('.caret');if(c)c.textContent='▾';}
+        pop.remove();
+        return;
+      }
+      renderPopover(pop,runId,stepIdx,regIdx,sc);
+    }));
+  }
+
+  document.addEventListener('click',ev=>{
+    const btn=ev.target.closest('.reg-pill');
+    if(!btn)return;
+    const row=btn.closest('.reg-row');
+    const existing=row.nextElementSibling&&row.nextElementSibling.classList.contains('reg-pop')?row.nextElementSibling:null;
+    const wasOpen=btn.classList.contains('open');
+    row.querySelectorAll('.reg-pill.open').forEach(b=>{b.classList.remove('open');const c=b.querySelector('.caret');if(c)c.textContent='▾';});
+    if(existing)existing.remove();
+    if(wasOpen)return;
+    btn.classList.add('open');
+    const c=btn.querySelector('.caret');if(c)c.textContent='▴';
+    const pop=document.createElement('div');
+    pop.className='reg-pop';
+    pop._ownerBtn=btn;
+    row.insertAdjacentElement('afterend',pop);
+    renderPopover(pop,btn.dataset.run,parseInt(btn.dataset.step,10),parseInt(btn.dataset.reg,10),'one');
+  });
+})();
+"""
+    out.append(f"<script>{inspector_js}</script></body></html>")
     return "".join(out)
 
 
