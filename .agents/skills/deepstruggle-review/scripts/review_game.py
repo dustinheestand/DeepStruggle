@@ -1167,7 +1167,10 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="processes for the model games")
     ap.add_argument("--no-luck", action="store_true", help="skip the luck audit (cards and dice)")
     ap.add_argument("--luck-worlds", type=int, default=luck_audit.DEFAULT_LUCK_WORLDS, help="worlds per deal/roll in the luck audit")
-    ap.add_argument("--rerender", action="store_true", help="re-render play_by_play.html from an existing play_by_play.json without re-running search")
+    ap.add_argument("--rerender", action="store_true", help="re-render play_by_play.html from an existing play_by_play.json (or narrative_report.json) without re-running search")
+    ap.add_argument("--no-narrative", action="store_true", help="skip turn-line narrative simulations and render legacy play_by_play.html only (used in stage 1 of two-player CI)")
+    ap.add_argument("--legacy-html", action="store_true", help="render the legacy per-move HTML layout instead of the turn-line narrative report")
+    ap.add_argument("--opp-pbp", type=pathlib.Path, help="optional opponent play_by_play.json for blunder-matched opponent turn lines")
     ap.add_argument("--upload", action="store_true", help="upload the rendered HTML review to the play relay (online games only)")
     ap.add_argument("--no-notify", action="store_true", help="with --upload, skip sending 'Game review ready' notifications")
     a = ap.parse_args()
@@ -1180,20 +1183,31 @@ def main() -> None:
         cl = json.load(open("rules/cards.json"))
         cl = cl["cards"] if isinstance(cl, dict) and "cards" in cl else cl
         cards = {int(c["id"]): c for c in (cl if isinstance(cl, list) else cl.values())}
-        for c in doc["data"]["chunks"]:
-            if c.get("eval"):
-                c["eval"]["scaled_gap"] = scaled_gap(c["eval"])
-        json.dump(doc, open(src, "w"), indent=0, default=str)
-        worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
-        out_html = src.with_suffix(".html")
-        out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games"), luck=doc.get("luck")))
+        out_html = src.parent / "play_by_play.html"
+        narr_json = src if "turns" in doc else (src.parent / "narrative_report.json")
+        if not a.legacy_html and not a.no_narrative and narr_json.exists():
+            import narrative_report
+            _, countries = narrative_report.load_cards_and_map()
+            ndoc = doc if narr_json == src else json.load(open(narr_json))
+            out_html.write_text(narrative_report.render_narrative_html(ndoc, cards, countries), encoding="utf-8")
+            side_up = ndoc["side"]
+            meta_up = ndoc["meta"]
+        else:
+            for c in doc["data"]["chunks"]:
+                if c.get("eval"):
+                    c["eval"]["scaled_gap"] = scaled_gap(c["eval"])
+            json.dump(doc, open(src, "w"), indent=0, default=str)
+            worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
+            out_html.write_text(render(doc["data"], doc["meta"], cards, doc["reviewer"], worlds, games=doc.get("games"), luck=doc.get("luck")))
+            side_up = doc["data"]["side"]
+            meta_up = doc["meta"]
         print(f"REPORT {out_html}")
         if a.upload:
-            room = a.room or doc["meta"].get("room")
+            room = a.room or meta_up.get("room")
             if not room:
                 fail("--upload requires an online room (pass --room <room-id> if meta.room is absent)")
-            res = fetch_online_game.upload_review(room, doc["data"]["side"], out_html, relay=a.relay, token=a.token, notify=not a.no_notify)
-            print(f"UPLOADED {room} {doc['data']['side']} -> {res.get('reviews')}")
+            res = fetch_online_game.upload_review(room, side_up, out_html, relay=a.relay, token=a.token, notify=not a.no_notify)
+            print(f"UPLOADED {room} {side_up} -> {res.get('reviews')}")
         return
 
     meta = prepare(a)
@@ -1224,10 +1238,18 @@ def main() -> None:
         meta["replay"], meta["side"], model, cards, online=a.online, worlds=a.luck_worlds, play=play_cfg, only_turns=only
     )
     games = play_model_games(meta, a, reviewer, cards, rd) if a.model_games > 0 else None
-    json.dump(dict(meta=meta, reviewer=reviewer, data=data, luck=luck, games=games), open(rd / "play_by_play.json", "w"), indent=0, default=str)
+    pbp_path = rd / "play_by_play.json"
+    json.dump(dict(meta=meta, reviewer=reviewer, data=data, luck=luck, games=games), open(pbp_path, "w"), indent=0, default=str)
     worlds = f"{a.final_worlds} worlds to value each line, {a.dice_worlds} per dice outcome"
     out_html = rd / "play_by_play.html"
-    out_html.write_text(render(data, meta, cards, reviewer, worlds, games=games, luck=luck))
+    if a.no_narrative or a.legacy_html:
+        out_html.write_text(render(data, meta, cards, reviewer, worlds, games=games, luck=luck))
+    else:
+        import narrative_report
+        ndoc = narrative_report.build_narrative_data(pbp_path, opp_pbp_path=a.opp_pbp, turns_filter=only)
+        (rd / "narrative_report.json").write_text(json.dumps(ndoc, default=str), encoding="utf-8")
+        _, countries = narrative_report.load_cards_and_map()
+        out_html.write_text(narrative_report.render_narrative_html(ndoc, cards, countries), encoding="utf-8")
     print(f"done in {time.time() - t0:.0f}s\nREPORT {out_html}")
     if a.upload:
         room = meta.get("room") or a.room

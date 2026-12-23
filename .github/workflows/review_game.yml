@@ -2,9 +2,14 @@
 #
 # Dispatched automatically by web/play_worker when a game ends (when GH_WORKFLOW_TOKEN is set on
 # the Worker), or run manually from the Actions tab with any room ID from `GET /rooms`.
-# Runs USSR and US reviews in parallel on ubuntu-24.04, then uploads both self-contained HTML
-# reports back to the relay (`PUT /rooms/<room>/review/<side>`) so both players can read them
-# directly inside play.html and the workbench.
+#
+# Two-stage pipeline so both players get blunder-matched opponent turn lines:
+#   1. `base-review` (USSR & US in parallel): runs per-move 512-world search + 256-world luck audit
+#      and saves `play_by_play.json` + verified `game.tslog.json`.
+#   2. `narrative-review` (USSR & US in parallel, after both base reviews complete): builds the
+#      turn-line & mid-turn disagreement HTML report using both sides' `play_by_play.json`
+#      (matched dice luck + blunder-matched opponent) and uploads `play_by_play.html` to the relay
+#      (`PUT /rooms/<room>/review/<side>`) so both players can read it directly inside play.html.
 #
 # Required repo secret:
 #   TS_PLAY_INDEX_TOKEN   -- same Bearer token set as INDEX_TOKEN on web/play_worker.
@@ -31,19 +36,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  review:
+  base-review:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         side: [USSR, US]
-    name: review (${{ matrix.side }})
+    name: base review (${{ matrix.side }})
     env:
       PYTHONPATH: .:build/release
       ROOM_ID: ${{ inputs.room }}
       REVIEW_SIDE: ${{ matrix.side }}
-      NOTIFY_READY: ${{ inputs.notify }}
       TS_PLAY_ENDPOINT: ${{ vars.TS_PLAY_ENDPOINT }}
       TS_PLAY_INDEX_TOKEN: ${{ secrets.TS_PLAY_INDEX_TOKEN }}
     steps:
@@ -72,16 +76,88 @@ jobs:
           restore-keys: |
             review-models-
 
-      - name: Fetch room and run review
+      - name: Fetch room and run base search + luck audit
         run: |
           python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --room "$ROOM_ID" --allow-engine-mismatch
+          python .agents/skills/deepstruggle-review/scripts/review_game.py \
+            "data/replays/ts_online_${ROOM_ID}.tslog.json" \
+            --side "$REVIEW_SIDE" \
+            --no-narrative
+
+      - name: Report failure to play relay
+        if: failure()
+        run: |
+          python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py \
+            --report-review-error "$ROOM_ID" \
+            "GitHub Actions $REVIEW_SIDE base review failed (run $GITHUB_RUN_ID)" || true
+
+      - name: Upload base review data for stage 2
+        uses: actions/upload-artifact@v7
+        with:
+          name: base-review-${{ inputs.room }}-${{ matrix.side }}
+          path: |
+            reviews/online_${{ inputs.room }}_${{ matrix.side }}/play_by_play.json
+            reviews/online_${{ inputs.room }}_${{ matrix.side }}/game.tslog.json
+          if-no-files-found: error
+          retention-days: 7
+
+  narrative-review:
+    needs: base-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [USSR, US]
+    name: narrative review (${{ matrix.side }})
+    env:
+      PYTHONPATH: .:build/release
+      ROOM_ID: ${{ inputs.room }}
+      REVIEW_SIDE: ${{ matrix.side }}
+      NOTIFY_READY: ${{ inputs.notify }}
+      TS_PLAY_ENDPOINT: ${{ vars.TS_PLAY_ENDPOINT }}
+      TS_PLAY_INDEX_TOKEN: ${{ secrets.TS_PLAY_INDEX_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup
+
+      - name: Cache reviewer model weights
+        uses: actions/cache@v4
+        with:
+          path: reviews/models
+          key: review-models-${{ hashFiles('leaderboard/networks.json') }}
+          restore-keys: |
+            review-models-
+
+      - name: Download USSR base review
+        uses: actions/download-artifact@v7
+        with:
+          name: base-review-${{ inputs.room }}-USSR
+          path: reviews/online_${{ inputs.room }}_USSR
+
+      - name: Download US base review
+        uses: actions/download-artifact@v7
+        with:
+          name: base-review-${{ inputs.room }}-US
+          path: reviews/online_${{ inputs.room }}_US
+
+      - name: Generate narrative turn-line report and upload
+        run: |
+          OPP_SIDE="US"
+          if [[ "$REVIEW_SIDE" == "US" ]]; then
+            OPP_SIDE="USSR"
+          fi
           EXTRA_ARGS=()
           if [[ "$NOTIFY_READY" != "true" ]]; then
             EXTRA_ARGS+=(--no-notify)
           fi
-          python .agents/skills/deepstruggle-review/scripts/review_game.py \
-            "data/replays/ts_online_${ROOM_ID}.tslog.json" \
-            --side "$REVIEW_SIDE" \
+          python .agents/skills/deepstruggle-review/scripts/narrative_report.py \
+            "reviews/online_${ROOM_ID}_${REVIEW_SIDE}/play_by_play.json" \
+            --opp-pbp "reviews/online_${ROOM_ID}_${OPP_SIDE}/play_by_play.json" \
+            --out "reviews/online_${ROOM_ID}_${REVIEW_SIDE}/play_by_play.html" \
             --upload \
             "${EXTRA_ARGS[@]}"
 
@@ -90,13 +166,15 @@ jobs:
         run: |
           python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py \
             --report-review-error "$ROOM_ID" \
-            "GitHub Actions $REVIEW_SIDE review failed (run $GITHUB_RUN_ID)" || true
+            "GitHub Actions $REVIEW_SIDE narrative review failed (run $GITHUB_RUN_ID)" || true
 
       - name: Upload review artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: review-${{ inputs.room }}-${{ matrix.side }}
-          path: reviews/online_${{ inputs.room }}_${{ matrix.side }}/play_by_play.*
+          path: |
+            reviews/online_${{ inputs.room }}_${{ matrix.side }}/play_by_play.*
+            reviews/online_${{ inputs.room }}_${{ matrix.side }}/narrative_report.json
           if-no-files-found: ignore
           retention-days: 30
