@@ -167,6 +167,9 @@ class GameStateDict(TypedDict, total=False):
     persistent_effects: int
     # Chernobyl's region (engine Region order), only while it is in effect.
     chernobyl_region: int
+    # Red Scare/Purge stack counts (1..4), only while PURGE_US_ACTIVE / PURGE_USSR_ACTIVE are set.
+    purge_us: int
+    purge_ussr: int
     countries: Dict[str, CountryStateDict]
     hands: HandsDict
     discard_pile: List[int]

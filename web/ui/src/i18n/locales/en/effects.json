@@ -31,12 +31,18 @@
   "PURGE_US_ACTIVE": {
     "name": "Red Scare (US -1 Op)",
     "description": "All US Operations receive -1 Op this turn (minimum 1 Op).",
-    "short": "Red Scare (US -1)"
+    "short": "Red Scare (US -1)",
+    "nameStacked": "Red Scare (US -{{n}} Ops)",
+    "descriptionStacked": "All US Operations receive -{{n}} Ops this turn (minimum 1 Op).",
+    "shortStacked": "Red Scare (US -{{n}})"
   },
   "PURGE_USSR_ACTIVE": {
     "name": "Purge (USSR -1 Op)",
     "description": "All USSR Operations receive -1 Op this turn (minimum 1 Op).",
-    "short": "Purge (USSR -1)"
+    "short": "Purge (USSR -1)",
+    "nameStacked": "Purge (USSR -{{n}} Ops)",
+    "descriptionStacked": "All USSR Operations receive -{{n}} Ops this turn (minimum 1 Op).",
+    "shortStacked": "Purge (USSR -{{n}})"
   },
   "VIETNAM_REVOLTS_ACTIVE": {
     "name": "Vietnam Revolts (USSR +1 SE Asia)",

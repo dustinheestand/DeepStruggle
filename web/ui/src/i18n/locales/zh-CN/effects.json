@@ -31,12 +31,18 @@
   "PURGE_US_ACTIVE": {
     "name": "红色恐慌（美国 -1 行动点）",
     "description": "本回合美国所有行动点数减 1（下限为 1）。",
-    "short": "红色恐慌（美国 -1）"
+    "short": "红色恐慌（美国 -1）",
+    "nameStacked": "红色恐慌（美国 -{{n}} 行动点）",
+    "descriptionStacked": "本回合美国所有行动点数减 {{n}}（下限为 1）。",
+    "shortStacked": "红色恐慌（美国 -{{n}}）"
   },
   "PURGE_USSR_ACTIVE": {
     "name": "清洗（苏联 -1 行动点）",
     "description": "本回合苏联所有行动点数减 1（下限为 1）。",
-    "short": "清洗（苏联 -1）"
+    "short": "清洗（苏联 -1）",
+    "nameStacked": "清洗（苏联 -{{n}} 行动点）",
+    "descriptionStacked": "本回合苏联所有行动点数减 {{n}}（下限为 1）。",
+    "shortStacked": "清洗（苏联 -{{n}}）"
   },
   "VIETNAM_REVOLTS_ACTIVE": {
     "name": "越南起义（苏联东南亚 +1）",

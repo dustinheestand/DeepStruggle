@@ -69,7 +69,7 @@ export function effectNameMessage(flag: string): Message | null {
  */
 export function effectText(
   flag: string,
-  state?: Pick<GameState, "chernobyl_region"> | null,
+  state?: Pick<GameState, "chernobyl_region" | "purge_us" | "purge_ussr"> | null,
   opts?: { inRegion?: boolean },
 ): { name: string; short: string; description: string } | null {
   const baseName = effectNameMessage(flag);
@@ -86,6 +86,19 @@ export function effectText(
         ?? nameMsg;
       const descMsg = messageIfKnown("effects:CHERNOBYL_ACTIVE.descriptionInRegion", params)
         ?? { key: "effects:CHERNOBYL_ACTIVE.description" as Message["key"] };
+      return { name: render(nameMsg), short: render(shortMsg), description: render(descMsg) };
+    }
+  }
+  if (flag === "PURGE_US_ACTIVE" || flag === "PURGE_USSR_ACTIVE") {
+    const n = flag === "PURGE_US_ACTIVE" ? (state?.purge_us ?? 1) : (state?.purge_ussr ?? 1);
+    if (n > 1) {
+      const params = { n };
+      const nameMsg = messageIfKnown(`effects:${flag}.nameStacked`, params) ?? baseName;
+      const shortMsg = messageIfKnown(`effects:${flag}.shortStacked`, params)
+        ?? messageIfKnown(`effects:${flag}.short`)
+        ?? nameMsg;
+      const descMsg = messageIfKnown(`effects:${flag}.descriptionStacked`, params)
+        ?? { key: `effects:${flag}.description` as Message["key"] };
       return { name: render(nameMsg), short: render(shortMsg), description: render(descMsg) };
     }
   }

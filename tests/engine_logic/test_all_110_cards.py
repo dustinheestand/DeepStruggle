@@ -337,6 +337,14 @@ class TestEarlyWarCards:
         done = ts_engine.CardHandlers.trigger_event(state, 31, ts_engine.Player.USSR)
         assert done == True
         assert state.has_flag(EB.PURGE_US_ACTIVE)
+        # Marshall Plan (#23, 4 Ops), Duck and Cover (#4, 3 Ops), Fidel (#8, 2 Ops)
+        assert ts_engine.Operations.get_effective_ops(state, 23, ts_engine.Player.US) == 3
+        # Replayed in the same turn (e.g. via SALT Negotiations): stacks to -2 (min 1).
+        done = ts_engine.CardHandlers.trigger_event(state, 31, ts_engine.Player.USSR)
+        assert done == True
+        assert ts_engine.Operations.get_effective_ops(state, 23, ts_engine.Player.US) == 2
+        assert ts_engine.Operations.get_effective_ops(state, 4, ts_engine.Player.US) == 1
+        assert ts_engine.Operations.get_effective_ops(state, 8, ts_engine.Player.US) == 1
 
     def test_32_un_intervention(self):
         state = make_clean_state()

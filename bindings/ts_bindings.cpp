@@ -3302,4 +3302,8 @@ NB_MODULE(ts_engine, m) {
     eb.attr("EUROPE_CONTROL_WIN") = ts::effect_bits::EUROPE_CONTROL_WIN;
     eb.attr("HELD_SCORING_LOSS") = ts::effect_bits::HELD_SCORING_LOSS;
     eb.attr("WARGAMES_END") = ts::effect_bits::WARGAMES_END;
+    eb.attr("PURGE_US_EXTRA_SHIFT") = ts::effect_bits::PURGE_US_EXTRA_SHIFT;
+    eb.attr("PURGE_US_EXTRA_MASK") = ts::effect_bits::PURGE_US_EXTRA_MASK;
+    eb.attr("PURGE_USSR_EXTRA_SHIFT") = ts::effect_bits::PURGE_USSR_EXTRA_SHIFT;
+    eb.attr("PURGE_USSR_EXTRA_MASK") = ts::effect_bits::PURGE_USSR_EXTRA_MASK;
 }

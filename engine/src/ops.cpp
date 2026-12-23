@@ -29,10 +29,9 @@ static uint8_t combine_ops(const GameState& state, uint8_t base_ops, Player play
     const bool raise = (player == Player::US)
         ? state.has_flag(effect_bits::CONTAINMENT_ACTIVE)
         : state.has_flag(effect_bits::BREZHNEV_DOCTRINE_ACTIVE);
-    const bool purge = state.has_flag(
-        player == Player::US ? effect_bits::PURGE_US_ACTIVE : effect_bits::PURGE_USSR_ACTIVE);
+    const uint8_t purge = purge_count(state, player);
 
-    int16_t ops = static_cast<int16_t>(base_ops) + (raise ? 1 : 0) - (purge ? 1 : 0);
+    int16_t ops = static_cast<int16_t>(base_ops) + (raise ? 1 : 0) - static_cast<int16_t>(purge);
     int16_t cap = 4;
     if (china && in_asia) {
         ops += 1;

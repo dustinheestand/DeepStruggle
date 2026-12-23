@@ -308,11 +308,7 @@ bool trigger_decolonization(GameState& state, Player p) noexcept {
 }
 
 bool trigger_red_scare_purge(GameState& state, Player p) noexcept {
-    if (p == Player::US) {
-        state.set_flag(effect_bits::PURGE_USSR_ACTIVE);
-    } else {
-        state.set_flag(effect_bits::PURGE_US_ACTIVE);
-    }
+    add_purge(state, p == Player::US ? Player::USSR : Player::US);
     return true;
 }
 

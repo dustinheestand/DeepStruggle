@@ -494,14 +494,13 @@ void extract_observation(const GameState& state, Player perspective,
 
 namespace {
 
-// Containment / Brezhnev +1, Red Scare / Purge -1: the shift every card's Ops gets for `p`.
+// Containment / Brezhnev +1, Red Scare / Purge -1 per play: the shift every card's Ops gets for `p`.
 float ops_modifier(const GameState& state, Player p) noexcept {
     if (p == Player::NONE) return 0.0f;
     const bool raise = state.has_flag(p == Player::US ? effect_bits::CONTAINMENT_ACTIVE
                                                       : effect_bits::BREZHNEV_DOCTRINE_ACTIVE);
-    const bool purge = state.has_flag(p == Player::US ? effect_bits::PURGE_US_ACTIVE
-                                                      : effect_bits::PURGE_USSR_ACTIVE);
-    return static_cast<float>((raise ? 1 : 0) - (purge ? 1 : 0));
+    const uint8_t purge = purge_count(state, p);
+    return static_cast<float>((raise ? 1 : 0) - static_cast<int>(purge));
 }
 
 }  // namespace

@@ -941,4 +941,36 @@ inline bool can_pay_off_cuban_missile_crisis(const GameState& state, Player p) n
     return state.countries[countries::CUBA].ussr_influence >= 2;
 }
 
+// How many Red Scare/Purge penalties are active against `p` this turn (0..4).
+// The first sets PURGE_*_ACTIVE; replays in the same turn (SALT Negotiations, Star Wars) increment
+// the 2-bit extra counter in bits 52..55. Clearing PURGE_*_ACTIVE drops the count to 0.
+inline uint8_t purge_count(const GameState& state, Player p) noexcept {
+    if (p == Player::US) {
+        if (!state.has_flag(effect_bits::PURGE_US_ACTIVE)) return 0;
+        return static_cast<uint8_t>(
+            1 + ((state.persistent_effects & effect_bits::PURGE_US_EXTRA_MASK) >> effect_bits::PURGE_US_EXTRA_SHIFT));
+    }
+    if (p == Player::USSR) {
+        if (!state.has_flag(effect_bits::PURGE_USSR_ACTIVE)) return 0;
+        return static_cast<uint8_t>(
+            1 + ((state.persistent_effects & effect_bits::PURGE_USSR_EXTRA_MASK) >> effect_bits::PURGE_USSR_EXTRA_SHIFT));
+    }
+    return 0;
+}
+
+inline void add_purge(GameState& state, Player p) noexcept {
+    if (p == Player::NONE) return;
+    const uint64_t bit   = (p == Player::US) ? effect_bits::PURGE_US_ACTIVE      : effect_bits::PURGE_USSR_ACTIVE;
+    const uint64_t shift = (p == Player::US) ? effect_bits::PURGE_US_EXTRA_SHIFT : effect_bits::PURGE_USSR_EXTRA_SHIFT;
+    const uint64_t mask  = (p == Player::US) ? effect_bits::PURGE_US_EXTRA_MASK  : effect_bits::PURGE_USSR_EXTRA_MASK;
+    if (!state.has_flag(bit)) {
+        state.set_flag(bit);
+    } else {
+        uint64_t extra = (state.persistent_effects & mask) >> shift;
+        if (extra < 3) {
+            state.persistent_effects = (state.persistent_effects & ~mask) | ((extra + 1) << shift);
+        }
+    }
+}
+
 } // namespace ts

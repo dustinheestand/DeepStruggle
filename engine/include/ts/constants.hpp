@@ -401,6 +401,12 @@ namespace effect_bits {
     // Wargames ended the game -- recorded so the ending is classified from what happened, not inferred from the
     // score and turn (audit T-10, 2026-11-22). Not observed (>= 45).
     constexpr uint64_t WARGAMES_END                = 1ULL << 51;
+    // Extra Red Scare/Purge stacks beyond the first (0..3 -> total penalty 1..4 when PURGE_*_ACTIVE is set),
+    // e.g. replayed via SALT Negotiations or Star Wars on the same turn. Not in base observation (>= 45).
+    constexpr uint64_t PURGE_US_EXTRA_SHIFT        = 52;
+    constexpr uint64_t PURGE_US_EXTRA_MASK         = 0x3ULL << PURGE_US_EXTRA_SHIFT;
+    constexpr uint64_t PURGE_USSR_EXTRA_SHIFT      = 54;
+    constexpr uint64_t PURGE_USSR_EXTRA_MASK       = 0x3ULL << PURGE_USSR_EXTRA_SHIFT;
     // Europe Control's VP as every record of it reads (E9, owner 2026-11-22): an amount that always means an
     // instant win, whatever the score before -- the VP track itself still ends at +/-20.
     constexpr int EUROPE_CONTROL_VP                = 100;
@@ -409,6 +415,8 @@ namespace effect_bits {
     constexpr uint64_t TURN_CLEANUP_MASK           = CONTAINMENT_ACTIVE |
                                                      PURGE_US_ACTIVE |
                                                      PURGE_USSR_ACTIVE |
+                                                     PURGE_US_EXTRA_MASK |
+                                                     PURGE_USSR_EXTRA_MASK |
                                                      VIETNAM_REVOLTS_ACTIVE |
                                                      CMC_ACTIVE_US |
                                                      CMC_ACTIVE_USSR |

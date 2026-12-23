@@ -650,6 +650,8 @@ Value display_state(const GameState& state) {
         d.set("chernobyl_region", I(static_cast<int>((state.persistent_effects & effect_bits::CHERNOBYL_REGION_MASK)
                                                      >> effect_bits::CHERNOBYL_REGION_SHIFT)));
     }
+    if (const uint8_t n = purge_count(state, Player::US)) d.set("purge_us", I(n));
+    if (const uint8_t n = purge_count(state, Player::USSR)) d.set("purge_ussr", I(n));
 
     // 6. Countries, by name
     Value countries = Value::object();

@@ -535,10 +535,59 @@ TEST(EarlyCardsTest, Card31_RedScarePurge) {
     ts::GameState state{};
     ts::CardHandlers::trigger_event(state, ts::card_ids::RED_SCARE_PURGE, ts::Player::US);
     ASSERT_TRUE(state.has_flag(ts::effect_bits::PURGE_USSR_ACTIVE));
+    ASSERT_EQ(ts::purge_count(state, ts::Player::USSR), 1);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 4, ts::Player::USSR), 3);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 3, ts::Player::USSR), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 2, ts::Player::USSR), 1);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 1, ts::Player::USSR), 1);
+
+    // Replayed in the same turn (e.g. via SALT Negotiations): stacks to -2 (floor 1).
+    ts::CardHandlers::trigger_event(state, ts::card_ids::RED_SCARE_PURGE, ts::Player::US);
+    ASSERT_EQ(ts::purge_count(state, ts::Player::USSR), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 4, ts::Player::USSR), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 3, ts::Player::USSR), 1);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 2, ts::Player::USSR), 1);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 1, ts::Player::USSR), 1);
+    // Brezhnev Doctrine (+1) nets with double purge (-2) to -1; China Card in Asia gets 4 + 1 - 2 = 3.
+    state.set_flag(ts::effect_bits::BREZHNEV_DOCTRINE_ACTIVE);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 4, ts::Player::USSR), 3);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 3, ts::Player::USSR), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 2, ts::Player::USSR), 1);
+    state.clear_flag(ts::effect_bits::BREZHNEV_DOCTRINE_ACTIVE);
+    ASSERT_EQ(ts::Operations::get_effective_ops(state, ts::card_ids::THE_CHINA_CARD, ts::Player::USSR, ts::Region::ASIA), 3);
+
+    // Triple purge (e.g. SALT + Star Wars): -3 (floor 1).
+    ts::CardHandlers::trigger_event(state, ts::card_ids::RED_SCARE_PURGE, ts::Player::US);
+    ASSERT_EQ(ts::purge_count(state, ts::Player::USSR), 3);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 4, ts::Player::USSR), 1);
+
+    // Turn cleanup clears both the active bit and the extra stack counter.
+    state.persistent_effects &= ~ts::effect_bits::TURN_CLEANUP_MASK;
+    ASSERT_EQ(ts::purge_count(state, ts::Player::USSR), 0);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state, 4, ts::Player::USSR), 4);
 
     ts::GameState state2{};
     ts::CardHandlers::trigger_event(state2, ts::card_ids::RED_SCARE_PURGE, ts::Player::USSR);
     ASSERT_TRUE(state2.has_flag(ts::effect_bits::PURGE_US_ACTIVE));
+    ASSERT_EQ(ts::purge_count(state2, ts::Player::US), 1);
+    ts::CardHandlers::trigger_event(state2, ts::card_ids::RED_SCARE_PURGE, ts::Player::USSR);
+    ASSERT_EQ(ts::purge_count(state2, ts::Player::US), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state2, 4, ts::Player::US), 2);
+    ASSERT_EQ(ts::Operations::get_modified_ops(state2, 3, ts::Player::US), 1);
+    // Double purge under Bear Trap / Quagmire: 3-Op card drops to 1 Op (ineligible), 4-Op card drops to 2 Ops (eligible).
+    state2.set_flag(ts::effect_bits::QUAGMIRE_ACTIVE);
+    state2.current_phase = ts::Phase::ACTION_ROUND;
+    state2.action_round = 1;
+    state2.phasing_player = ts::Player::US;
+    state2.ctx().decision_player = ts::Player::US;
+    state2.ctx().decision_type = ts::DecisionType::SELECT_CARD;
+    state2.card_locations[ts::card_ids::DUCK_AND_COVER] = ts::hand_of(ts::Player::US);   // 3 Ops -> 1 Op (ineligible)
+    state2.card_locations[ts::card_ids::MARSHALL_PLAN] = ts::hand_of(ts::Player::US);    // 4 Ops -> 2 Ops (eligible)
+    uint8_t mask[112]{};
+    size_t sz = 0;
+    ts::ActionMask::generate_mask(state2, mask, &sz);
+    ASSERT_EQ(mask[ts::card_ids::DUCK_AND_COVER], 0);
+    ASSERT_EQ(mask[ts::card_ids::MARSHALL_PLAN], 1);
 }
 
 // Card 32: UN Intervention

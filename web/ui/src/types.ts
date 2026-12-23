@@ -140,6 +140,9 @@ export interface GameState {
   persistent_effects: number;
   /** Engine Region index (0..5) designated by Chernobyl while CHERNOBYL_ACTIVE is set. */
   chernobyl_region?: number;
+  /** Red Scare/Purge stack counts (1..4) while PURGE_US_ACTIVE / PURGE_USSR_ACTIVE are set. */
+  purge_us?: number;
+  purge_ussr?: number;
   countries: Record<string, CountryNode>;
   hands: {
     US: number[];

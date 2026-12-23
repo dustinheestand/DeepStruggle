@@ -103,6 +103,8 @@
     "persistent_effects": "int",
     "phase_name": "str",
     "phasing_player": "str",
+    "purge_us": "int",
+    "purge_ussr": "int",
     "removed_pile": "list[int]",
     "space": "dict[str, int]",
     "space_turns_used": "dict[str, int]",
