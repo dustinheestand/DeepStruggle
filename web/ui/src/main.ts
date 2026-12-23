@@ -1616,14 +1616,11 @@ export class TSApp {
     }
     this.online = new OnlineGame(webSocketConnect(roomSocketUrl(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat)), {
       steps: () => sessionSteps(session),
-      start: (seed, side, roomEngine) => {
+      start: (seed, side) => {
         startOnlineGame(session, seed);
         this.wasOver = false;
         this.loadCachedNote(side);
         this.setView(side, false);
-        if (roomEngine && roomEngine !== engine.fingerprint) {
-          window.alert(t("app:online.otherEngine", { room: roomEngine.slice(0, 8), page: engine.fingerprint.slice(0, 8) }));
-        }
       },
       apply: (steps) => {
         this.noteSettings();

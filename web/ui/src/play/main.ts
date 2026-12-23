@@ -479,7 +479,7 @@ class PlayApp {
     const s = this.session;
     this.online = new OnlineGame(webSocketConnect(roomSocketUrl(PLAY_ENDPOINT, this.room, this.seat)), {
       steps: () => sessionSteps(s),
-      start: (seed, side, roomEngine) => {
+      start: (seed, side) => {
         startOnlineGame(s, seed);
         this.boardDirty = true;
         this.committed = 0;
@@ -492,9 +492,6 @@ class PlayApp {
           this.rememberGame();
           this.refreshNotifications();
         });
-        if (roomEngine && roomEngine !== this.engine.fingerprint) {
-          this.toast(t("app:online.otherEngine", { room: roomEngine.slice(0, 8), page: this.engine.fingerprint.slice(0, 8) }), 8000);
-        }
       },
       apply: (steps) => {
         const why = applyWireSteps(s, steps);
