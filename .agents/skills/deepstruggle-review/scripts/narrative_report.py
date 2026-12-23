@@ -1842,7 +1842,7 @@ h1{font-size:23px;margin:0 0 4px;letter-spacing:-.01em}
 h2{font-size:18px;margin:28px 0 10px;padding-top:12px;border-top:2px solid var(--ink)}
 h3{font-size:15px;margin:14px 0 6px}
 .mute{color:var(--mute)}.small{font-size:12.5px}.xs{font-size:11.5px}
-.r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}.z{color:#9aa5b4;font-weight:400}
+.r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}.z{color:#9aa5b4;font-weight:400}.cnt{white-space:nowrap}
 .pos{color:var(--ok);font-weight:600}.neg{color:var(--ussr);font-weight:600}
 .nav{position:sticky;top:0;z-index:10;background:rgba(250,251,253,.95);backdrop-filter:blur(6px);border-bottom:1px solid var(--line);margin:0 -22px 16px;padding:8px 22px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .nav a{padding:3px 9px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--ink);background:#eef2f7;border:1px solid transparent}
@@ -2179,6 +2179,45 @@ def _build_run_timeline(
     return meta_by_obj
 
 
+def _plain_net_vp(vp: int) -> str:
+    v = int(vp)
+    if abs(v) >= 500:
+        return "US wins" if v > 0 else "USSR wins"
+    if v == 0:
+        return "even"
+    return f"+{v} US" if v > 0 else f"+{abs(v)} USSR"
+
+
+def _fmt_counts(r: Dict[str, Any]) -> str:
+    """Region counts matching play.html: US bg-total (blue) / USSR bg-total (red)."""
+    return (
+        f"<span class='cnt'><span class='u'>{int(r['us_bg'])}-{int(r['us_c'])}</span>/"
+        f"<span class='r'>{int(r['ussr_bg'])}-{int(r['ussr_c'])}</span></span>"
+    )
+
+
+def _fmt_net_vp(vp: int) -> str:
+    """Net regional scoring matching play.html: '+2 US', '+6 USSR', 'even', or 'US/USSR wins'."""
+    v = int(vp)
+    if abs(v) >= 500:
+        return "<span class='u'>US wins</span>" if v > 0 else "<span class='r'>USSR wins</span>"
+    if v == 0:
+        return "<span class='mute'>even</span>"
+    return f"<span class='u'>+{v} US</span>" if v > 0 else f"<span class='r'>+{abs(v)} USSR</span>"
+
+
+def _fmt_standing(r: Dict[str, Any], short: bool = False) -> str:
+    """Regional standing matching play.html: US (blue) / USSR (red)."""
+    us_s = str(r["us"])
+    su_s = str(r["ussr"])
+    if short:
+        us_s = SHORT_STATUS.get(us_s, us_s)
+        su_s = SHORT_STATUS.get(su_s, su_s)
+    us_cls = "u" if us_s != "None" else "z"
+    su_cls = "r" if su_s != "None" else "z"
+    return f"<span class='cnt'><span class='{us_cls}'>{us_s}</span>/<span class='{su_cls}'>{su_s}</span></span>"
+
+
 def _fmt_reg_pill(
     run_id: str,
     step_idx: int,
@@ -2187,41 +2226,43 @@ def _fmt_reg_pill(
     ra: Dict[str, Any],
     is_scored: bool,
 ) -> str:
-    """One concise clickable inline pill summarizing the before->after regional consequence of a move."""
-    s_b = f"{SHORT_STATUS.get(rb['ussr'], rb['ussr'])}/{SHORT_STATUS.get(rb['us'], rb['us'])}"
-    s_a = f"{SHORT_STATUS.get(ra['ussr'], ra['ussr'])}/{SHORT_STATUS.get(ra['us'], ra['us'])}"
-    st_ch = s_b != s_a
-    vp_ch = int(rb["vp"]) != int(ra["vp"])
-    bg_ch = (int(rb["ussr_bg"]), int(rb["us_bg"])) != (int(ra["ussr_bg"]), int(ra["us_bg"]))
-    c_ch = (int(rb["ussr_c"]), int(rb["us_c"])) != (int(ra["ussr_c"]), int(ra["us_c"]))
-
-    st_txt = f"<b>{s_b}→{s_a}</b>" if st_ch else s_a
-    vp_txt = f"<b>{int(rb['vp']):+d}→{int(ra['vp']):+d}</b>" if vp_ch else f"{int(ra['vp']):+d}"
-    bg_b = f"<span class='r'>{rb['ussr_bg']}</span>–<span class='u'>{rb['us_bg']}</span>"
-    bg_a = f"<span class='r'>{ra['ussr_bg']}</span>–<span class='u'>{ra['us_bg']}</span>"
-    bg_txt = f"BG {bg_b}→{bg_a}" if bg_ch else f"BG {bg_a}"
-    c_b = f"<span class='r'>{rb['ussr_c']}</span>–<span class='u'>{rb['us_c']}</span>"
-    c_a = f"<span class='r'>{ra['ussr_c']}</span>–<span class='u'>{ra['us_c']}</span>"
-    c_txt = f"Ctrl {c_b}→{c_a}" if c_ch else f"Ctrl {c_a}"
+    """One concise clickable inline pill in play.html's US/USSR bg-total/bg-total notation."""
+    st_vp_ch = (rb["us"], rb["ussr"], int(rb["vp"])) != (ra["us"], ra["ussr"], int(ra["vp"]))
+    cnt_ch = (
+        int(rb["us_bg"]),
+        int(rb["us_c"]),
+        int(rb["ussr_bg"]),
+        int(rb["ussr_c"]),
+    ) != (
+        int(ra["us_bg"]),
+        int(ra["us_c"]),
+        int(ra["ussr_bg"]),
+        int(ra["ussr_c"]),
+    )
 
     if is_scored:
         cls = "reg-pill scored"
         head = f"<b>{html.escape(reg)} scored</b>"
-    elif st_ch or vp_ch:
+    elif st_vp_ch:
         cls = "reg-pill shift"
         head = f"<b>{html.escape(reg)}</b>"
-    elif bg_ch or c_ch:
+    elif cnt_ch:
         cls = "reg-pill ctrl"
         head = f"<b>{html.escape(reg)}</b>"
     else:
         cls = "reg-pill quiet"
         head = html.escape(reg)
 
+    body = f"{_fmt_counts(rb)} → {_fmt_counts(ra)}" if cnt_ch else _fmt_counts(ra)
+    tip = (
+        f"{reg}: {ra['us']}/{ra['ussr']} ({_plain_net_vp(int(ra['vp']))}) — "
+        f"click to inspect countries"
+    )
     reg_idx = REGION_ORDER.index(reg)
     return (
         f"<button type='button' class='{cls}' data-run='{run_id}' data-step='{step_idx}' data-reg='{reg_idx}' "
-        f"title='Click to inspect {html.escape(reg)} countries at this moment'>"
-        f"{head}: {st_txt} ({vp_txt}) · {bg_txt} · {c_txt}<span class='caret'>▾</span></button>"
+        f"title='{html.escape(tip)}'>"
+        f"<span>{head} {body}</span><span class='caret'>▾</span></button>"
     )
 
 
@@ -2257,21 +2298,21 @@ def _chip_html(c: Dict[str, Any], cards: Dict[int, Any], tag: str = "", muted: b
     return f'<span class="{cls}">{html.escape(c["name"])}{ops_tail}{tag_html}</span>'
 
 
-def _fmt_inf_pair(ussr: int, us: int) -> str:
-    if ussr and us:
-        return f'<span class="r">{ussr}</span>/<span class="u">{us}</span>'
-    if ussr:
-        return f'<span class="r">{ussr}</span>'
+def _fmt_inf_pair(us: int, ussr: int) -> str:
+    if us and ussr:
+        return f'<span class="cnt"><span class="u">{us}</span>/<span class="r">{ussr}</span></span>'
     if us:
         return f'<span class="u">{us}</span>'
+    if ussr:
+        return f'<span class="r">{ussr}</span>'
     return "0"
 
 
-def _fmt_ru_pair(ussr: int, us: int) -> str:
-    """Explicit USSR/US pair with muted zeros so flips and removals (e.g. 0/3 → 4/0) read at a glance."""
-    r_s = f'<span class="r">{ussr}</span>' if ussr else '<span class="z">0</span>'
+def _fmt_ur_pair(us: int, ussr: int) -> str:
+    """Explicit US/USSR pair with muted zeros matching play.html (e.g. 3/0 → 0/4)."""
     u_s = f'<span class="u">{us}</span>' if us else '<span class="z">0</span>'
-    return f"{r_s}/{u_s}"
+    r_s = f'<span class="r">{ussr}</span>' if ussr else '<span class="z">0</span>'
+    return f'<span class="cnt">{u_s}/{r_s}</span>'
 
 
 def _fmt_country_delta(cd: Dict[str, Any]) -> str:
@@ -2286,13 +2327,13 @@ def _fmt_country_delta(cd: Dict[str, Any]) -> str:
         or (r0 > 0 and u1 > 0)
     )
     if show_full_pair:
-        trans = f"{_fmt_ru_pair(r0, u0)}→{_fmt_ru_pair(r1, u1)}"
+        trans = f"{_fmt_ur_pair(u0, r0)}→{_fmt_ur_pair(u1, r1)}"
     elif r1 > r0:
         trans = f'<span class="r">{r0}→{r1}</span>'
     elif u1 > u0:
         trans = f'<span class="u">{u0}→{u1}</span>'
     else:
-        trans = _fmt_inf_pair(r1, u1)
+        trans = _fmt_inf_pair(u1, r1)
     ctrl = ""
     if cd["flipped"]:
         if cd["ctrl_after"]:
@@ -2519,7 +2560,7 @@ def _render_region_box(
         us, ussr = view["influence"][cname]
         if us or ussr:
             nm = f"<b>{html.escape(cname)}</b>" if meta["battleground"] else html.escape(cname)
-            chip = f"{nm} {_fmt_inf_pair(ussr, us)}"
+            chip = f"{nm} {_fmt_inf_pair(us, ussr)}"
             if cname in touched:
                 chip = f'<span class="touched">{chip}</span>'
             inf_bits.append(chip)
@@ -2528,9 +2569,7 @@ def _render_region_box(
     return (
         f'<div class="{cls}">'
         f'<div class="reg-top"><span class="reg-name">{html.escape(reg_name)}{sc_badge}</span>'
-        f'<span class="reg-stat">{r["ussr"]}/{r["us"]} · <b>{r["vp"]:+d} VP</b> · '
-        f'BG <span class="r">{r["ussr_bg"]}</span>–<span class="u">{r["us_bg"]}</span> · '
-        f'Ctrl <span class="r">{r["ussr_c"]}</span>–<span class="u">{r["us_c"]}</span></span></div>'
+        f'<span class="reg-stat">{_fmt_counts(r)} · {_fmt_standing(r, short=True)} · {_fmt_net_vp(int(r["vp"]))}</span></div>'
         f'<div class="reg-inf">{", ".join(inf_bits) or "—"}</div></div>'
     )
 
@@ -2546,16 +2585,17 @@ def _render_full_board_table(view: Dict[str, Any], countries: Dict[str, Any]) ->
             us, ussr = view["influence"][cname]
             if us or ussr:
                 nm = f"<b>{html.escape(cname)}</b>" if meta["battleground"] else html.escape(cname)
-                inf_bits.append(f"{nm} {_fmt_inf_pair(ussr, us)}")
+                inf_bits.append(f"{nm} {_fmt_inf_pair(us, ussr)}")
         rows.append(
-            f'<tr><td>{html.escape(reg_name)}</td><td>{r["ussr"]} / {r["us"]}</td>'
-            f'<td class="n">{r["vp"]:+d}</td>'
-            f'<td class="n"><span class="r">{r["ussr_bg"]}</span>–<span class="u">{r["us_bg"]}</span></td>'
+            f'<tr><td>{html.escape(reg_name)}</td><td class="n">{_fmt_counts(r)}</td>'
+            f'<td>{_fmt_standing(r, short=False)}</td>'
+            f'<td class="n">{_fmt_net_vp(int(r["vp"]))}</td>'
             f'<td class="small">{", ".join(inf_bits) or "—"}</td></tr>'
         )
     return (
-        '<table><tr><th>Region</th><th>USSR / US</th><th class="n">VP if scored</th><th class="n">BG</th>'
-        '<th>Influence (<span class="r">USSR</span>/<span class="u">US</span>, <b>bold</b> = BG)</th></tr>'
+        '<table><tr><th>Region</th><th class="n"><span class="u">US</span>/<span class="r">USSR</span> (bg-total)</th>'
+        '<th>Standing (<span class="u">US</span>/<span class="r">USSR</span>)</th><th class="n">Score</th>'
+        '<th>Influence (<span class="u">US</span>/<span class="r">USSR</span>, <b>bold</b> = BG)</th></tr>'
         + "".join(rows)
         + "</table>"
     )
@@ -2598,7 +2638,10 @@ def _fmt_end_status(b_end: Dict[str, Any], side: str) -> str:
         ti = b_end["term_info"]
         cls = "pos" if ti["winner"] == side else "neg"
         return f'<span class="{cls}"><b>{ti["winner"]} wins ({html.escape(ti["reason"])})</b></span>'
-    return f'VP <b>{b_end["vp"]:+d}</b> · D{b_end["defcon"]} · Space R{b_end["space"]["USSR"]}/U{b_end["space"]["US"]}'
+    return (
+        f'VP <b>{b_end["vp"]:+d}</b> · D{b_end["defcon"]} · '
+        f'Space <span class="u">U{b_end["space"]["US"]}</span>/<span class="r">R{b_end["space"]["USSR"]}</span>'
+    )
 
 
 def _render_play_list(
@@ -2757,7 +2800,8 @@ def _render_outcome_comparison(
         if not any_meaningful_diff:
             continue
         rcells = [
-            f"<td class='small'>{a_reg['ussr']}/{a_reg['us']} (<b>{a_reg['vp']:+d}</b>, BG <span class='r'>{a_reg['ussr_bg']}</span>–<span class='u'>{a_reg['us_bg']}</span>)</td>"
+            f"<td class='small'>{_fmt_counts(a_reg)} · {_fmt_net_vp(int(a_reg['vp']))} "
+            f"<span class='xs mute'>({_fmt_standing(a_reg, short=True)})</span></td>"
         ]
         for _, c in cols[1:]:
             m_reg = c["board_end"]["regions"][r]
@@ -2766,12 +2810,13 @@ def _render_outcome_comparison(
             for cd in cdiffs[:5]:
                 nm = f"<b>{html.escape(cd['country'])}</b>" if cd["bg"] else html.escape(cd["country"])
                 need_pair = (cd["rb"] > 0 and cd["ua"] > 0) or (cd["ub"] > 0 and cd["ra"] > 0) or (cd["rb"] > 0 and cd["ub"] > 0) or (cd["ra"] > 0 and cd["ua"] > 0)
-                b_s = _fmt_ru_pair(cd["rb"], cd["ub"]) if need_pair else _fmt_inf_pair(cd["rb"], cd["ub"])
-                a_s = _fmt_ru_pair(cd["ra"], cd["ua"]) if need_pair else _fmt_inf_pair(cd["ra"], cd["ua"])
+                b_s = _fmt_ur_pair(cd["ub"], cd["rb"]) if need_pair else _fmt_inf_pair(cd["ub"], cd["rb"])
+                a_s = _fmt_ur_pair(cd["ua"], cd["ra"]) if need_pair else _fmt_inf_pair(cd["ua"], cd["ra"])
                 diff_bits.append(f"{nm}: {b_s} <span class='mute'>(vs {a_s})</span>")
             extra = f"<div class='xs diff-list'>{' · '.join(diff_bits)}</div>" if diff_bits else ""
             rcells.append(
-                f"<td class='small'>{m_reg['ussr']}/{m_reg['us']} (<b>{m_reg['vp']:+d}</b>, BG <span class='r'>{m_reg['ussr_bg']}</span>–<span class='u'>{m_reg['us_bg']}</span>){extra}</td>"
+                f"<td class='small'>{_fmt_counts(m_reg)} · {_fmt_net_vp(int(m_reg['vp']))} "
+                f"<span class='xs mute'>({_fmt_standing(m_reg, short=True)})</span>{extra}</td>"
             )
         rows.append(f"<tr><td><b>{html.escape(r)}</b></td>" + "".join(rcells) + "</tr>")
 
@@ -2821,8 +2866,12 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     # Header
     out.append(
         f"<div id='overview'><h1>Post-game review as <span class='{'u' if side == 'US' else 'r'}'>{side}</span></h1>"
-        f"<p class='mute' style='margin:0 0 8px'>{html.escape(result_str)} · "
+        f"<p class='mute' style='margin:0 0 4px'>{html.escape(result_str)} · "
         f"Reviewer: <code>{html.escape(reviewer['label'])}</code> (Elo {reviewer['elo']:.0f} ± {reviewer['se']:.0f})</p>"
+        f"<p class='xs mute' style='margin:0 0 8px'>Notation (matching <code>play.html</code>): "
+        f"<span class='u'>US</span>/<span class='r'>USSR</span> · region counts are "
+        f"<span class='cnt'><span class='u'>bg-total</span>/<span class='r'>bg-total</span></span> "
+        f"(click any region pill to inspect countries).</p>"
     )
     out.append(
         "<details style='margin-bottom:10px'><summary>How this report works (methodology &amp; caveats)</summary>"
@@ -2983,7 +3032,8 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
             )
             out.append(f"<div class='reg-strip'>{boxes}</div>")
         quiet_summary = ", ".join(
-            f"{r} ({bs['regions'][r]['vp']:+d})" for r in td["quiet_regions"]
+            f"{r} ({bs['regions'][r]['us_bg']}-{bs['regions'][r]['us_c']}/{bs['regions'][r]['ussr_bg']}-{bs['regions'][r]['ussr_c']}, {_plain_net_vp(int(bs['regions'][r]['vp']))})"
+            for r in td["quiet_regions"]
         )
         quiet_lbl = (
             f"Quiet this turn: {quiet_summary} — show all 6 regions"
@@ -3150,8 +3200,12 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
   const PTS=[[3,7,999],[3,7,9],[3,5,7],[1,4,6],[1,3,5],[2,5,6]];
   const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const fmtSigned=v=>(v>0?'+':'')+v;
-  const fmtPair=(r,u)=>(r&&u)?`<span class="r">${r}</span>/<span class="u">${u}</span>`:(r?`<span class="r">${r}</span>`:(u?`<span class="u">${u}</span>`:'<span class="z">0</span>'));
-  const fmtRU=(r,u)=>`${r?`<span class="r">${r}</span>`:'<span class="z">0</span>'}/${u?`<span class="u">${u}</span>`:'<span class="z">0</span>'}`;
+  const fmtPair=(u,r)=>(u&&r)?`<span class="cnt"><span class="u">${u}</span>/<span class="r">${r}</span></span>`:(u?`<span class="u">${u}</span>`:(r?`<span class="r">${r}</span>`:'<span class="z">0</span>'));
+  const fmtUR=(u,r)=>`<span class="cnt">${u?`<span class="u">${u}</span>`:'<span class="z">0</span>'}/${r?`<span class="r">${r}</span>`:'<span class="z">0</span>'}</span>`;
+  const fmtCounts=x=>`<span class="cnt"><span class="u">${x.ubg}-${x.uc}</span>/<span class="r">${x.rbg}-${x.rc}</span></span>`;
+  const fmtNet=v=>Math.abs(v)>=500?(v>0?'<span class="u">US wins</span>':'<span class="r">USSR wins</span>'):(v===0?'<span class="mute">even</span>':(v>0?`<span class="u">+${v} US</span>`:`<span class="r">+${-v} USSR</span>`));
+  const fmtPlainNet=v=>Math.abs(v)>=500?(v>0?'US wins':'USSR wins'):(v===0?'even':(v>0?`+${v} US`:`+${-v} USSR`));
+  const fmtStanding=x=>`<span class="cnt"><span class="${x.usSt==='None'?'z':'u'}">${x.usSt}</span>/<span class="${x.suSt==='None'?'z':'r'}">${x.suSt}</span></span>`;
 
   function stateAt(runId,stepIdx){
     const run=BD.runs[runId];
@@ -3206,9 +3260,9 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
       if(chg){
         const [u0,r0,u1,r1]=chg;
         const needPair=u1<u0||r1<r0||(u0>0&&r0>0)||(u1>0&&r1>0)||(u0>0&&r1>0)||(r0>0&&u1>0);
-        infHtml=needPair?`${fmtRU(r0,u0)}→${fmtRU(r1,u1)}`:(r1>r0?`<span class="r">${r0}→${r1}</span>`:`<span class="u">${u0}→${u1}</span>`);
+        infHtml=needPair?`<span class="cnt">${fmtUR(u0,r0)}→${fmtUR(u1,r1)}</span>`:(r1>r0?`<span class="r">${r0}→${r1}</span>`:`<span class="u">${u0}→${u1}</span>`);
       }else{
-        infHtml=fmtPair(r,u);
+        infHtml=fmtPair(u,r);
       }
       const cls=`rc ${ctrl}${chg?' chg':''}`;
       const nm=bg?`<b>${esc(c[0])}</b>`:esc(c[0]);
@@ -3216,10 +3270,12 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
       const chip=`<span class="${cls}" title="Stability ${stb} · ${ctrlTxt}">${nm} ${infHtml}</span>`;
       (bg?bgs:nonBgs).push(chip);
     }
-    const chgNote=(rb.suSt!==ra.suSt||rb.usSt!==ra.usSt||rb.vp!==ra.vp||rb.rbg!==ra.rbg||rb.ubg!==ra.ubg||rb.rc!==ra.rc||rb.uc!==ra.uc)
-      ?` <span class="mute xs">(was ${rb.suSt}/${rb.usSt} ${fmtSigned(rb.vp)}, BG ${rb.rbg}–${rb.ubg}, Ctrl ${rb.rc}–${rb.uc})</span>`:'';
+    const cntChg=rb.ubg!==ra.ubg||rb.uc!==ra.uc||rb.rbg!==ra.rbg||rb.rc!==ra.rc;
+    const stChg=rb.usSt!==ra.usSt||rb.suSt!==ra.suSt||rb.vp!==ra.vp;
+    const cntTxt=cntChg?`${fmtCounts(rb)} → ${fmtCounts(ra)}`:fmtCounts(ra);
+    const chgNote=stChg?` <span class="mute xs">(was ${rb.usSt}/${rb.suSt}, ${fmtPlainNet(rb.vp)})</span>`:'';
     const shNote=ra.sh?' <span class="xs mute">· Shuttle Diplomacy</span>':'';
-    return `<div class="rp-sec"><div class="rp-rhead"><span><b>${esc(BD.regions[ri])}</b> · ${ra.suSt}/${ra.usSt} (<b>${fmtSigned(ra.vp)} VP</b>) · BG <span class="r">${ra.rbg}</span>–<span class="u">${ra.ubg}</span> · Ctrl <span class="r">${ra.rc}</span>–<span class="u">${ra.uc}</span>${shNote}${chgNote}</span></div>`
+    return `<div class="rp-sec"><div class="rp-rhead"><span><b>${esc(BD.regions[ri])}</b> ${cntTxt} · ${fmtStanding(ra)} · ${fmtNet(ra.vp)}${shNote}${chgNote}</span></div>`
       +`<div class="rp-line"><span class="rp-lbl">BG</span>${bgs.join('')}</div>`
       +`<div class="rp-line"><span class="rp-lbl">Non-BG</span>${nonBgs.join('')||'<span class="mute xs">none</span>'}</div></div>`;
   }
@@ -3241,7 +3297,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
       ?''
       :`<button type="button" class="rp-btn" data-scope="all">All 6 regions</button>`;
     pop.innerHTML=`<div class="rp-hdr"><span class="rp-title">Board after ${esc(st.label)}</span>`
-      +`<span class="rp-tracks">VP <b>${fmtSigned(vp)}</b> · DEFCON <b>${defcon}</b> · Space R${sr}/U${su} · China ${esc(ch)}</span></div>`
+      +`<span class="rp-tracks">VP <b>${fmtSigned(vp)}</b> · DEFCON <b>${defcon}</b> · Space <span class="u">U${su}</span>/<span class="r">R${sr}</span> · China ${esc(ch)}</span></div>`
       +body+`<div class="rp-foot">${actBtn}${allBtn}<button type="button" class="rp-btn" data-scope="close">Close</button></div>`;
     pop.querySelectorAll('.rp-btn').forEach(b=>b.addEventListener('click',()=>{
       const sc=b.dataset.scope;
