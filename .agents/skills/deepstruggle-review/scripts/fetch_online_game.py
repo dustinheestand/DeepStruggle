@@ -383,6 +383,7 @@ def rebuild_snapshot(
     snap: Dict[str, Any],
     out_path: Optional[pathlib.Path] = None,
     record_seat_side: bool = True,
+    allow_engine_mismatch: bool = False,
 ) -> Tuple[pathlib.Path, Dict[str, Any]]:
     """Re-drive a RoomSnapshot through the local C++ engine and write a verified .tslog.json."""
     import ts_engine as ts
@@ -392,10 +393,17 @@ def rebuild_snapshot(
 
     fp = fingerprint()
     room_fp = snap.get("engine")
-    if room_fp and room_fp != fp:
-        raise RuntimeError(
-            f"this checkout's engine ({fp[:12]}…) differs from the room's ({str(room_fp)[:12]}…), "
-            f"so the replay isn't trustworthy. Run setup_env.sh <repo> {room_fp} first."
+    engine_mismatch = bool(room_fp and room_fp != fp)
+    if engine_mismatch:
+        if not allow_engine_mismatch:
+            raise RuntimeError(
+                f"this checkout's engine ({fp[:12]}…) differs from the room's ({str(room_fp)[:12]}…), "
+                f"so the replay isn't trustworthy. Run setup_env.sh <repo> {room_fp} first."
+            )
+        print(
+            f"fetch_online_game: warning: this checkout's engine ({fp[:12]}…) differs from the room's "
+            f"({str(room_fp)[:12]}…); continuing with --allow-engine-mismatch",
+            file=sys.stderr,
         )
 
     player_name = {ts.Player.US: "US", ts.Player.USSR: "USSR"}
@@ -453,6 +461,8 @@ def rebuild_snapshot(
         "online": True,
         "room": room,
     }
+    if engine_mismatch:
+        metadata["room_engine_fingerprint"] = str(room_fp)
     if seat_side:
         metadata["seat_side"] = seat_side
     if snap.get("rewinds"):
@@ -476,6 +486,7 @@ def fetch_and_rebuild(
     source: str,
     relay: Optional[str] = None,
     out_path: Optional[pathlib.Path] = None,
+    allow_engine_mismatch: bool = False,
 ) -> Tuple[pathlib.Path, Dict[str, Any], Dict[str, Any]]:
     """Load a RoomSnapshot (from a URL or local JSON file) and rebuild a verified .tslog.json."""
     if is_online_url(source):
@@ -484,7 +495,9 @@ def fetch_and_rebuild(
         snap = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
         if not is_room_snapshot(snap):
             raise RuntimeError(f"{source} is not a RoomSnapshot JSON")
-    dest, doc = rebuild_snapshot(snap, out_path=out_path, record_seat_side=True)
+    dest, doc = rebuild_snapshot(
+        snap, out_path=out_path, record_seat_side=True, allow_engine_mismatch=allow_engine_mismatch
+    )
     return dest, doc, snap
 
 
@@ -494,10 +507,13 @@ def fetch_indexed_and_rebuild(
     token: Optional[str] = None,
     out_path: Optional[pathlib.Path] = None,
     include_empty: bool = False,
+    allow_engine_mismatch: bool = False,
 ) -> Tuple[pathlib.Path, Dict[str, Any], Dict[str, Any]]:
     """Look up a room in `GET /rooms` (specific `room_id`, or latest non-empty) and rebuild a verified .tslog.json."""
     _, snap = resolve_indexed_snapshot(room_id=room_id, relay=relay, token=token, include_empty=include_empty)
-    dest, doc = rebuild_snapshot(snap, out_path=out_path, record_seat_side=False)
+    dest, doc = rebuild_snapshot(
+        snap, out_path=out_path, record_seat_side=False, allow_engine_mismatch=allow_engine_mismatch
+    )
     return dest, doc, snap
 
 
@@ -554,6 +570,11 @@ def main() -> None:
     ap.add_argument("--out", type=pathlib.Path, help="Output .tslog.json path (default: data/replays/ts_online_<room>.tslog.json)")
     ap.add_argument("--save-snapshot", type=pathlib.Path, help="Also save the raw RoomSnapshot JSON to this path")
     ap.add_argument("--info-only", action="store_true", help="Print room metadata (seed, engine, side, step count) without running the engine")
+    ap.add_argument(
+        "--allow-engine-mismatch",
+        action="store_true",
+        help="Allow replaying a room created on another engine fingerprint on this build (still verifies every wire step is legal)",
+    )
     a = ap.parse_args()
 
     try:
@@ -611,7 +632,12 @@ def main() -> None:
         return
 
     try:
-        dest, doc = rebuild_snapshot(snap, out_path=a.out, record_seat_side=not from_index)
+        dest, doc = rebuild_snapshot(
+            snap,
+            out_path=a.out,
+            record_seat_side=not from_index,
+            allow_engine_mismatch=a.allow_engine_mismatch,
+        )
     except Exception as exc:
         sys.exit(f"fetch_online_game: {exc}")
 

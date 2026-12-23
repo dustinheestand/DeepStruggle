@@ -170,12 +170,15 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
     fp = fingerprint()
     meta: Dict[str, Any] = {"source": str(a.game or a.room or ("--latest" if a.latest else "")), "engine": fp, "online": bool(a.online)}
 
+    allow_mismatch = bool(getattr(a, "allow_engine_mismatch", False))
+
     if getattr(a, "latest", False) or getattr(a, "room", None):
         try:
             replay_path, doc, snap = fetch_online_game.fetch_indexed_and_rebuild(
                 room_id=getattr(a, "room", None),
                 relay=getattr(a, "relay", None),
                 token=getattr(a, "token", None),
+                allow_engine_mismatch=allow_mismatch,
             )
         except Exception as exc:
             fail(str(exc))
@@ -186,6 +189,8 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
         side = a.side
         if side not in ("US", "USSR"):
             fail(f"fetched room {room} from the relay index (has both seats); pass --side US or --side USSR.")
+        room_fp = md.get("room_engine_fingerprint")
+        fp_note = f" on engine {fp[:12]}… (room started on {str(room_fp)[:12]}…)" if room_fp else ""
         meta.update(
             source=f"online:{room}",
             id=f"online_{room}_{side}",
@@ -196,7 +201,7 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
             opponent=None,
             opponent_search=None,
             side=side,
-            integrity=f"fetched room {room} from the play relay index and re-ran all {len(doc['steps'])} steps cleanly",
+            integrity=f"fetched room {room} from the play relay index and re-ran all {len(doc['steps'])} steps cleanly{fp_note}",
         )
         rd = pathlib.Path("reviews") / meta["id"]
         rd.mkdir(parents=True, exist_ok=True)
@@ -211,7 +216,9 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
 
     if fetch_online_game.is_online_url(a.game):
         try:
-            replay_path, doc, snap = fetch_online_game.fetch_and_rebuild(a.game, relay=getattr(a, "relay", None))
+            replay_path, doc, snap = fetch_online_game.fetch_and_rebuild(
+                a.game, relay=getattr(a, "relay", None), allow_engine_mismatch=allow_mismatch
+            )
         except Exception as exc:
             fail(str(exc))
             raise AssertionError
@@ -221,6 +228,8 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
         side = a.side or md.get("seat_side")
         if side not in ("US", "USSR"):
             fail("couldn't tell which side to review from the online link. Pass --side US or --side USSR.")
+        room_fp = md.get("room_engine_fingerprint")
+        fp_note = f" on engine {fp[:12]}… (room started on {str(room_fp)[:12]}…)" if room_fp else ""
         meta.update(
             id=f"online_{room}_{side}",
             room=room,
@@ -230,7 +239,7 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
             opponent=None,
             opponent_search=None,
             side=side,
-            integrity=f"fetched room {room} from the play relay and re-ran all {len(doc['steps'])} steps cleanly",
+            integrity=f"fetched room {room} from the play relay and re-ran all {len(doc['steps'])} steps cleanly{fp_note}",
         )
         rd = pathlib.Path("reviews") / meta["id"]
         rd.mkdir(parents=True, exist_ok=True)
@@ -242,7 +251,7 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
     doc = json.load(open(a.game))
     if fetch_online_game.is_room_snapshot(doc):
         try:
-            replay_path, rebuilt = fetch_online_game.rebuild_snapshot(doc)
+            replay_path, rebuilt = fetch_online_game.rebuild_snapshot(doc, allow_engine_mismatch=allow_mismatch)
         except Exception as exc:
             fail(str(exc))
             raise AssertionError
@@ -252,6 +261,8 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
         side = a.side or md.get("seat_side")
         if side not in ("US", "USSR"):
             fail("RoomSnapshot doesn't identify a side. Pass --side US or --side USSR.")
+        room_fp = md.get("room_engine_fingerprint")
+        fp_note = f" on engine {fp[:12]}… (room started on {str(room_fp)[:12]}…)" if room_fp else ""
         meta.update(
             id=f"online_{room}_{side}",
             room=room,
@@ -261,7 +272,7 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
             opponent=None,
             opponent_search=None,
             side=side,
-            integrity=f"re-ran all {len(rebuilt['steps'])} wire steps from room {room} snapshot cleanly",
+            integrity=f"re-ran all {len(rebuilt['steps'])} wire steps from room {room} snapshot cleanly{fp_note}",
         )
         rd = pathlib.Path("reviews") / meta["id"]
         rd.mkdir(parents=True, exist_ok=True)
@@ -345,7 +356,14 @@ def prepare(a: argparse.Namespace) -> Dict[str, Any]:
                      f"reason (an export doesn't record them). Use the Download record file instead.{online_hint}")
         meta["replay"] = str(rd / "game.tslog.json")
         json.dump(doc, open(meta["replay"], "w"))
-        meta["integrity"] = f"re-ran all {len(doc['steps'])} steps; every full state matched the export"
+        room_fp = md.get("room_engine_fingerprint")
+        if room_fp:
+            meta["integrity"] = (
+                f"re-ran all {len(doc['steps'])} steps cleanly on engine {fp[:12]}… "
+                f"(room started on {str(room_fp)[:12]}…)"
+            )
+        else:
+            meta["integrity"] = f"re-ran all {len(doc['steps'])} steps; every full state matched the export"
         meta["opponent"] = None
         meta["opponent_search"] = None
     meta["side"] = side
@@ -1138,6 +1156,7 @@ def main() -> None:
     ap.add_argument("--online", action="store_true", help="a two-person online game (play.html): auto-detected for online URLs and online replays")
     ap.add_argument("--relay", help=f"play relay base URL for play.html links (default: TS_PLAY_ENDPOINT or {fetch_online_game.DEFAULT_PLAY_RELAY})")
     ap.add_argument("--token", help=f"Bearer token for GET /rooms (default: TS_PLAY_INDEX_TOKEN or {fetch_online_game.DEFAULT_TOKEN_PATH})")
+    ap.add_argument("--allow-engine-mismatch", action="store_true", help="allow replaying an online room created on another engine fingerprint on this build")
     ap.add_argument("--model", help="review with this checkpoint instead of the strongest rated model")
     ap.add_argument("--turns", help="only analyse these turns, e.g. 1,2 (the rest still appear, without analysis)")
     ap.add_argument("--final-worlds", type=int, default=512, help="worlds for comparing whole lines")

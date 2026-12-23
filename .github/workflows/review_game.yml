@@ -74,7 +74,7 @@ jobs:
 
       - name: Fetch room and run review
         run: |
-          python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --room "$ROOM_ID"
+          python .agents/skills/deepstruggle-review/scripts/fetch_online_game.py --room "$ROOM_ID" --allow-engine-mismatch
           EXTRA_ARGS=()
           if [[ "$NOTIFY_READY" != "true" ]]; then
             EXTRA_ARGS+=(--no-notify)
