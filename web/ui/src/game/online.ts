@@ -97,6 +97,8 @@ export class OnlineGame {
   seen: Record<Seat, Presence> = { US: "offline", USSR: "offline" };
   /** Set once either player gave the game up: no more moves. */
   abandoned: Abandoned | null = null;
+  /** ISO timestamp of the last move, abandon, or rewind, as reported by the relay. */
+  updated: string | null = null;
   /** Post-game AI reviews stored on the relay (or currently generating). */
   reviews: ReviewMeta | null = null;
   /** This seat's private scratchpad note as last received from the relay. */
@@ -289,6 +291,7 @@ export class OnlineGame {
     }
     if (m.t === "abandoned") {
       this.abandoned = { by: m.by, at: m.at, ...(m.forfeit ? { forfeit: true } : {}) };
+      this.updated = m.at;
       this.host.changed();
       return;
     }
@@ -296,6 +299,7 @@ export class OnlineGame {
       if (m.headline.at === this.host.steps().length) {
         this.headline = m.headline;
         if (m.headline.mine && this.queuedHeadline?.at === m.headline.at) this.queuedHeadline = null;
+        if (m.updated) this.updated = m.updated;
         this.host.changed();
       }
       return;
@@ -328,6 +332,7 @@ export class OnlineGame {
       this.error = "";
       this.setPresence(m.online, m.seen);
       this.abandoned = m.abandoned ?? null;
+      this.updated = m.updated ?? m.abandoned?.at ?? this.updated;
       this.reviews = m.reviews ?? null;
       this.note = m.note ?? null;
       if (!this.visible) this.link?.send({ t: "visible", visible: false });
@@ -385,6 +390,7 @@ export class OnlineGame {
       if (why) return this.fail(why);
     }
     this.sent = Math.max(this.sent, m.at + m.steps.length);
+    this.updated = m.updated ?? new Date().toISOString();
     this.host.changed();
     if (rest.length) {
       this.host.liveMoves?.({

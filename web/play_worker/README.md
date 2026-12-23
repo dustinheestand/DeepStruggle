@@ -25,13 +25,15 @@ list and pushes each new step to both pages over a WebSocket.
   it sends `{t: "notify", at, next}` if the other side moves next (deduplicated per `at`). Rewind
   and normal `move` clear any pending headline. When one side holds box 4, headlines stay sequential
   through normal `move` so the other side's card is revealed first.
-* `GET /rooms/<room>?seat=<secret>`: the game so far as JSON (seed, steps, `abandoned`), for a
-  script or the phone page's list of games.
+* `GET /rooms/<room>?seat=<secret>`: the game so far as JSON (seed, steps, `updated` last-move
+  timestamp, `abandoned`), for a script or the phone page's list of games. (`sync`, `moves`, and
+  `headline` WebSocket messages also carry `updated` so the page's saved-games list reflects the
+  last move rather than when the page was last opened.)
 * `GET /rooms?limit=20` (`Authorization: Bearer <INDEX_TOKEN>`): up to 200 most recently updated
   rooms (newest first), with room id, seed, engine, timestamps, step count, `abandoned`, and both
   `seats` secrets, kept in a reserved `__index__` Durable Object in `ROOMS`. Disabled (HTTP 404)
   when the secret `INDEX_TOKEN` is unset; never sends CORS headers so browsers cannot read it.
-  Every room creation, move, headline reveal, abandon, rewind, and existing-room read/connect
+  Every room creation, move, headline pick/reveal, abandon, rewind, and existing-room read/connect
   upserts into the index (preserving older rooms' real timestamps on read-only backfill).
 * `POST /rooms/<room>/abandon?seat=<secret>` `{forfeit?}`: give the game up. The relay refuses
   further moves and tells both pages (`abandoned`); the steps stay. Abandoned, both lists drop it

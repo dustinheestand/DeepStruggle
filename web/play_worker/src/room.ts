@@ -145,10 +145,16 @@ export function noteFor(d: RoomData, side: Seat): SeatNote | undefined {
   return d.notes?.[side];
 }
 
+/** ISO timestamp of the last move, abandon, or rewind (falls back to abandoned.at or created on older rooms). */
+export function roomUpdated(d: RoomData): string {
+  return d.updated ?? d.abandoned?.at ?? d.created;
+}
+
 export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence>): ServerMessage {
   const headline = headlineFor(d, side);
   const note = noteFor(d, side);
   return { t: "sync", seed: d.seed, engine: d.engine, side, steps: d.steps, online: onlineOf(seen), seen,
+           updated: roomUpdated(d),
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
            ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}),
            ...(note ? { note } : {}) };
@@ -275,7 +281,7 @@ export function handleNotifyProbeReply(
 export function snapshot(d: RoomData, side: Seat): RoomSnapshot {
   const headline = headlineFor(d, side);
   const note = noteFor(d, side);
-  return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, side, steps: d.steps,
+  return { room: d.room, seed: d.seed, engine: d.engine, created: d.created, updated: roomUpdated(d), side, steps: d.steps,
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
            ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}),
            ...(note ? { note } : {}) };
@@ -434,7 +440,7 @@ export function roomIndexEntry(d: RoomData): RoomIndexEntry {
     seed: d.seed,
     engine: d.engine,
     created: d.created,
-    updated: d.updated ?? d.abandoned?.at ?? d.created,
+    updated: roomUpdated(d),
     steps: d.steps.length,
     rewinds: d.rewinds ?? 0,
     ...(d.abandoned ? { abandoned: d.abandoned } : {}),

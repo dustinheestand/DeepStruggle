@@ -869,16 +869,18 @@ export class Room extends DurableObject<Env> {
           dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next), headline: true });
         }
       }
-      if (r.kind === "resolved") d.updated = new Date().toISOString();
+      const now = updateAlarm ? new Date().toISOString() : undefined;
+      if (now) d.updated = now;
       await this.save();
       if (r.kind === "resolved") {
-        this.broadcast(r.message);
+        this.broadcast({ ...r.message, updated: now });
         this.touchIndex(d);
       } else {
         for (const s of this.sockets()) {
           const h = headlineFor(d, s.a.side);
-          if (h) this.send(s.ws, { t: "headline", headline: h });
+          if (h) this.send(s.ws, { t: "headline", headline: h, ...(now ? { updated: now } : {}) });
         }
+        if (now) this.touchIndex(d);
       }
       if (updateAlarm) await this.syncAlarm(dueAt, hadPending);
       return;
@@ -900,9 +902,10 @@ export class Room extends DurableObject<Env> {
       d.notifiedAt = d.steps.length;
       dueAt = this.scheduleNotify(d, { side: msg.next.side, body: notifyBody(msg.next) });
     }
-    d.updated = new Date().toISOString();
+    const now = new Date().toISOString();
+    d.updated = now;
     await this.save();
-    this.broadcast(r.message);
+    this.broadcast({ ...r.message, updated: now });
     this.touchIndex(d);
     await this.syncAlarm(dueAt, hadPending);
   }

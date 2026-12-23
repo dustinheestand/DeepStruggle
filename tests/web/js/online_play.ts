@@ -21,7 +21,7 @@ import { redactState } from "../../../web/ui/src/game/view";
 import {
   NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, REVIEW_PENDING_TTL_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove,
   applyNote, handleNotifyProbeReply, headlineFor, isPendingNotifyValid, noteFor, notifyBody, onlineOf,
-  parseClientMessage, presenceOf, recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry,
+  parseClientMessage, presenceOf, recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry, roomUpdated,
   schedulePendingNotify, seatOf, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "../../../web/play_worker/src/room";
 
@@ -688,6 +688,51 @@ const noteReconcileOk = recDirty.text === "Offline draft" && recDirty.pushToRela
   && recAck.text === "Offline draft" && !recAck.dirty && loadLocalNote(rk)?.dirty === false
   && recClear.text === "" && !recClear.pushToRelay && !recClear.dirty;
 
+// ---- last-move timestamp (`roomUpdated`, snapshot/sync `updated`, OnlineGame.updated) -------------
+const snapUpdatedOk =
+  roomUpdated(activeRoom) === "2026-12-18T10:00:00.000Z" &&
+  snapshot(activeRoom, "US").updated === "2026-12-18T10:00:00.000Z" &&
+  roomUpdated(resignedOldRoom) === "2026-12-02T12:00:00.000Z" &&
+  snapshot(resignedOldRoom, "US").updated === "2026-12-02T12:00:00.000Z" &&
+  roomUpdated(oldRoom) === "2026-11-28T04:00:00.000Z" &&
+  snapshot(oldRoom, "US").updated === "2026-11-28T04:00:00.000Z";
+const syncActive = syncMessage(activeRoom, "US", { US: "here", USSR: "offline" });
+const syncUpdatedOk = syncActive.t === "sync" && syncActive.updated === "2026-12-18T10:00:00.000Z";
+// Connecting / re-syncing without new moves preserves the relay's last-move timestamp; a move advances it.
+const tsRelay = new MemoryRelay(888, probe.fingerprint);
+tsRelay.data.created = "2026-12-10T00:00:00.000Z";
+tsRelay.data.updated = "2026-12-12T15:30:00.000Z";
+const tsPage = await page(tsRelay, "us-secret", "US");
+tsPage.game.start();
+tsRelay.pump();
+const tsAfterConnect = tsPage.game.updated === "2026-12-12T15:30:00.000Z";
+// Private note does not change last-move timestamp, nor does reconnecting.
+tsPage.game.sendNote("checking board later");
+tsRelay.pump();
+tsPage.game.stop();
+tsRelay.pump();
+tsPage.game.start();
+tsRelay.pump();
+const tsStableOnRevisit = tsPage.game.updated === "2026-12-12T15:30:00.000Z";
+// Live move updates OnlineGame.updated (and server `updated` wins when sent).
+const liveUpdatedTime = "2026-12-14T09:45:00.000Z";
+let capturedHandler: LinkHandlers | null = null;
+const liveCheckGame = new OnlineGame(
+  (h) => { capturedHandler = h; return { send() {}, close() {} }; },
+  { steps: () => [], start() {}, apply: () => null, changed() {} },
+);
+liveCheckGame.start();
+capturedHandler!.open();
+capturedHandler!.message({
+  t: "sync", seed: 1, engine: "eng", side: "US", steps: [],
+  online: { US: true, USSR: false }, updated: "2026-12-12T15:30:00.000Z",
+});
+const tsSyncInit = liveCheckGame.updated === "2026-12-12T15:30:00.000Z";
+capturedHandler!.message({ t: "moves", at: 0, steps: [[1, 2, 3, 4]], by: "USSR", updated: liveUpdatedTime });
+const tsAfterMove = liveCheckGame.updated === liveUpdatedTime;
+capturedHandler!.message({ t: "abandoned", by: "USSR", at: "2026-12-15T11:00:00.000Z", forfeit: true });
+const tsAfterResign = liveCheckGame.updated === "2026-12-15T11:00:00.000Z";
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -731,5 +776,7 @@ Object.assign(checks, {
   notes_clear_propagates: noteClearPropagates,
   notes_clamp_and_rewind: badNoteRejected && rewindPreservesNote,
   notes_local_reconcile: noteReconcileOk,
+  updated_snapshot_and_sync: snapUpdatedOk && syncUpdatedOk,
+  updated_online_lifecycle: tsAfterConnect && tsStableOnRevisit && tsSyncInit && tsAfterMove && tsAfterResign,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

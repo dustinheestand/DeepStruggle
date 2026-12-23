@@ -847,5 +847,109 @@ def test_europe_dividing_line_on_play_region_map(play_phone: Any) -> None:
     assert all(l["leftIn"] and l["rightIn"] for l in info["labels"]), info
 
 
+def test_homepage_game_dates_use_last_move_not_last_visit(browser: Any, site: str) -> None:
+    """The start screen's game dates reflect the last move (from the relay's `updated`, falling
+    back to `abandoned.at` or `created`) rather than when the player last opened the page."""
+    ctx = browser.new_context(viewport={"width": 390, "height": 780}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    try:
+        page.goto(f"{site}/play.html")
+        page.wait_for_selector("[data-start='practice']")
+
+        relay = "https://relay.example"
+        room_old = "roomoldmove000001"
+        room_new = "roomnewmove000002"
+        room_resign = "roomresign0000003"
+        t_visit = "2026-12-22T20:00:00.000Z"
+        t_old_move = "2026-12-05T14:00:00.000Z"
+        t_new_move = "2026-12-19T14:00:00.000Z"
+        t_resign = "2026-12-11T14:00:00.000Z"
+
+        # Seed localStorage with polluted "last accessed today" timestamps.
+        page.evaluate("""([rOld, rNew, rResign, tVisit, base]) => {
+          localStorage.setItem("ts.play.games", JSON.stringify([
+            { room: rOld, side: "US", url: `${base}/play.html?room=${rOld}&seat=s1`, at: tVisit },
+            { room: rNew, side: "US", url: `${base}/play.html?room=${rNew}&seat=s2`, at: tVisit },
+            { room: rResign, side: "US", url: `${base}/play.html?room=${rResign}&seat=s3`, at: tVisit },
+          ]));
+        }""", [room_old, room_new, room_resign, t_visit, site])
+
+        snapshots = {
+            room_old: {
+                "room": room_old, "seed": 11, "engine": "e", "created": "2026-12-01T14:00:00.000Z",
+                "updated": t_old_move, "side": "US", "steps": [],
+            },
+            room_new: {
+                "room": room_new, "seed": 22, "engine": "e", "created": "2026-12-10T14:00:00.000Z",
+                "updated": t_new_move, "side": "US", "steps": [],
+            },
+            # Legacy snapshot without `updated`: falls back to `abandoned.at`.
+            room_resign: {
+                "room": room_resign, "seed": 33, "engine": "e", "created": "2026-12-02T14:00:00.000Z",
+                "side": "US", "steps": [], "abandoned": {"by": "USSR", "at": t_resign, "forfeit": True},
+            },
+        }
+
+        def handle_relay(route: Any) -> None:
+            url = route.request.url
+            for rid, body in snapshots.items():
+                if f"/rooms/{rid}" in url:
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+                    return
+            route.fulfill(status=404, body="{}")
+
+        page.route(f"{relay}/**", handle_relay)
+
+        result = page.evaluate("""async (relay) => {
+          const app = window.__play;
+          app.renderStart();
+          await app.fillGames(relay);
+          const items = [...document.querySelectorAll(".game-item")].map(el => ({
+            room: el.dataset.game,
+            date: el.querySelector(".game-date")?.textContent?.trim() || "",
+          }));
+          const stored = JSON.parse(localStorage.getItem("ts.play.games") || "[]");
+          // Re-visiting an older game without making a move must keep its last-move date.
+          app.room = stored.find(g => g.room === "roomoldmove000001").room;
+          app.online = { side: "US", updated: "2026-12-05T14:00:00.000Z" };
+          app.rememberGame();
+          const afterRevisit = JSON.parse(localStorage.getItem("ts.play.games") || "[]");
+          // Even when online.updated is null (older relay), rememberGame preserves existing `at`.
+          app.online = { side: "US", updated: null };
+          app.rememberGame();
+          const afterNullUpdated = JSON.parse(localStorage.getItem("ts.play.games") || "[]");
+          return {
+            items,
+            stored,
+            afterRevisit,
+            afterNullUpdated,
+            fmt: {
+              old: new Date("2026-12-05T14:00:00.000Z").toLocaleDateString(),
+              neu: new Date("2026-12-19T14:00:00.000Z").toLocaleDateString(),
+              resign: new Date("2026-12-11T14:00:00.000Z").toLocaleDateString(),
+            },
+          };
+        }""", relay)
+
+        # Ongoing games (same rank) are ordered newest last-move first, finished (resigned) below.
+        assert [i["room"] for i in result["items"]] == [room_new, room_old, room_resign], result["items"]
+        assert result["items"][0]["date"] == result["fmt"]["neu"], result
+        assert result["items"][1]["date"] == result["fmt"]["old"], result
+        assert result["items"][2]["date"] == result["fmt"]["resign"], result
+
+        by_room = {g["room"]: g["at"] for g in result["stored"]}
+        assert by_room == {room_new: t_new_move, room_old: t_old_move, room_resign: t_resign}, by_room
+
+        by_room_revisit = {g["room"]: g["at"] for g in result["afterRevisit"]}
+        assert by_room_revisit[room_old] == t_old_move, by_room_revisit
+        assert [g["room"] for g in result["afterRevisit"]] == [room_new, room_resign, room_old], result["afterRevisit"]
+
+        by_room_null = {g["room"]: g["at"] for g in result["afterNullUpdated"]}
+        assert by_room_null[room_old] == t_old_move, by_room_null
+    finally:
+        ctx.close()
+
+
+
 
 

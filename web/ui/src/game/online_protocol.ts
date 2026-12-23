@@ -85,6 +85,8 @@ export interface RoomSnapshot {
   seed: number;
   engine: string;
   created: string;
+  /** ISO timestamp of the last move, abandon, or rewind (falls back to abandoned.at or created on older rooms). */
+  updated?: string;
   side: Seat;
   steps: WireStep[];
   abandoned?: Abandoned;
@@ -113,6 +115,8 @@ export type Presence = "here" | "away" | "offline";
 export type ServerMessage =
   /** On connecting, and again whenever the page's view of the list is out of date. */
   | { t: "sync"; seed: number; engine: string; side: Seat; steps: WireStep[]; online: Record<Seat, boolean>; seen?: Record<Seat, Presence>; abandoned?: Abandoned;
+      /** ISO timestamp of the last move, abandon, or rewind (falls back to abandoned.at or created on older rooms). */
+      updated?: string;
       /** The room's rewind count: a page whose list was made before a rewind starts over from this
        *  list instead of sending its own steps back. */
       rewinds?: number;
@@ -123,9 +127,9 @@ export type ServerMessage =
       /** This seat's private scratchpad note (never sent to the other seat). */
       note?: SeatNote }
   /** Steps appended at `at`, by `by`: sent to both pages, so the mover's copy is its ack. */
-  | { t: "moves"; at: number; steps: WireStep[]; by: Seat }
+  | { t: "moves"; at: number; steps: WireStep[]; by: Seat; updated?: string }
   /** One seat committed its simultaneous headline; the other side's card stays hidden on the relay. */
-  | { t: "headline"; headline: HeadlineStatus }
+  | { t: "headline"; headline: HeadlineStatus; updated?: string }
   /** This seat's private scratchpad note was saved (sent only to this seat's own sockets). */
   | { t: "note"; note: SeatNote }
   /** Post-game AI review status changed (started generating, uploaded, or failed). */

@@ -138,6 +138,34 @@ function loadGames(): SavedSeat[] {
   }
 }
 
+function compareIsoDesc(a: string, b: string): number {
+  const ta = Date.parse(a), tb = Date.parse(b);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+  return b.localeCompare(a);
+}
+
+function formatGameDate(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
+}
+
+function updateGameDate(room: string, at: string): void {
+  try {
+    const list = loadGames();
+    let changed = false;
+    const next = list.map(g => {
+      if (g.room !== room || g.at === at) return g;
+      changed = true;
+      return { ...g, at };
+    });
+    if (changed) {
+      next.sort((a, b) => compareIsoDesc(a.at ?? "", b.at ?? ""));
+      localStorage.setItem(GAMES_KEY, JSON.stringify(next));
+    }
+  } catch { /* no storage */ }
+}
+
 function forgetGame(room: string): void {
   try {
     localStorage.setItem(GAMES_KEY, JSON.stringify(loadGames().filter(g => g.room !== room)));
@@ -194,6 +222,8 @@ class PlayApp {
   private lastHeadlineKey = "";
   /** The last review status drawn, so live review uploads update the bar immediately. */
   private lastReviewsKey = "";
+  /** The last-move timestamp persisted for this room in `ts.play.games`. */
+  private lastSavedUpdated = "";
   /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
   private reviewRequested = false;
   private tab: Tab = "board";
@@ -353,12 +383,12 @@ class PlayApp {
   /** The games this browser has a seat in, and a box to paste a game link into (a phone's installed
    *  app keeps storage apart from its browser, so a link from a message lands in the browser). */
   private gamesHtml(): string {
-    const games = loadGames();
+    const games = loadGames().sort((a, b) => compareIsoDesc(a.at ?? "", b.at ?? ""));
     const rows = games.map(g => `<div class="game-item" data-game="${escapeHtml(g.room)}">
         <a class="game-link" href="${escapeHtml(g.url)}">
           <span class="game-line"><span class="game-side ${sideCls(g.side)}">${sideName(g.side)}</span>
             <span class="game-state play-dim">${t("app:play.gameLoading")}</span></span>
-          <span class="game-date play-dim">${escapeHtml(new Date(g.at).toLocaleDateString())}</span>
+          <span class="game-date play-dim">${escapeHtml(formatGameDate(g.at))}</span>
         </a>
         <button class="btn btn-secondary game-drop" data-drop="${escapeHtml(g.room)}">${t("app:play.abandon")}</button>
       </div>`).join("");
@@ -371,25 +401,31 @@ class PlayApp {
   }
 
   /** Each listed game's state, from the relay's steps played in this page's engine; games abandoned
-   *  by either player leave the list. Games waiting on you go first. */
-  private async fillGames() {
+   *  by either player leave the list. Games waiting on you go first, newest last-move first within each group. */
+  private async fillGames(endpoint = PLAY_ENDPOINT) {
     const list = this.main().querySelector(".game-list");
-    if (!list || !PLAY_ENDPOINT) return;
+    if (!list || !endpoint) return;
     const games = loadGames();
-    const order: Array<{ room: string; rank: number }> = [];
+    const order: Array<{ room: string; rank: number; at: string }> = [];
     for (const g of games) {
       const item = list.querySelector<HTMLElement>(`[data-game="${CSS.escape(g.room)}"]`);
       const label = item?.querySelector(".game-state");
+      const dateEl = item?.querySelector(".game-date");
       const drop = item?.querySelector<HTMLButtonElement>(".game-drop");
       if (!item || !label) continue;
       try {
         const seat = new URL(g.url).searchParams.get("seat") || "";
-        const snap = await fetchRoom(PLAY_ENDPOINT, g.room, seat);
+        const snap = await fetchRoom(endpoint, g.room, seat);
         if (snap.abandoned && !snap.abandoned.forfeit) {
           forgetGame(g.room);
           item.remove();
           this.toast(t("app:play.wasAbandoned", { side: sideName(snap.abandoned.by) }));
           continue;
+        }
+        const at = snap.updated ?? snap.abandoned?.at ?? snap.created;
+        if (at) {
+          if (dateEl) dateEl.textContent = formatGameDate(at);
+          if (at !== g.at) updateGameDate(g.room, at);
         }
         const st = this.gameState(snap);
         label.innerHTML = st.html;
@@ -407,13 +443,13 @@ class PlayApp {
             item.appendChild(row);
           }
         }
-        order.push({ room: g.room, rank: st.mine ? 0 : st.over ? 2 : 1 });
+        order.push({ room: g.room, rank: st.mine ? 0 : st.over ? 2 : 1, at: at || g.at || "" });
       } catch {
         label.textContent = t("app:play.gameUnreachable");
-        order.push({ room: g.room, rank: 3 });
+        order.push({ room: g.room, rank: 3, at: g.at || "" });
       }
     }
-    order.sort((a, b) => a.rank - b.rank);
+    order.sort((a, b) => a.rank - b.rank || compareIsoDesc(a.at, b.at));
     for (const o of order) {
       const el = list.querySelector(`[data-game="${CSS.escape(o.room)}"]`);
       if (el) list.appendChild(el);
@@ -502,6 +538,9 @@ class PlayApp {
       // Presence and the connection redraw the status line only: a redraw of the board under a
       // finger would swallow the tap.
       changed: () => {
+        if (this.online?.updated && this.online.updated !== this.lastSavedUpdated) {
+          this.rememberGame();
+        }
         // A game abandoned or resigned, or a simultaneous headline / review update, changes the bar too.
         const ended = !!this.online?.abandoned;
         const hlKey = this.headlineKey();
@@ -962,9 +1001,14 @@ class PlayApp {
   private rememberGame() {
     if (!this.me) return;
     try {
-      const list = loadGames().filter(g => g.room !== this.room);
-      list.unshift({ room: this.room, side: this.me, url: location.href, at: new Date().toISOString() });
+      const prevList = loadGames();
+      const prev = prevList.find(g => g.room === this.room);
+      const at = this.online?.updated ?? prev?.at ?? new Date().toISOString();
+      const list = prevList.filter(g => g.room !== this.room);
+      list.unshift({ room: this.room, side: this.me, url: location.href, at });
+      list.sort((a, b) => compareIsoDesc(a.at ?? "", b.at ?? ""));
       localStorage.setItem(GAMES_KEY, JSON.stringify(list.slice(0, 20)));
+      if (this.online?.updated) this.lastSavedUpdated = this.online.updated;
     } catch { /* no storage */ }
   }
 

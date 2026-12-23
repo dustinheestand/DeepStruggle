@@ -822,7 +822,9 @@ web/ui/
      Push whose game is open, focused and visible on that device (the test push excepted, `always`). The start screen lists this device's games (`ts.play.games`; ☰ in the
      tabs opens it) and takes a pasted link, since an installed app keeps its own storage. Each game's
      state -- turn, round, VP, whose move, or how it ended -- is its relay steps played in the page's
-     engine (`fetchRoom`, `gameState`), games waiting on you first. *Abandon* (`abandonRoom`) marks
+     engine (`fetchRoom`, `gameState`), and its displayed date is the relay's last-move timestamp
+     (`updated`, falling back to `abandoned.at` or `created` on older rooms; opening a game never
+     bumps its date), with games waiting on you first and newest last-move first within each group. *Abandon* (`abandonRoom`) marks
      the room abandoned on the relay: no more moves or pushes, both lists drop it, the game shows
      "Abandoned by …", and its steps stay; a finished game's *Remove* only forgets it here.
    - **Resigning**: ⚑ in the tabs (online, the game not over) asks, then `abandonRoom(…, forfeit)`:
