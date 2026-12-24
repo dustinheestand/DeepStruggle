@@ -349,11 +349,17 @@ class TurnSegmentBuilder:
             if cd["bg"]:
                 self.region_bg_touched.add(cd["region"])
 
-        # Describe this micro-group cleanly using resolving_card awareness
+        # Describe this micro-group cleanly using resolving_card / pending_op_card / hand-diff awareness
         desc = self._describe_group(g, c_deltas, t_deltas)
+        extra_notes = desc.get("extra_notes") or []
+        if extra_notes:
+            t_deltas = list(extra_notes) + list(t_deltas)
         touched_regs = {cd["region"] for cd in c_deltas}
         if desc["card_id"] in SCORING_CARD_TO_REGION and desc["mode"] != "HEADLINE_PICK":
             touched_regs.add(SCORING_CARD_TO_REGION[desc["card_id"]])
+        for ar_cid in g.get("also_resolved") or []:
+            if ar_cid in SCORING_CARD_TO_REGION:
+                touched_regs.add(SCORING_CARD_TO_REGION[ar_cid])
         reg_before = {r: dict(g["before"]["regions"][r]) for r in touched_regs}
         reg_after = {r: dict(g["after"]["regions"][r]) for r in touched_regs}
         tracks_after = dict(
@@ -374,6 +380,7 @@ class TurnSegmentBuilder:
             mode=desc["mode"],
             text=desc["text"],
             paired_card=desc.get("paired_card"),
+            stolen_card_id=desc.get("stolen_card_id"),
             dice=g["dice"],
             c_deltas=c_deltas,
             t_deltas=t_deltas,
@@ -404,6 +411,20 @@ class TurnSegmentBuilder:
                         vp_delta=g["after"]["vp"] - g["before"]["vp"],
                     )
                 )
+        for ar_cid in g.get("also_resolved") or []:
+            if ar_cid in SCORING_CARD_TO_REGION:
+                reg = SCORING_CARD_TO_REGION[ar_cid]
+                self.region_bg_touched.add(reg)
+                self.scorings_played.append(
+                    dict(
+                        card=self.cards[ar_cid]["name"],
+                        region=reg,
+                        player=g["phasing"],
+                        ar=g["ar"],
+                        phase=g["phase"],
+                        vp_delta=g["after"]["vp"] - g["before"]["vp"],
+                    )
+                )
 
         # Attach opponent/self follow-up event resolution onto the parent AR play when same (phase, ar, phasing)
         # and this group is a sub-resolution (no fresh top-level card play, OR actor != phasing in ACTION_ROUND).
@@ -422,6 +443,58 @@ class TurnSegmentBuilder:
         # For HEADLINE resolution (non-pick), attach to matching headline pick if same actor & card, or keep cleanly
         self.plays.append(entry)
 
+    def _hand_ids(self, snap: Dict[str, Any], who: str) -> Set[int]:
+        key = "my_hand" if who == self.side else "opp_hand"
+        return {int(c["id"]) for c in snap[key]}
+
+    def _card_label(self, cid: int) -> str:
+        c = self.cards.get(cid)
+        if not c:
+            return f"#{cid}"
+        ops = int(c.get("ops") or 0)
+        return f"{c['name']} ({ops})" if ops else str(c["name"])
+
+    def _also_resolved_suffix(self, g: Dict[str, Any]) -> str:
+        also = g.get("also_resolved") or []
+        if not also:
+            return ""
+        bits: List[str] = []
+        for cid in also:
+            if cid not in self.cards:
+                continue
+            nm = str(self.cards[cid]["name"])
+            if g.get("defectors_cancelled_h2"):
+                bits.append(f"{nm} cancelled by Defectors")
+            else:
+                bits.append(f"{nm} resolves")
+        return f" (+ {'; '.join(bits)})" if bits else ""
+
+    def _random_discard_notes(self, g: Dict[str, Any], card_ids_fired: Sequence[int], exclude_us: Set[int], exclude_ussr: Set[int]) -> List[str]:
+        """Detect cards randomly discarded by Five Year Plan (#5) or Terrorism (#92) from hand diffs."""
+        notes: List[str] = []
+        if 5 in card_ids_fired:
+            lost_su = sorted(self._hand_ids(g["before"], "USSR") - self._hand_ids(g["after"], "USSR") - exclude_ussr)
+            if lost_su:
+                lbls = []
+                for c in lost_su:
+                    lbl = self._card_label(c)
+                    if str(self.cards[c]["side"]).upper() == "US":
+                        lbl += " → US event fires"
+                    lbls.append(lbl)
+                notes.append(f"Five Year Plan discards {', '.join(lbls)} from USSR")
+            else:
+                notes.append("Five Year Plan (USSR hand empty)")
+        if 92 in card_ids_fired:
+            lost_su = sorted(self._hand_ids(g["before"], "USSR") - self._hand_ids(g["after"], "USSR") - exclude_ussr)
+            lost_us = sorted(self._hand_ids(g["before"], "US") - self._hand_ids(g["after"], "US") - exclude_us)
+            if lost_su:
+                notes.append(f"Terrorism: USSR discards {', '.join(self._card_label(c) for c in lost_su)}")
+            elif lost_us:
+                notes.append(f"Terrorism: US discards {', '.join(self._card_label(c) for c in lost_us)}")
+            else:
+                notes.append("Terrorism (target hand empty)")
+        return notes
+
     def _describe_group(
         self,
         g: Dict[str, Any],
@@ -431,15 +504,29 @@ class TurnSegmentBuilder:
         names: List[str] = g["names"]
         dts: List[int] = g["dts"]
         rc0: int = g["resolving_card"]
+        pop0: int = int(g.get("pending_op_card") or 0)
         phase: str = g["phase"]
         actor: str = g["decider"]
         phasing: str = g["phasing"]
+        also_suffix = self._also_resolved_suffix(g)
 
         # Headline secret card pick
         if phase == "HEADLINE" and rc0 == 0 and dts and dts[0] == int(ts.DecisionType.SELECT_CARD):
             m = re.match(r"SelectCard #(\d+)", names[0])
             cid = int(m.group(1)) if m else None
             cinfo = self.cards.get(cid) if cid else None
+            extra_notes: List[str] = []
+            # If both headlines resolved instantaneously inside this second pick, note any random discards!
+            inst_cards = g.get("instant_hl_cards") or []
+            if inst_cards:
+                hl_us = int(g.get("hl_us_card") or 0)
+                hl_su = int(g.get("hl_ussr_card") or 0)
+                extra_notes = self._random_discard_notes(
+                    g,
+                    inst_cards,
+                    exclude_us={hl_us} if hl_us else set(),
+                    exclude_ussr={hl_su} if hl_su else set(),
+                )
             return dict(
                 card_id=cid,
                 card_name=cinfo["name"] if cinfo else names[0],
@@ -447,6 +534,7 @@ class TurnSegmentBuilder:
                 card_side=(cinfo["side"].upper() if cinfo else "NEUTRAL"),
                 mode="HEADLINE_PICK",
                 text="",
+                extra_notes=extra_notes,
                 is_sub=False,
             )
 
@@ -463,7 +551,7 @@ class TurnSegmentBuilder:
                 is_sub=False,
             )
 
-        # Determine card being played vs card already resolving (Ask Not, Marshall Plan, Comecon, etc.)
+        # Determine card being played vs card already resolving (Ask Not, Missile Envy, Grain Sales, Aldrich Ames, etc.)
         is_sub = False
         card_id: Optional[int] = None
         stages: List[str] = []
@@ -471,9 +559,14 @@ class TurnSegmentBuilder:
         targets: List[str] = []
         parts: List[str] = []
 
-        if rc0 and rc0 in self.cards and (not dts or dts[0] != int(ts.DecisionType.SELECT_CARD) or actor != phasing or phase == "HEADLINE"):
-            # We are resolving an already-selected card (e.g., Ask Not discard, Socialist Govs, Marshall Plan, CIA Created)
+        if rc0 and rc0 in self.cards:
+            # Resolving an already-active card (even if dts[0] == SELECT_CARD and actor == phasing, e.g. Aldrich Ames / Ask Not!)
             card_id = rc0
+            is_sub = (phase == "ACTION_ROUND")
+        elif rc0 == 0 and dts and dts[0] != int(ts.DecisionType.SELECT_CARD):
+            # Follow-up Ops / branch after a card already resolved (e.g. Missile Envy ops, Grain Sales 2 ops, Junta ops, Lone Gunman ops)
+            if pop0 in self.cards:
+                card_id = pop0
             is_sub = (phase == "ACTION_ROUND")
 
         def flush_stage() -> None:
@@ -524,6 +617,219 @@ class TurnSegmentBuilder:
                 is_sub=False,
             )
 
+        # Special Case 1: Missile Envy (#49) card handover by opponent (`rc0 == 49`)
+        if rc0 == 49:
+            taker = _other_side(actor)
+            m_st = re.match(r"SelectCard #(\d+)", names[0]) if names else None
+            stolen_cid = int(m_st.group(1)) if m_st else None
+            extra_notes = []
+            if stolen_cid and stolen_cid in self.cards:
+                st_info = self.cards[stolen_cid]
+                st_side = str(st_info["side"]).upper()
+                st_lbl = self._card_label(stolen_cid)
+                un_in_hl = (stolen_cid == 32 and phase == "HEADLINE")
+                if st_side in (taker, "NEUTRAL") and not un_in_hl:
+                    txt = f"gives {st_lbl} to {taker} → Event fires{also_suffix}"
+                    # Check if stolen card was an instant random-discard event (Five Year Plan / Terrorism)
+                    extra_notes = self._random_discard_notes(
+                        g,
+                        [stolen_cid] + list(g.get("also_resolved") or []),
+                        exclude_us={stolen_cid, 49},
+                        exclude_ussr={stolen_cid, 49},
+                    )
+                else:
+                    st_ops = int(st_info.get("ops") or 0)
+                    txt = f"gives {st_lbl} to {taker} → {taker} gets {st_ops} Ops{also_suffix}"
+            else:
+                txt = f"gives card to {taker}{also_suffix}"
+            return dict(
+                card_id=49,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="MISSILE_ENVY_GIVE",
+                text=txt,
+                stolen_card_id=stolen_cid,
+                extra_notes=extra_notes,
+                is_sub=(phase == "ACTION_ROUND"),
+            )
+
+        # Special Case 2: Ask Not What Your Country Can Do For You… (#77) event resolution (Headline, AR Event, or Sub-event)
+        if card_id == 77 and (rc0 == 77 or (stages and stages[0] == "EVENT")):
+            disc_ids = [
+                int(m_c.group(1))
+                for n in names
+                if (m_c := re.match(r"SelectCard #(\d+)", n)) and int(m_c.group(1)) != 77
+            ]
+            us_before = self._hand_ids(g["before"], "US")
+            us_after = self._hand_ids(g["after"], "US")
+            kept = us_before - set(disc_ids) - {77}
+            drawn_ids = sorted(us_after - kept)
+            if disc_ids:
+                disc_s = ", ".join(self.cards[c]["name"] for c in disc_ids if c in self.cards)
+                drawn_s = ", ".join(self.cards[c]["name"] for c in drawn_ids if c in self.cards)
+                txt = f"discarded {len(disc_ids)} ({disc_s}) → drew {len(drawn_ids)}: {drawn_s}{also_suffix}"
+            else:
+                txt = f"discarded 0{also_suffix}"
+            extra_notes = self._random_discard_notes(
+                g,
+                list(g.get("also_resolved") or []),
+                exclude_us={77} | set(disc_ids),
+                exclude_ussr=set(),
+            )
+            return dict(
+                card_id=77,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
+                text=txt,
+                extra_notes=extra_notes,
+                is_sub=is_sub,
+            )
+
+        # Special Case 3: Grain Sales to Soviets (#67) event resolution (Headline, AR Event, or Star Wars sub-event)
+        if card_id == 67 and (rc0 == 67 or (stages and stages[0] == "EVENT")):
+            drawn_cid = next((int(p) for p in g.get("pops") or [] if int(p) in self.cards and int(p) != 67), None)
+            declined = any(
+                n.startswith("CONFIRM_DONE") and int(r_i) == 67
+                for n, r_i in zip(names, g.get("rcs") or [])
+            )
+            used_un = any(
+                n.startswith("SelectCard #32") and int(r_i) == 67
+                for n, r_i in zip(names, g.get("rcs") or [])
+            )
+            # Remaining action parts after the initial Grain Sales "Event" (when played from hand) / "UN Intervention"
+            rest_parts: List[str] = []
+            skipped_gs_event = (rc0 == 67)
+            for p_txt in parts:
+                if not p_txt:
+                    continue
+                if not skipped_gs_event and p_txt == "Event":
+                    skipped_gs_event = True
+                    continue
+                if used_un and p_txt == "UN Intervention":
+                    continue
+                rest_parts.append(p_txt)
+            if drawn_cid is not None and rest_parts and rest_parts[0] == "Event":
+                d_side = str(self.cards[drawn_cid]["side"]).upper()
+                if d_side == "USSR":
+                    rest_parts[0] = "USSR event first"
+            rest_s = ", then ".join(rest_parts)
+            if drawn_cid is not None:
+                drawn_lbl = self._card_label(drawn_cid)
+                if declined:
+                    if rest_s:
+                        txt = f"pulled {drawn_lbl} from USSR, returned it → {rest_s}{also_suffix}"
+                    else:
+                        txt = f"pulled {drawn_lbl} from USSR, returned it (takes 2 Ops){also_suffix}"
+                elif used_un:
+                    txt = f"pulled {drawn_lbl} from USSR → UN Intervention" + (f": {rest_s}" if rest_s else "") + also_suffix
+                else:
+                    txt = f"pulled {drawn_lbl} from USSR" + (f" → {rest_s}" if rest_s else " → played") + also_suffix
+            else:
+                txt = "USSR had no cards" + (f" → {rest_s}" if rest_s else " (takes 2 Ops)") + also_suffix
+            return dict(
+                card_id=67,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
+                text=txt,
+                is_sub=is_sub,
+            )
+
+        # Special Case 4: Our Man in Tehran (#108) event resolution (peek 5, discard selected)
+        if card_id == 108 and (rc0 == 108 or (stages and stages[0] == "EVENT")):
+            peeked = [c for c in g.get("peeked") or [] if c in self.cards]
+            disc_ids = [
+                int(m_c.group(1))
+                for n in names
+                if (m_c := re.match(r"SelectCard #(\d+)", n)) and int(m_c.group(1)) != 108
+            ]
+            peek_s = ", ".join(self.cards[c]["name"] for c in peeked)
+            disc_s = ", ".join(self.cards[c]["name"] for c in disc_ids if c in self.cards)
+            if peeked:
+                tail = f"discarded: {disc_s}" if disc_s else "kept all in deck"
+                txt = f"peeked {len(peeked)} ({peek_s}) → {tail}{also_suffix}"
+            elif disc_s:
+                txt = f"discarded from deck: {disc_s}{also_suffix}"
+            else:
+                txt = f"no Middle East control (no effect){also_suffix}"
+            return dict(
+                card_id=108,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
+                text=txt,
+                is_sub=is_sub,
+            )
+
+        # Special Case 5: Aldrich Ames Remix (#98) discard from US hand
+        if card_id == 98 and (rc0 == 98 or (stages and stages[0] == "EVENT")):
+            disc_cid = next(
+                (int(m_c.group(1)) for n in names if (m_c := re.match(r"SelectCard #(\d+)", n)) and int(m_c.group(1)) != 98),
+                None,
+            )
+            if disc_cid and disc_cid in self.cards:
+                txt = f"discards {self._card_label(disc_cid)} from US hand{also_suffix}"
+            else:
+                txt = f"reveals US hand (no card discarded){also_suffix}"
+            return dict(
+                card_id=98,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
+                text=txt,
+                is_sub=is_sub,
+            )
+
+        # Special Case 6: Blockade (#10) US discard response (`rc0 == 10`)
+        if rc0 == 10:
+            disc_cid = next(
+                (int(m_c.group(1)) for n in names if (m_c := re.match(r"SelectCard #(\d+)", n)) and int(m_c.group(1)) != 10),
+                None,
+            )
+            txt = (
+                f"discards {self._card_label(disc_cid)}{also_suffix}"
+                if (disc_cid and disc_cid in self.cards)
+                else f"declines to discard → West Germany cleared{also_suffix}"
+            )
+            return dict(
+                card_id=10,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else "SUB",
+                text=txt,
+                is_sub=(phase == "ACTION_ROUND"),
+            )
+
+        # Special Case 7: SALT Negotiations (#43) Event (retrieve 1 card from discard)
+        if card_id == 43 and (rc0 == 43 or (stages and stages[0] == "EVENT")):
+            ret_cid = next(
+                (int(m_c.group(1)) for n in names if (m_c := re.match(r"SelectCard #(\d+)", n)) and int(m_c.group(1)) != 43),
+                None,
+            )
+            txt = (
+                f"retrieved {self._card_label(ret_cid)}{also_suffix}"
+                if (ret_cid and ret_cid in self.cards)
+                else f"no card retrieved{also_suffix}"
+            )
+            if phase != "HEADLINE" and not is_sub:
+                txt = f"Event: {txt}"
+            return dict(
+                card_id=43,
+                card_name=card_name,
+                card_ops=card_ops,
+                card_side=card_side,
+                mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
+                text=txt,
+                is_sub=is_sub,
+            )
+
         # Detect Scoring card
         if card_id in SCORING_CARD_TO_REGION and not stages:
             vp_d = g["after"]["vp"] - g["before"]["vp"]
@@ -533,23 +839,34 @@ class TurnSegmentBuilder:
                 card_ops=0,
                 card_side="SCORING",
                 mode="SCORING",
-                text=f"scores {vp_d:+d} VP" if vp_d else "scores 0 VP",
+                text=(f"scores {vp_d:+d} VP" if vp_d else "scores 0 VP") + also_suffix,
                 is_sub=is_sub,
             )
 
-        # Headline resolution of an already-committed card
-        if phase == "HEADLINE" and rc0:
+        # Headline resolution of an already-committed card (or follow-up Ops from Missile Envy / Grain Sales / Junta / Lone Gunman / Glasnost)
+        if phase == "HEADLINE" and (rc0 or (pop0 in self.cards)):
             text = ", ".join(p for p in parts if p)
-            if card_id == 77:  # “Ask Not What Your Country Can Do For You…”
-                n_disc = len(text.split(", ")) if text else 0
-                text = f"discarded {n_disc}: {text}" if text else "discarded 0"
+            # Annotate follow-up Ops that came from Missile Envy stealing an opponent card
+            if rc0 == 0 and pop0 in self.cards:
+                if any(
+                    pl["phase"] == "HEADLINE" and pl["mode"] == "MISSILE_ENVY_GIVE" and pl.get("stolen_card_id") == pop0
+                    for pl in self.plays
+                ):
+                    text = f"(via Missile Envy) {text}" if text else "(via Missile Envy)"
+            extra_notes = self._random_discard_notes(
+                g,
+                list(g.get("also_resolved") or []),
+                exclude_us={card_id} if card_id else set(),
+                exclude_ussr={card_id} if card_id else set(),
+            )
             return dict(
                 card_id=card_id,
                 card_name=card_name,
                 card_ops=card_ops,
                 card_side=card_side,
-                mode="HEADLINE_RESOLVE",
-                text=text or "event resolves",
+                mode="HEADLINE_RESOLVE" if rc0 else (stages[0] if stages else "HEADLINE_RESOLVE"),
+                text=(text or "event resolves") + also_suffix,
+                extra_notes=extra_notes,
                 is_sub=False,
             )
 
@@ -584,11 +901,22 @@ class TurnSegmentBuilder:
         # Normal Action Round play
         primary_mode = stages[0] if stages else ("SUB" if is_sub else "PLAY")
         text = ", then ".join(p for p in parts if p)
-        if cinfo and card_side not in (actor, "NEUTRAL") and stages:
+        extra_notes = []
+        if not is_sub and cinfo and card_side not in (actor, "NEUTRAL") and stages:
             if stages[0] == "EVENT":
                 text = text.replace("Event", f"{card_side} event first", 1)
             elif stages[0] != "SPACE":
                 text += f" (+ {card_side} event)"
+        # Annotate Five Year Plan (#5) / Terrorism (#92) random discards in AR plays!
+        if card_id == 5 and stages and stages[0] != "SPACE" and (stages[0] == "EVENT" or actor == "USSR"):
+            extra_notes = self._random_discard_notes(g, [5], exclude_us={5}, exclude_ussr={5})
+        elif card_id == 92 and stages and stages[0] == "EVENT":
+            extra_notes = self._random_discard_notes(g, [92], exclude_us={92}, exclude_ussr={92})
+        # Annotate Missile Envy (#49) played as Event when opponent had no non-scoring cards to give
+        elif card_id == 49 and stages and stages[0] == "EVENT":
+            opp = _other_side(actor)
+            if 49 in self._hand_ids(g["after"], opp) and int(g.get("post_rc") or 0) != 49:
+                text = "Event (opponent had no non-scoring cards; Missile Envy handed over)"
         return dict(
             card_id=card_id,
             card_name=card_name,
@@ -596,6 +924,7 @@ class TurnSegmentBuilder:
             card_side=card_side,
             mode=primary_mode,
             text=text,
+            extra_notes=extra_notes,
             is_sub=is_sub,
         )
 
@@ -613,6 +942,7 @@ class TurnSegmentBuilder:
         decider = _player_str(st_before.ctx().decision_player)
         ar = int(st_before.action_round)
         rc = int(st_before.ctx().resolving_card)
+        pop = int(st_before.ctx().pending_op_card)
         dt = int(st_before.ctx().decision_type)
         act_name = ActionEncoder.get_action_name(st_before, flat_action)
 
@@ -628,10 +958,10 @@ class TurnSegmentBuilder:
                 and not is_hl_pick
                 and not self._cur["is_hl_pick"]
             )
-            # Also break if a new resolving_card started during HEADLINE (e.g. second headline resolves)
+            # Break if a new resolving_card started during HEADLINE (e.g. second headline or follow-up ops)
             if same_bucket and phase == "HEADLINE" and rc != self._cur["resolving_card"]:
                 same_bucket = False
-            # Also break if in ACTION_ROUND a fresh SELECT_CARD begins after a sub-event
+            # Break in ACTION_ROUND if a fresh top-level SELECT_CARD begins
             if (
                 same_bucket
                 and phase == "ACTION_ROUND"
@@ -640,21 +970,44 @@ class TurnSegmentBuilder:
                 and self._cur["names"]
             ):
                 same_bucket = False
+            # Break in ACTION_ROUND if a nested/triggered event starts (e.g. Star Wars -> Grain Sales,
+            # Five Year Plan -> US event, or Blockade Ops -> USSR event discard)
+            if same_bucket and phase == "ACTION_ROUND" and rc != 0:
+                if (
+                    (self._cur["last_rc"] != 0 and rc != self._cur["last_rc"])
+                    or (self._cur["first_card"] is not None and rc != self._cur["first_card"])
+                    or (self._cur["started_ops"] and rc != self._cur["last_rc"])
+                ):
+                    same_bucket = False
             if not same_bucket:
                 self.flush()
 
         if self._cur is None:
+            m_first = re.match(r"SelectCard #(\d+)", act_name) if (rc == 0 and dt == int(ts.DecisionType.SELECT_CARD)) else None
             self._cur = dict(
                 phase=phase,
                 ar=ar,
                 phasing=phasing,
                 decider=decider,
                 resolving_card=rc,
+                pending_op_card=pop,
+                first_card=int(m_first.group(1)) if m_first else (rc if rc else None),
+                last_rc=rc,
+                started_ops=False,
                 is_hl_pick=is_hl_pick,
                 before=board_snapshot(st_before, self.side),
                 after=board_snapshot(st_after, self.side),
                 names=[],
                 dts=[],
+                rcs=[],
+                pops=[],
+                peeked=[],
+                also_resolved=[],
+                defectors_cancelled_h2=False,
+                instant_hl_cards=[],
+                hl_us_card=0,
+                hl_ussr_card=0,
+                post_rc=0,
                 steps=[],
                 dice=[],
                 opp_err=None,
@@ -662,6 +1015,50 @@ class TurnSegmentBuilder:
 
         self._cur["names"].append(act_name)
         self._cur["dts"].append(dt)
+        self._cur["rcs"].append(rc)
+        self._cur["pops"].append(pop)
+        self._cur["last_rc"] = rc
+        if act_name.startswith("Resolution: OPS_"):
+            self._cur["started_ops"] = True
+        if not self._cur["peeked"]:
+            pk = [c for c in range(1, 111) if st_before.get_card_location(c) == ts.CardLocation.PEEKED_TEMP]
+            if not pk:
+                pk = [c for c in range(1, 111) if st_after.get_card_location(c) == ts.CardLocation.PEEKED_TEMP]
+            if pk:
+                self._cur["peeked"] = pk
+
+        # Detect instantaneous 2nd headline resolution (or both headlines resolving inside the 2nd pick)
+        if phase == "HEADLINE":
+            if is_hl_pick and st_after.current_phase != ts.Phase.HEADLINE:
+                hl_us = int(st_after.headline_us_card)
+                hl_su = int(st_after.headline_ussr_card)
+                self._cur["hl_us_card"] = hl_us
+                self._cur["hl_ussr_card"] = hl_su
+                fired_hl = []
+                if hl_us in self.cards:
+                    fired_hl.append(hl_us)
+                if hl_su in self.cards and hl_us != 103:  # Defectors cancels USSR headline
+                    fired_hl.append(hl_su)
+                self._cur["instant_hl_cards"] = fired_hl
+                for hc in fired_hl:
+                    if hc in SCORING_CARD_TO_REGION and hc not in self._cur["also_resolved"]:
+                        self._cur["also_resolved"].append(hc)
+            elif not is_hl_pick:
+                h2_before = int(st_before.headline_second_card)
+                if (
+                    int(st_before.headline_stage) == 1
+                    and h2_before != 0
+                    and h2_before != rc
+                    and h2_before != pop
+                    and int(st_after.headline_second_card) == 0
+                    and st_after.current_phase != ts.Phase.HEADLINE
+                ):
+                    if h2_before not in self._cur["also_resolved"]:
+                        self._cur["also_resolved"].append(h2_before)
+                    if int(st_before.headline_us_card) == 103 and st_before.headline_second_owner == ts.Player.USSR:
+                        self._cur["defectors_cancelled_h2"] = True
+
+        self._cur["post_rc"] = int(st_after.ctx().resolving_card)
         self._cur["steps"].append(step_index)
         self._cur["dice"].extend(dice_info)
         self._cur["after"] = board_snapshot(st_after, self.side)
@@ -944,7 +1341,8 @@ def simulate_turn_line(
     opp = _player_enum(_other_side(side))
     cur = start_state.clone()
     seat_tree(cur, play_root.features)
-    cur.rng_state = (seed * 0x9E3779B97F4A7C15) & MASK64
+    # Preserve `start_state.rng_state` so non-steered deck draws (Ask Not, Our Man in Tehran,
+    # Five Year Plan, Grain Sales, Terrorism) follow the actual game's deck RNG stream.
 
     builder = TurnSegmentBuilder(turn, side, cards, countries)
     board_start = board_snapshot(cur, side)
@@ -1108,7 +1506,10 @@ def simulate_turn_line(
                 seed + 997 * ply + 13 * rolls_steered + 5,
                 cards,
             )
+            # Isolate steered die rolls from `cur.rng_state` so deck draws stay aligned with the real game
+            saved_rng = int(cur.rng_state)
             step_checked(cur, ts.MicroAction(ts.DecisionType.ROLL_DIE, r1, r2, 0), context="sim steered roll")
+            cur.rng_state = saved_rng
             rolls_steered += 1
             dice_luck_sim += dluck
             if roller == side:
@@ -2432,7 +2833,11 @@ def _render_play_row(
         n_disc = len(raw_text.split(", "))
         raw_text = f"discarded {n_disc}: {raw_text}"
 
-    if p.get("card_id") == 32 and p.get("mode") == "EVENT":
+    if p.get("mode") == "MISSILE_ENVY_GIVE":
+        card_html = '<span class="mute">(Missile Envy)</span>'
+        body_text = html.escape(raw_text) if raw_text else ""
+        sep = " · " if body_text else ""
+    elif p.get("card_id") == 32 and p.get("mode") == "EVENT":
         paired, rest_txt = _resolve_un_paired(p, cards_by_name)
         dot = f'<span class="card-dot {p["card_side"]}"></span>'
         if paired:
@@ -2507,12 +2912,19 @@ def _render_play_row(
     subs_html = ""
     for se in p.get("sub_events") or []:
         se_cls = "u" if se["actor"] == "US" else "r"
-        se_name = f"<b>{html.escape(se['card_name'])}</b>: " if se["card_name"] else ""
+        if se.get("mode") == "MISSILE_ENVY_GIVE":
+            se_name = ""
+        elif se["card_name"]:
+            se_ops = f" ({se['card_ops']})" if se.get("card_ops") and se.get("mode", "").startswith("OPS_") else ""
+            se_name = f"<b>{html.escape(se['card_name'])}{se_ops}</b>: "
+        else:
+            se_name = ""
         se_txt = html.escape(se["text"]) if se["text"] else ""
         se_dice = " ".join(_fmt_die_chip(d) for d in se.get("dice") or [])
-        se_d = [_fmt_country_delta(cd) for cd in se.get("c_deltas") or []] + [
-            html.escape(t) for t in se.get("t_deltas") or []
-        ]
+        se_d = [_fmt_country_delta(cd) for cd in se.get("c_deltas") or []]
+        if not se_d and any(d.get("roll_type") in ("COUP", "REALIGNMENT") for d in se.get("dice") or []):
+            se_d.append("no inf change" if se.get("t_deltas") else "no change")
+        se_d.extend(html.escape(t) for t in se.get("t_deltas") or [])
         se_d_str = f" → {' · '.join(se_d)}" if se_d else ""
         se_regs_html = _render_reg_pills_row(se, meta_by_obj)
         subs_html += (
@@ -2662,11 +3074,8 @@ def _render_play_list(
             i + 1 < len(plays)
             and p["mode"] == "HEADLINE_PICK"
             and plays[i + 1]["mode"] == "HEADLINE_PICK"
-            and not p.get("c_deltas")
-            and not p.get("t_deltas")
-            and not plays[i + 1].get("c_deltas")
-            and not plays[i + 1].get("t_deltas")
         ):
+            p_first_chron, p_second_chron = p, plays[i + 1]
             p1, p2 = p, plays[i + 1]
             # Put reviewed player's headline first unless opponent was box4-visible
             if p2["actor"] == side and p1["actor"] != side:
@@ -2693,7 +3102,7 @@ def _render_play_list(
                     if review_game.is_big(ev):
                         has_big = True
                         bo = ev["options"][0]
-                        pref = review_game.label(bo["card"], bo["text"])
+                        pref = _clean_un_label(review_game.label(bo["card"], bo["text"]), cards_by_name)
                         bits[-1] += f' <span class="pill warn">Model: {html.escape(pref)} (+{ev["gap"]:.1f})</span>'
                     elif float(ev["gap"]) >= 1.5:
                         bo = ev["options"][0]
@@ -2701,12 +3110,24 @@ def _render_play_list(
                     if len(ev["options"]) > 1:
                         extra_blocks.append(
                             f'<details class="micro-details"><summary>headline candidates ({ev["you_win"]:.1f}%)</summary>'
-                            f'{review_game.options_html(ev)}</details>'
+                            f'{_clean_options_html(ev, cards_by_name)}</details>'
                         )
+            # If both headlines resolved instantaneously inside the 2nd pick, surface their deltas & region pills here
+            hl_dice = " ".join(_fmt_die_chip(d) for px in (p_first_chron, p_second_chron) for d in px.get("dice") or [])
+            hl_deltas: List[str] = []
+            hl_pills: List[str] = []
+            for px in (p_first_chron, p_second_chron):
+                hl_deltas.extend(_fmt_country_delta(cd) for cd in px.get("c_deltas") or [])
+                hl_deltas.extend(html.escape(t) for t in px.get("t_deltas") or [])
+                rp = _render_reg_pills_row(px, meta_by_obj)
+                if rp:
+                    hl_pills.append(rp)
+            hl_delta_html = f'<div class="delta-line">{" · ".join(hl_deltas)}</div>' if hl_deltas else ""
+            hl_dice_s = f" {hl_dice}" if hl_dice else ""
             cls = "play me" + (" big" if has_big else "")
             out.append(
                 f'<div class="{cls}"><div class="play-line"><span class="ar-tag">HL</span>'
-                f'{" &nbsp;vs&nbsp; ".join(bits)}</div>{"".join(extra_blocks)}</div>'
+                f'{" &nbsp;vs&nbsp; ".join(bits)}{hl_dice_s}</div>{hl_delta_html}{"".join(hl_pills)}{"".join(extra_blocks)}</div>'
             )
             i += 2
             continue
