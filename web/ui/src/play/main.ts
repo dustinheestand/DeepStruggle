@@ -2389,31 +2389,46 @@ class PlayApp {
    *  viewports or `100dvh` can run behind the system navigation bar, and reserve Android's 48px
    *  nav-bar clearance when a standalone Android WebAPK draws behind it while reporting 0px for
    *  `safe-area-inset-bottom` and `safe-area-max-inset-bottom`. */
-  private syncViewportHeight() {
-    const candidates = [
+  private syncViewportHeight(probeSafeArea = true) {
+    const layoutCandidates = [
       window.innerHeight,
-      window.visualViewport?.height ?? 0,
       document.documentElement.clientHeight,
     ].filter(v => v > 0);
+    const layoutH = layoutCandidates.length ? Math.min(...layoutCandidates) : 0;
+    const vv = window.visualViewport;
+    const vvScale = vv && vv.scale > 0 ? vv.scale : 1;
+    // `visualViewport.height` is reported in CSS layout pixels divided by `visualViewport.scale`,
+    // so pinch-zooming shrinks it inversely with zoom. Scale it back to recover the unzoomed
+    // visible height (browser toolbars / soft keyboard) without shrinking `body.play` on zoom.
+    let vvH = vv && vv.height > 0 ? vv.height * vvScale : 0;
+    if (vvH > 0 && layoutH > 0 && vvScale > 1.01 && layoutH - vvH <= Math.ceil(vvScale) + 2) {
+      vvH = layoutH;
+    }
+    const candidates = [layoutH, vvH].filter(v => v > 0);
     const h = candidates.length ? Math.round(Math.min(...candidates)) : 0;
+    let changed = false;
     if (h > 0) {
       const val = `${h}px`;
       if (document.documentElement.style.getPropertyValue("--app-h") !== val) {
         document.documentElement.style.setProperty("--app-h", val);
+        changed = true;
       }
     }
-    let fallback = "0px";
-    if (matchMedia("(display-mode: standalone)").matches && /Android/i.test(navigator.userAgent)) {
-      const inset = Math.max(
-        this.measureCssPx("padding-bottom", "env(safe-area-inset-bottom, 0px)"),
-        this.measureCssPx("padding-bottom", "env(safe-area-max-inset-bottom, 0px)"),
-      );
-      if (inset < 1) fallback = "48px";
+    if (probeSafeArea) {
+      let fallback = "0px";
+      if (matchMedia("(display-mode: standalone)").matches && /Android/i.test(navigator.userAgent)) {
+        const inset = Math.max(
+          this.measureCssPx("padding-bottom", "env(safe-area-inset-bottom, 0px)"),
+          this.measureCssPx("padding-bottom", "env(safe-area-max-inset-bottom, 0px)"),
+        );
+        if (inset < 1) fallback = "48px";
+      }
+      if (document.documentElement.style.getPropertyValue("--android-nav-fallback") !== fallback) {
+        document.documentElement.style.setProperty("--android-nav-fallback", fallback);
+        changed = true;
+      }
     }
-    if (document.documentElement.style.getPropertyValue("--android-nav-fallback") !== fallback) {
-      document.documentElement.style.setProperty("--android-nav-fallback", fallback);
-    }
-    this.markMoreBelow();
+    if (changed || probeSafeArea) this.markMoreBelow();
   }
 
   /** The decision bar scrolls and its foot is out of sight: fade it there (play.css), so the last
@@ -2438,12 +2453,27 @@ class PlayApp {
     let start: number | null = null;
     let pulled = 0;
     const PULL = 80;
-    main.addEventListener("touchstart", e => {
-      start = main.scrollTop <= 0 && e.touches.length === 1 ? e.touches[0].clientY : null;
+    const reset = () => {
+      start = null;
       pulled = 0;
+      hint.style.height = "0";
+      hint.textContent = "";
+    };
+    const isZoomed = () => (window.visualViewport?.scale ?? 1) > 1.01;
+    main.addEventListener("touchstart", e => {
+      if (main.scrollTop <= 0 && e.touches.length === 1 && !isZoomed()) {
+        start = e.touches[0].clientY;
+        pulled = 0;
+      } else {
+        reset();
+      }
     }, { passive: true });
     main.addEventListener("touchmove", e => {
       if (start === null) return;
+      if (e.touches.length !== 1 || isZoomed()) {
+        reset();
+        return;
+      }
       pulled = Math.max(0, e.touches[0].clientY - start);
       hint.style.height = `${Math.min(pulled, PULL + 20) / 2}px`;
       hint.textContent = pulled > PULL ? t("app:play.pullRelease") : pulled > 20 ? t("app:play.pullDown") : "";
@@ -2454,10 +2484,9 @@ class PlayApp {
         location.reload();
         return;
       }
-      start = null;
-      hint.style.height = "0";
-      hint.textContent = "";
+      reset();
     });
+    main.addEventListener("touchcancel", reset);
   }
 
   /** A long press opened a target's details: the click that ends it does not also play it. */
@@ -2474,7 +2503,7 @@ class PlayApp {
     window.addEventListener("pageshow", () => this.syncViewportHeight());
     window.addEventListener("orientationchange", () => this.syncViewportHeight());
     window.visualViewport?.addEventListener("resize", () => this.syncViewportHeight());
-    window.visualViewport?.addEventListener("scroll", () => this.syncViewportHeight());
+    window.visualViewport?.addEventListener("scroll", () => this.syncViewportHeight(false));
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") this.syncViewportHeight(); });
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(() => this.syncViewportHeight()).observe(document.documentElement);

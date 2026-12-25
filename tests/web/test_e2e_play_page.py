@@ -950,6 +950,104 @@ def test_homepage_game_dates_use_last_move_not_last_visit(browser: Any, site: st
         ctx.close()
 
 
+def test_pinch_zoom_keeps_app_full_height_on_web_and_pwa(browser: Any, site: str) -> None:
+    """Pinch-zooming play.html (in a browser tab or standalone PWA, on any screen) must not shrink
+    `body.play` to the scaled `visualViewport.height` (which previously revealed a growing black
+    rectangle from the bottom until it covered the entire screen), while still honoring unzoomed
+    visualViewport shrinks such as an on-screen keyboard."""
+    for standalone in (False, True):
+        height = 809 if standalone else 780
+        width = 412 if standalone else 390
+        ctx = browser.new_context(
+            viewport={"width": width, "height": height},
+            is_mobile=True,
+            has_touch=True,
+            user_agent=ANDROID_CHROME_UA if standalone else None,
+        )
+        if standalone:
+            ctx.add_init_script("""
+                const orig = window.matchMedia.bind(window);
+                window.matchMedia = (q) => q === '(display-mode: standalone)'
+                  ? { matches: true, media: q, onchange: null, addListener() {}, removeListener() {},
+                      addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }
+                  : orig(q);
+            """)
+        page = ctx.new_page()
+        try:
+            page.goto(f"{site}/play.html")
+            page.wait_for_selector("[data-start='practice']")
+            cdp = ctx.new_cdp_session(page)
 
+            # Pinch-zoom on the start screen first.
+            cdp.send("Input.synthesizePinchGesture", {
+                "x": width // 2,
+                "y": height // 2,
+                "scaleFactor": 2.0,
+                "relativeSpeed": 300,
+                "gestureSourceType": "touch",
+            })
+            page.wait_for_timeout(150)
+            start_metrics = page.evaluate("""() => ({
+                vvScale: window.visualViewport.scale,
+                vvHeight: window.visualViewport.height,
+                vvOffsetTop: window.visualViewport.offsetTop,
+                appH: document.documentElement.style.getPropertyValue('--app-h'),
+                bodyBottom: document.body.getBoundingClientRect().bottom,
+            })""")
+            assert start_metrics["vvScale"] > 1.8, start_metrics
+            assert start_metrics["appH"] == f"{height}px", start_metrics
+            assert start_metrics["bodyBottom"] >= height - 1, start_metrics
+            assert start_metrics["bodyBottom"] >= start_metrics["vvOffsetTop"] + start_metrics["vvHeight"] - 1, start_metrics
 
+            # Reset zoom, enter a game, and pinch-zoom past 3x (where the old bug blacked out 100%).
+            cdp.send("Emulation.setPageScaleFactor", {"pageScaleFactor": 1})
+            page.click("[data-start='practice']")
+            page.wait_for_selector(".tiles .tile")
+
+            for factor in (1.6, 2.0):
+                cdp.send("Input.synthesizePinchGesture", {
+                    "x": width // 2,
+                    "y": height // 2,
+                    "scaleFactor": factor,
+                    "relativeSpeed": 300,
+                    "gestureSourceType": "touch",
+                })
+                page.wait_for_timeout(150)
+
+            game_metrics = page.evaluate("""() => ({
+                vvScale: window.visualViewport.scale,
+                vvHeight: window.visualViewport.height,
+                vvOffsetTop: window.visualViewport.offsetTop,
+                appH: document.documentElement.style.getPropertyValue('--app-h'),
+                bodyHeight: document.body.getBoundingClientRect().height,
+                bodyBottom: document.body.getBoundingClientRect().bottom,
+            })""")
+            assert game_metrics["vvScale"] > 2.8, game_metrics
+            assert game_metrics["appH"] == f"{height}px", game_metrics
+            assert game_metrics["bodyHeight"] >= height - 1, game_metrics
+            assert game_metrics["bodyBottom"] >= game_metrics["vvOffsetTop"] + game_metrics["vvHeight"] - 1, game_metrics
+
+            # Unzoomed shrink (e.g. soft keyboard) still reduces --app-h, whereas high-zoom
+            # rounding jitter snaps cleanly to the layout height.
+            synthetic = page.evaluate("""() => {
+                const app = window.__play;
+                const origVV = window.visualViewport;
+                const check = (height, scale) => {
+                    Object.defineProperty(window, 'visualViewport', {
+                        configurable: true,
+                        value: { height, scale, addEventListener() {}, removeEventListener() {} },
+                    });
+                    app.syncViewportHeight();
+                    return document.documentElement.style.getPropertyValue('--app-h');
+                };
+                const kbH = check(440, 1);
+                const quantizedZoomH = check(Math.floor(window.innerHeight / 5), 5);
+                Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVV });
+                app.syncViewportHeight();
+                return { kbH, quantizedZoomH };
+            }""")
+            assert synthetic["kbH"] == "440px", synthetic
+            assert synthetic["quantizedZoomH"] == f"{height}px", synthetic
+        finally:
+            ctx.close()
 

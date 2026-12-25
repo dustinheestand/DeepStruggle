@@ -737,8 +737,11 @@ web/ui/
      (9–10 cards) and multi-option prompts fit without scrolling; when the bar still scrolls, a
      sticky fade and *▾ Scroll for more* cue at its foot (`more-below`, `markMoreBelow`) say so, and
      a new decision resets scroll to the top. The page is anchored to `inset: 0` with `max-height:
-     var(--app-h, 100%)` synced to `min(innerHeight, visualViewport.height, clientHeight)` across
-     resize/load/pageshow/visibility/`ResizeObserver` events, not `100dvh`, and reserves
+     var(--app-h, 100%)` synced to `min(innerHeight, visualViewport.height * visualViewport.scale,
+     clientHeight)` across resize/load/pageshow/visibility/`ResizeObserver` events, not `100dvh`
+     (undoing `visualViewport.scale` so pinch-zooming keeps `body.play` full-height instead of
+     shrinking it from the bottom while still honoring unzoomed toolbars and the soft keyboard),
+     and reserves
      `--safe-bottom` (`max(env(safe-area-inset-bottom), env(safe-area-max-inset-bottom),
      var(--android-nav-fallback))`) directly on `body.play` and `.play-sheet-panel`. On Android
      standalone WebAPKs where Chrome draws behind the system navigation bar while reporting `< 1px`
