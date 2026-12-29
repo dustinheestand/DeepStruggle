@@ -2079,10 +2079,12 @@ class PlayApp {
     const c = CARD.get(id);
     if (!c) return "";
     const scoring = c.name.endsWith("Scoring");
+    const star = c.one_time
+      ? `<span class="card-star" title="${escapeHtml(t("cards:removeAfterEvent"))}">*</span>`
+      : "";
     return `<button class="card card-${c.side} ${opts.playable ? "card-playable" : ""}" data-card="${id}">
       <span class="card-ops">${scoring ? "S" : c.ops}</span>
-      <span class="card-name">${escapeHtml(cardName(id, c.name))}</span>
-      ${c.one_time ? `<span class="card-star">*</span>` : ""}
+      <span class="card-name">${escapeHtml(cardName(id, c.name))}${star}</span>
     </button>`;
   }
 
@@ -2110,10 +2112,17 @@ class PlayApp {
     const L = this.engine.layout;
     const playable = this.canMove() && s.decision_context.decision_type === L.decision_types.SELECT_CARD &&
       (s.legal_actions.valid_ids || []).includes(id);
+    const star = c.one_time
+      ? `<span class="card-star" title="${escapeHtml(t("cards:removeAfterEvent"))}">*</span>`
+      : "";
+    const metaParts = [
+      ...(c.side === "neutral" ? [] : [sideName(c.side.toUpperCase())]),
+      ...(c.one_time ? [t("cards:removeAfterEvent")] : []),
+    ];
     this.sheet(`<div class="card-sheet card-${c.side}">
       <div class="card-sheet-head"><span class="card-ops">${c.ops}</span>
-        <span class="card-sheet-name">${escapeHtml(cardName(id, c.name))}</span>
-        <span class="play-dim">${c.side === "neutral" ? "" : sideName(c.side.toUpperCase())}${c.one_time ? " · *" : ""}</span></div>
+        <span class="card-sheet-name">${escapeHtml(cardName(id, c.name))}${star}</span>
+        <span class="play-dim">${escapeHtml(metaParts.join(" · "))}</span></div>
       <p class="card-text">${escapeHtml(cardDescription(id, c.description))}</p>
       ${playable ? `<button class="btn btn-primary btn-big" data-play="${id}">${t("app:play.playCard", { card: escapeHtml(cardName(id, c.name)) })}</button>` : ""}
     </div>`);

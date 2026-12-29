@@ -1051,3 +1051,65 @@ def test_pinch_zoom_keeps_app_full_height_on_web_and_pwa(browser: Any, site: str
         finally:
             ctx.close()
 
+
+def test_asterisk_events_show_prominent_asterisks_in_hand_and_choices(play_phone: Any) -> None:
+    """One-time (asterisk) events show a prominent bold gold `*` inline after the card name in
+    play.html's decision bar, Hand tab, card detail sheet, and event card-choice buttons."""
+    # Cards: #23 Marshall Plan (one_time US), #38 SE Asia Scoring (one_time Neutral),
+    # #43 SALT Negotiations (one_time Neutral), #4 Duck and Cover (recurring US), #1 Asia Scoring (recurring).
+    s = _us_action_round(7)
+    us_hand = ts.hand_of(ts.Player.US)
+    for cid in range(1, 111):
+        if s.get_card_location(cid) == us_hand:
+            s.set_card_location(cid, ts.CardLocation.DRAW_DECK)
+    for cid in (23, 38, 43, 4, 1):
+        s.set_card_location(cid, us_hand)
+    # Put one asterisk card (#8 Fidel) and one recurring card (#7 Socialist Governments) in discard for SALT.
+    s.set_card_location(8, ts.CardLocation.DISCARD_PILE)
+    s.set_card_location(7, ts.CardLocation.DISCARD_PILE)
+    _load(play_phone, s)
+
+    def check_cards(container: str) -> None:
+        for cid in (23, 38, 43):
+            star = play_phone.locator(f"{container} .card[data-card='{cid}'] .card-name .card-star")
+            assert star.count() == 1, (container, cid)
+            assert star.inner_text() == "*"
+            style = star.evaluate("""el => {
+                const cs = getComputedStyle(el);
+                const parentCs = getComputedStyle(el.parentElement);
+                return {
+                    color: cs.color,
+                    weight: Number(cs.fontWeight),
+                    size: parseFloat(cs.fontSize),
+                    parentSize: parseFloat(parentCs.fontSize),
+                };
+            }""")
+            assert style["color"] == "rgb(253, 224, 71)", style
+            assert style["weight"] >= 800, style
+            assert style["size"] > style["parentSize"], style
+        for cid in (4, 1):
+            assert play_phone.locator(f"{container} .card[data-card='{cid}'] .card-star").count() == 0
+
+    # 1. Decision bar hand cards
+    check_cards("#play-decision-cards")
+
+    # 2. Hand tab
+    play_phone.tap("button.play-tab[data-tab='hand']")
+    check_cards("#play-main")
+
+    # 3. Card detail sheet for a neutral one-time card (SALT) shows bold `*` and "Remove after event" without stray dot.
+    play_phone.tap("#play-main .card[data-card='43']")
+    assert play_phone.locator("#play-sheet .card-sheet-name .card-star").inner_text() == "*"
+    subtitle = play_phone.locator("#play-sheet .card-sheet-head .play-dim").inner_text()
+    assert subtitle == "Remove after event", subtitle
+
+    # 4. Play SALT Negotiations for Event -> event card-choice buttons in ActionHud show `*` on one-time discards only.
+    play_phone.tap("#play-sheet [data-play='43']")
+    play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+    play_phone.click("#decision-body button[data-primary='0']")  # Event
+    play_phone.wait_for_selector("#decision-body .card-choice[data-primary='8']")
+    fidel_star = play_phone.locator("#decision-body .card-choice[data-primary='8'] .card-star")
+    assert fidel_star.count() == 1 and fidel_star.inner_text() == "*"
+    assert play_phone.locator("#decision-body .card-choice[data-primary='7'] .card-star").count() == 0
+
+

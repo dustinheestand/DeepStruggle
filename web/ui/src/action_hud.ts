@@ -34,10 +34,13 @@ function cardChoiceButtons(state: GameState, ids: number[]): string {
     const side = meta?.side ?? "neutral";
     const where = whereLabel(locs[String(id)]);
     const text = meta?.description ? escapeHtml(cardDescription(id, meta.description)) : "";
+    const star = meta?.one_time
+      ? `<span class="card-star" title="${escapeHtml(t("cards:removeAfterEvent"))}">*</span>`
+      : "";
     return `
       <button class="btn btn-secondary btn-block btn-hud-action btn-choice-card card-choice side-${escapeHtml(side)}" data-primary="${id}" title="${text}" style="margin-bottom: 6px; text-align: left; padding: 7px 10px;">
         <div style="display: flex; justify-content: space-between; gap: 8px; align-items: baseline;">
-          <span style="font-weight: bold;">#${id} ${escapeHtml(name)}</span>
+          <span style="font-weight: bold;">#${id} ${escapeHtml(name)}${star}</span>
           <span style="font-size: 11px; opacity: 0.8; white-space: nowrap;">${meta ? t("hud:cardOpsSide", { ops: meta.ops, side: escapeHtml(cardSide(side)) }) : ""}</span>
         </div>
         ${where ? `<div style="font-size: 10px; opacity: 0.7; margin-top: 2px;">${escapeHtml(where)}</div>` : ""}

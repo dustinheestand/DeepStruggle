@@ -240,7 +240,7 @@ web/ui/
      namespace), rendered where they are shown. It replaced `CARD_BRANCHES`, whose Summit entries described
      the pre-P17 +1/-1 branches and whose other entries were for cards that ask no branch.
    - An event's card choice (`SELECT_CARD` with a `resolving_card`) lists every offered card as a
-     button in the HUD -- name, ops, side and where it is -- because those cards are mostly in no
+     button in the HUD -- name (with a bold gold `*` `.card-star` on one-time asterisk events), ops, side and where it is -- because those cards are mostly in no
      hand tab: Our Man in Tehran's five drawn cards (`PEEKED_TEMP`, "Drawn"), Star Wars' and SALT
      Negotiations' discard pile. The pass button appears whenever the mask offers card 0, labelled
      for what it means there (Done / Take no card / No card can be chosen).
@@ -729,7 +729,9 @@ web/ui/
      to the end exactly, and every die is among the lines shown (`tests/web/test_play_summary.py`).
    - **The decision** is the workbench's HUD (`ActionHud`, every decision type), plus the playable
      cards when a card is to be chosen (a tap shows its text and *Play*); every card keeps its
-     side's colour on the left, an Event's card choice too. On your move, *▾ Hide* folds it to one
+     side's colour on the left, an Event's card choice too, and one-time asterisk events show a
+     prominent bold gold `*` (`.card-star`) inline right after the card name (in the Hand tab,
+     decision bar, card detail sheet, and event card-choice buttons). On your move, *▾ Hide* folds it to one
      line for the board's room (it opens again at your next move, or from *▴ Show* in the status
      line at the top, which never depends on the screen's foot being visible); on the other side's move, with
      nothing of yours to send, the bar is gone. The bar (`max-height: min(62%, calc(100% - 130px))`,

@@ -649,7 +649,7 @@ th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;f
 .r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}
 .ar{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:8px 12px;background:#fff}.ar.big{border-left:4px solid #c77700}.ar.opp{background:var(--bg);padding:6px 12px;font-size:13px}
 .head{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.head b{font-size:14px}.pill{font-size:12px;padding:1px 7px;border-radius:9px;background:#eef}.pill.warn{background:#ffe9c7;color:#7a4b00}.pill.ok{background:#e4f4e6;color:#1d5c26}
-.hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:#fff}.c.USSR{border-color:#e3b4b1;color:#8e1d17}.c.US{border-color:#b4c9ea;color:#174a96}.c.scoring{background:#fff4d6;border-color:#d8b45a;color:#6d5310}.c.used{outline:2px solid #223}
+.hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:#fff}.c.USSR{border-color:#e3b4b1;color:#8e1d17}.c.US{border-color:#b4c9ea;color:#174a96}.c.scoring{background:#fff4d6;border-color:#d8b45a;color:#6d5310}.c.used{outline:2px solid #223}.cstar{font-weight:900;font-size:1.25em;line-height:1;margin-left:1px}
 tr.you td{background:#f3f4f9}tr.best td:first-child{font-weight:600}tr.real td{background:#f3f4f9;font-weight:600}
 .small{font-size:12px}.delta{color:var(--mute);font-size:12.5px}
 th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:#223;text-decoration:underline}
@@ -661,8 +661,9 @@ def card_chip(c: Dict[str, Any], cards: Dict[int, Any], used: Optional[int]) -> 
     info = cards[c["id"]]
     kind = "scoring" if int(c["ops"]) == 0 else info["side"].upper()
     cls = f"c {kind}" + (" used" if c["id"] == used else "")
+    star = '<span class="cstar" title="Removed after event">*</span>' if info.get("one_time") else ""
     tail = "" if int(c["ops"]) == 0 else f" {c['ops']}"
-    return f'<span class="{cls}">{html.escape(c["name"])}{tail}</span>'
+    return f'<span class="{cls}">{html.escape(c["name"])}{star}{tail}</span>'
 
 
 def board_html(view: Dict[str, Any], side: str) -> str:

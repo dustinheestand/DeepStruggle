@@ -268,7 +268,13 @@ body.play-starting .play-decision { display: none; }
   font-weight: 700;
 }
 .card-name { flex: 1; }
-.card-star { color: var(--text-dim); font-size: 12px; }
+.card-star {
+  color: #fde047;
+  font-weight: 900;
+  font-size: 1.25em;
+  line-height: 1;
+  margin-left: 2px;
+}
 .pile { margin-top: 10px; }
 .pile summary { color: var(--text-dim); padding: 6px 0; }
 

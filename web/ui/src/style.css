@@ -2186,6 +2186,12 @@ body.show-bg-labels .bg-pill { display: inline-flex; }
   color: #FDE047;
   margin-left: 1px;
 }
+.card-choice .card-star {
+  font-size: 1.25em;
+  font-weight: 900;
+  line-height: 1;
+  margin-left: 2px;
+}
 
 /* =============================================================================
    HUD Candidate Target Action Buttons

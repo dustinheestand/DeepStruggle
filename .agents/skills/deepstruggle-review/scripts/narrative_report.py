@@ -2273,6 +2273,7 @@ th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);te
 .c.SCORING,.c.scoring{background:var(--score-bg);border-color:var(--score-bd);color:#6d4e07;font-weight:600}
 .c.NEUTRAL{border-color:#ccd4e0;color:#334155}
 .c.muted{opacity:.82}
+.cstar{font-weight:900;font-size:1.25em;line-height:1;margin-left:1px}
 .ctag{font-size:10px;font-weight:700;text-transform:uppercase;margin-left:4px;padding:0 4px;border-radius:3px;background:rgba(0,0,0,.08)}
 
 .turn-hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px}
@@ -2694,9 +2695,10 @@ def _chip_html(c: Dict[str, Any], cards: Dict[int, Any], tag: str = "", muted: b
     info = cards.get(int(c["id"]))
     kind = "SCORING" if int(c["ops"]) == 0 else (info["side"].upper() if info else "NEUTRAL")
     cls = f"c {kind}" + (" muted" if muted else "")
+    star = '<span class="cstar" title="Removed after event">*</span>' if info and info.get("one_time") else ""
     ops_tail = "" if int(c["ops"]) == 0 else f" {c['ops']}"
     tag_html = f'<span class="ctag">{html.escape(tag)}</span>' if tag else ""
-    return f'<span class="{cls}">{html.escape(c["name"])}{ops_tail}{tag_html}</span>'
+    return f'<span class="{cls}">{html.escape(c["name"])}{star}{ops_tail}{tag_html}</span>'
 
 
 def _fmt_inf_pair(us: int, ussr: int) -> str:
@@ -3146,6 +3148,7 @@ def _render_outcome_comparison(
     side: str,
     countries: Dict[str, Any],
     title: str = "End-of-turn comparison (active regions only)",
+    cards: Optional[Dict[int, Any]] = None,
 ) -> str:
     """Compact head-to-head table comparing Actual end-of-turn vs Model line(s) end-of-turn."""
     cols = [("Actual", dict(board_end=actual_end, held_cards=actual_held, spaced=actual_spaced, eot_win=actual_eot_win))]
@@ -3191,8 +3194,16 @@ def _render_outcome_comparison(
             reason = str(ti.get("reason") or "")
             txt = "<span class='mute'>Final scoring</span>" if reason == "final scoring" else "<span class='mute'>Game ended mid-turn</span>"
         else:
-            held_s = ", ".join(x["name"] for x in c["held_cards"]) or "—"
-            txt = f"Held: <b>{html.escape(held_s)}</b>"
+            held_parts = []
+            for x in c["held_cards"]:
+                x_star = (
+                    '<span class="cstar" title="Removed after event">*</span>'
+                    if cards and cards.get(int(x["id"]), {}).get("one_time")
+                    else ""
+                )
+                held_parts.append(f'{html.escape(x["name"])}{x_star}')
+            held_html = ", ".join(held_parts) or "—"
+            txt = f"Held: <b>{held_html}</b>"
         if sp_s:
             txt += f"<br><span class='xs mute'>Spaced: {html.escape(sp_s)}</span>"
         card_cells.append(f"<td class='small'>{txt}</td>")
@@ -3514,6 +3525,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
                 side,
                 countries,
                 title=f"End of Turn {t}: head-to-head comparison (active regions with differences)",
+                cards=cards,
             )
         )
 
@@ -3547,6 +3559,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
                 side,
                 countries,
                 title=f"Rest of Turn {t} from {fk['ar_label']}: where each line ended up",
+                cards=cards,
             )
 
             you_lbl_clean = _clean_un_label(fk["you_label"], cards_by_name)
