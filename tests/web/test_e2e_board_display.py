@@ -301,6 +301,66 @@ def test_prominent_notes_panel_on_workbench(browser: Any, site: str, mid_game_to
     page.click("#btn-notes-clear")
     assert ta.input_value() == ""
     assert "has-notes" not in (page.locator("#notes-panel").get_attribute("class") or "").split()
+
+    # Online relay echoes while typing in the middle of the workbench notes box must never revert
+    # newer keystrokes or jump the cursor to the end.
+    cursor_check = page.evaluate("""() => {
+      const app = window.__wb;
+      const el = document.getElementById("notes-textarea");
+      app.onlineRoom = "wbCursorRoom0001";
+      app.online = {
+        side: "US",
+        status: "online",
+        sent: [],
+        sendNote(text) { this.sent.push(text); },
+        hasPendingNote() { return false; },
+      };
+      el.focus();
+      el.value = "First line+\\nSecond line";
+      el.setSelectionRange(11, 11);
+      app.editNoteLocally(el.value);
+      // Stale echo of earlier debounced save must not clobber text or jump cursor.
+      app.onRemoteNote({ text: "First line\\nSecond line", updatedAt: 10 }, false);
+      const afterStale = {
+        value: el.value,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+        dirty: app.noteDirty,
+      };
+      // Matching echo clears dirty without moving cursor.
+      app.onRemoteNote({ text: "First line+\\nSecond line", updatedAt: 11 }, false);
+      const afterAck = {
+        value: el.value,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+        dirty: app.noteDirty,
+      };
+      // Remote append from another device keeps cursor anchored at offset 11.
+      app.onRemoteNote({ text: "First line+\\nSecond line\\nThird line", updatedAt: 12 }, false);
+      const afterAppend = {
+        value: el.value,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+      return { afterStale, afterAck, afterAppend };
+    }""")
+    assert cursor_check["afterStale"] == {
+        "value": "First line+\nSecond line",
+        "start": 11,
+        "end": 11,
+        "dirty": True,
+    }
+    assert cursor_check["afterAck"] == {
+        "value": "First line+\nSecond line",
+        "start": 11,
+        "end": 11,
+        "dirty": False,
+    }
+    assert cursor_check["afterAppend"] == {
+        "value": "First line+\nSecond line\nThird line",
+        "start": 11,
+        "end": 11,
+    }
     page.close()
 
 

@@ -76,32 +76,102 @@ function pruneLocalNotes(): void {
 
 /**
  * Reconcile a note received from the play relay (`sync` or live `note` message) with the browser's
- * local cache. Offline edits (`dirty: true`) win on `sync` and are flagged to push up to the relay;
- * otherwise the relay's note is authoritative (including an explicit clear `{ text: "", updatedAt }`).
+ * local state. Unsaved local edits (`dirty: true`, whether from in-memory edits in this tab or an
+ * offline draft in localStorage) are never clobbered by a non-matching relay message: on `sync`
+ * they are flagged to push up to the relay, and on a live `note` (e.g., an echo of an earlier
+ * debounced save while the user kept typing) they stay dirty until the newer edit is acknowledged.
+ * A matching echo (`remote.text === local.text`) clears `dirty`; otherwise, when clean, the relay's
+ * note is authoritative (including an explicit clear `{ text: "", updatedAt }`).
  */
 export function reconcileRemoteNote(
   key: string,
   remote: SeatNote | null,
   fromSync: boolean,
+  current?: { text: string; dirty: boolean },
 ): { text: string; pushToRelay: boolean; dirty: boolean } {
-  const local = loadLocalNote(key);
-  if (fromSync) {
-    if (local?.dirty) {
-      if (remote && remote.text === local.text) {
+  const stored = loadLocalNote(key);
+  if (current) {
+    const curText = current.text.slice(0, MAX_PLAYER_NOTE);
+    if (current.dirty) {
+      if (remote && remote.text === curText) {
         saveLocalNote(key, remote.text, false, remote.updatedAt);
         return { text: remote.text, pushToRelay: false, dirty: false };
       }
-      return { text: local.text, pushToRelay: true, dirty: true };
+      return { text: curText, pushToRelay: fromSync, dirty: true };
+    }
+    if (fromSync && stored?.dirty) {
+      if (remote && remote.text === stored.text) {
+        saveLocalNote(key, remote.text, false, remote.updatedAt);
+        return { text: remote.text, pushToRelay: false, dirty: false };
+      }
+      return { text: stored.text, pushToRelay: true, dirty: true };
     }
     if (remote) {
+      // Preserve another same-browser tab's in-progress dirty draft in localStorage.
+      if (!stored?.dirty || stored.text === remote.text) {
+        saveLocalNote(key, remote.text, false, remote.updatedAt);
+      }
+      return { text: remote.text, pushToRelay: false, dirty: false };
+    }
+    return { text: stored?.text ?? curText, pushToRelay: false, dirty: false };
+  }
+  if (stored?.dirty) {
+    if (remote && remote.text === stored.text) {
       saveLocalNote(key, remote.text, false, remote.updatedAt);
       return { text: remote.text, pushToRelay: false, dirty: false };
     }
-    return { text: local?.text ?? "", pushToRelay: false, dirty: false };
+    return { text: stored.text, pushToRelay: fromSync, dirty: true };
   }
   if (remote) {
     saveLocalNote(key, remote.text, false, remote.updatedAt);
     return { text: remote.text, pushToRelay: false, dirty: false };
   }
-  return { text: local?.text ?? "", pushToRelay: false, dirty: !!local?.dirty };
+  return { text: stored?.text ?? "", pushToRelay: false, dirty: false };
+}
+
+/**
+ * Compute the adjusted caret/selection offset when replacing `oldText` with `newText`,
+ * keeping the cursor anchored to surrounding unchanged text instead of jumping to the end.
+ */
+export function adjustCursorPosition(oldText: string, newText: string, pos: number): number {
+  const clamped = Math.max(0, Math.min(pos, oldText.length));
+  if (oldText === newText) return clamped;
+  let prefix = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (prefix < minLen && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) prefix++;
+  if (clamped <= prefix) return clamped;
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix
+    && oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  const oldChangeEnd = oldText.length - suffix;
+  const newChangeEnd = newText.length - suffix;
+  if (clamped >= oldChangeEnd) return clamped + (newText.length - oldText.length);
+  return Math.min(clamped, newChangeEnd);
+}
+
+/**
+ * Update a textarea's value only when it actually differs from `nextText`.
+ * Never assigns `.value` when unchanged (which resets selection to the end in browsers), and
+ * preserves adjusted selection and scroll position when updating a focused textarea.
+ */
+export function syncTextareaValue(textarea: HTMLTextAreaElement, nextText: string): void {
+  const oldText = textarea.value;
+  if (oldText === nextText) return;
+  const focused = typeof document !== "undefined" && document.activeElement === textarea;
+  const start = focused ? textarea.selectionStart : null;
+  const end = focused ? textarea.selectionEnd : null;
+  const dir = focused ? textarea.selectionDirection : null;
+  const scrollTop = textarea.scrollTop;
+  textarea.value = nextText;
+  if (focused && start !== null && end !== null) {
+    const nextStart = adjustCursorPosition(oldText, nextText, start);
+    const nextEnd = adjustCursorPosition(oldText, nextText, end);
+    textarea.setSelectionRange(nextStart, nextEnd, dir ?? undefined);
+  }
+  textarea.scrollTop = scrollTop;
 }

@@ -39,7 +39,7 @@ import { ResultDialog } from "./result_dialog";
 import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
 import { OnlineGame, createRoomAsking, requestReview, reviewUrl, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
 import { MAX_PLAYER_NOTE, Seat, SeatNote, otherSeat } from "./game/online_protocol";
-import { loadLocalNote, localNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "./game/notes";
+import { loadLocalNote, localNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote, syncTextareaValue } from "./game/notes";
 import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "./ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
@@ -144,6 +144,7 @@ export class TSApp {
   /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
   private reviewRequested = false;
   /** Private game notes (synced per seat via the relay online, stored per game id locally). */
+  private noteKey: string | null = null;
   private noteText = "";
   private noteDirty = false;
   private noteSendTimer: number | null = null;
@@ -1839,6 +1840,11 @@ export class TSApp {
   private loadCachedNote(sideOverride?: Seat) {
     const key = this.noteStorageKey(sideOverride);
     const saved = key ? loadLocalNote(key) : null;
+    if (key && key === this.noteKey && this.noteDirty && !saved) {
+      this.renderNotesUi(false);
+      return;
+    }
+    this.noteKey = key;
     this.noteText = saved?.text ?? "";
     this.noteDirty = !!saved?.dirty;
     this.renderNotesUi(true);
@@ -1847,14 +1853,24 @@ export class TSApp {
   private onRemoteNote(remote: SeatNote | null, fromSync: boolean) {
     const key = this.noteStorageKey();
     if (!key) return;
-    const prev = this.noteText;
-    const r = reconcileRemoteNote(key, remote, fromSync);
+    this.noteKey = key;
+    const r = reconcileRemoteNote(key, remote, fromSync, { text: this.noteText, dirty: this.noteDirty });
     this.noteText = r.text;
     this.noteDirty = r.dirty;
-    if (r.pushToRelay) this.online?.sendNote(r.text);
-    const textarea = document.getElementById("notes-textarea") as HTMLTextAreaElement | null;
-    const syncTextarea = !this.noteDirty && (!textarea || document.activeElement !== textarea || textarea.value === prev);
-    this.renderNotesUi(syncTextarea);
+    if (!this.noteDirty && this.noteSendTimer !== null) {
+      window.clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = null;
+    }
+    if (r.pushToRelay) {
+      if (this.noteSendTimer !== null) {
+        window.clearTimeout(this.noteSendTimer);
+        this.noteSendTimer = null;
+      }
+      this.online?.sendNote(r.text);
+    } else if (this.noteDirty && !fromSync && this.noteSendTimer === null && !this.online?.hasPendingNote()) {
+      this.online?.sendNote(this.noteText);
+    }
+    this.renderNotesUi(!this.noteDirty);
   }
 
   private editNoteLocally(text: string) {
@@ -1896,8 +1912,8 @@ export class TSApp {
       toggleBtn.textContent = this.notesCollapsed ? "▸" : "▾";
       toggleBtn.setAttribute("aria-expanded", String(!this.notesCollapsed));
     }
-    if (textarea && syncTextarea && textarea.value !== this.noteText) {
-      textarea.value = this.noteText;
+    if (textarea && syncTextarea) {
+      syncTextareaValue(textarea, this.noteText);
     }
     if (clearBtn) clearBtn.disabled = this.noteText.length === 0;
     if (status) {

@@ -560,6 +560,140 @@ def test_prominent_notes_card_and_editor_on_play_page(play_phone: Any) -> None:
     assert "has-notes" not in (play_phone.locator(".play-notes-btn").get_attribute("class") or "").split()
 
 
+def test_notes_cursor_stays_put_across_relay_echoes_on_play_page(play_phone: Any) -> None:
+    """Editing in the middle of the notes sheet keeps the caret in place across same-text relay
+    echoes, stale in-flight echoes while continuing to type, reconnect syncs, and leading newlines,
+    and adjusts the caret smoothly if another device edits the note while focused."""
+    card = play_phone.locator("#play-main .notes-card")
+    card.tap()
+    textarea = play_phone.locator("#play-notes-input")
+    assert textarea.is_visible()
+
+    # Simulate an online room's debounced sync cycle on the open notes editor.
+    result = play_phone.evaluate("""() => {
+      const app = window.__play;
+      const ta = document.getElementById("play-notes-input");
+      app.practice = false;
+      app.room = "cursorRoom000001";
+      app.online = {
+        side: "US",
+        status: "online",
+        sent: [],
+        sendNote(text) { this.sent.push(text); },
+        hasPendingNote() { return false; },
+      };
+
+      // 1. Place cursor in the middle, edit locally, and receive matching relay echo (previously
+      //    assigned `input.value = this.noteText` unconditionally, jumping caret to the end).
+      ta.focus();
+      ta.value = "Line 1 edit\\nLine 2\\nLine 3";
+      ta.setSelectionRange(11, 11);
+      app.editNoteLocally(ta.value);
+      app.onRemoteNote({ text: "Line 1 edit\\nLine 2\\nLine 3", updatedAt: 100 }, false);
+      const afterMatchingEcho = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+        dirty: app.noteDirty,
+      };
+
+      // 2. Continue typing while an older flushed save ("T1") echoes back: must NOT revert text
+      //    or jump the cursor, and must keep noteDirty=true until "T2" echoes.
+      ta.value = "Line 1 edit!\\nLine 2\\nLine 3";
+      ta.setSelectionRange(12, 12);
+      app.editNoteLocally(ta.value);
+      app.onRemoteNote({ text: "Line 1 edit\\nLine 2\\nLine 3", updatedAt: 101 }, false);
+      const afterStaleEcho = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+        dirty: app.noteDirty,
+      };
+
+      // Matching echo for "T2" clears dirty without moving cursor.
+      app.onRemoteNote({ text: "Line 1 edit!\\nLine 2\\nLine 3", updatedAt: 102 }, false);
+      const afterNewAck = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+        dirty: app.noteDirty,
+      };
+
+      // 3. Reconnect sync with unchanged text must not jump cursor.
+      app.onRemoteNote({ text: "Line 1 edit!\\nLine 2\\nLine 3", updatedAt: 102 }, true);
+      const afterSync = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+      };
+
+      // 4. Genuine edit from another device appended at the end while clean and focused keeps caret
+      //    anchored at offset 12 instead of jumping to the end.
+      app.onRemoteNote({ text: "Line 1 edit!\\nLine 2\\nLine 3\\nFrom desktop", updatedAt: 103 }, false);
+      const afterRemoteAppend = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+      };
+
+      // 5. Genuine edit from another device prepended before the caret shifts caret forward cleanly.
+      app.onRemoteNote({ text: "PRE: Line 1 edit!\\nLine 2\\nLine 3\\nFrom desktop", updatedAt: 104 }, false);
+      const afterRemotePrepend = {
+        value: ta.value,
+        start: ta.selectionStart,
+        end: ta.selectionEnd,
+      };
+
+      // 6. Leading newline survives close and reopen.
+      ta.value = "\\nLeading blank line";
+      app.editNoteLocally(ta.value);
+      app.onRemoteNote({ text: "\\nLeading blank line", updatedAt: 105 }, false);
+      app.closeSheet();
+      app.openNotesSheet();
+      const reopenedValue = document.getElementById("play-notes-input")?.value;
+      app.closeSheet();
+      return {
+        afterMatchingEcho, afterStaleEcho, afterNewAck,
+        afterSync, afterRemoteAppend, afterRemotePrepend, reopenedValue,
+      };
+    }""")
+
+    assert result["afterMatchingEcho"] == {
+        "value": "Line 1 edit\nLine 2\nLine 3",
+        "start": 11,
+        "end": 11,
+        "dirty": False,
+    }
+    assert result["afterStaleEcho"] == {
+        "value": "Line 1 edit!\nLine 2\nLine 3",
+        "start": 12,
+        "end": 12,
+        "dirty": True,
+    }
+    assert result["afterNewAck"] == {
+        "value": "Line 1 edit!\nLine 2\nLine 3",
+        "start": 12,
+        "end": 12,
+        "dirty": False,
+    }
+    assert result["afterSync"] == {
+        "value": "Line 1 edit!\nLine 2\nLine 3",
+        "start": 12,
+        "end": 12,
+    }
+    assert result["afterRemoteAppend"] == {
+        "value": "Line 1 edit!\nLine 2\nLine 3\nFrom desktop",
+        "start": 12,
+        "end": 12,
+    }
+    assert result["afterRemotePrepend"] == {
+        "value": "PRE: Line 1 edit!\nLine 2\nLine 3\nFrom desktop",
+        "start": 17,
+        "end": 17,
+    }
+    assert result["reopenedValue"] == "\nLeading blank line"
+
+
 def test_battlegrounds_are_larger_and_bg_badge_is_optional_on_play_page(play_phone: Any) -> None:
     """Battlegrounds are physically larger purple starred cards on play.html's region maps (with
     zero card overlaps across all six regions), and explicit BG badges are off by default until

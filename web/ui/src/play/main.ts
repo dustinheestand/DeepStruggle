@@ -31,7 +31,7 @@ import {
   subscribeSeat, testDiscordWebhook, testPushSeat, unsubscribeSeat, webSocketConnect,
 } from "../game/online";
 import { MAX_PLAYER_NOTE, ReviewMeta, RoomSnapshot, Seat, SeatNote, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
-import { loadLocalNote, practiceNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "../game/notes";
+import { loadLocalNote, practiceNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote, syncTextareaValue } from "../game/notes";
 import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "../ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
@@ -249,6 +249,7 @@ class PlayApp {
   private gameOverRange: { from: number; to: number } | null = null;
   private gameOverDismissedMemo = false;
   /** Private per-seat scratchpad notes for the active game (synced via the relay online). */
+  private noteKey: string | null = null;
   private noteText = "";
   private noteDirty = false;
   private noteSendTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1586,6 +1587,8 @@ class PlayApp {
   private loadCachedNote(sideOverride?: Seat) {
     const key = this.noteStorageKey(sideOverride);
     const saved = key ? loadLocalNote(key) : null;
+    if (key && key === this.noteKey && this.noteDirty && !saved) return;
+    this.noteKey = key;
     this.noteText = saved?.text ?? "";
     this.noteDirty = !!saved?.dirty;
   }
@@ -1599,17 +1602,29 @@ class PlayApp {
   private onRemoteNote(remote: SeatNote | null, fromSync: boolean) {
     const key = this.noteStorageKey();
     if (!key) return;
-    const prev = this.noteText;
-    const r = reconcileRemoteNote(key, remote, fromSync);
+    this.noteKey = key;
+    const r = reconcileRemoteNote(key, remote, fromSync, { text: this.noteText, dirty: this.noteDirty });
     this.noteText = r.text;
     this.noteDirty = r.dirty;
-    if (r.pushToRelay) this.online?.sendNote(r.text);
+    if (!this.noteDirty && this.noteSendTimer) {
+      clearTimeout(this.noteSendTimer);
+      this.noteSendTimer = null;
+    }
+    if (r.pushToRelay) {
+      if (this.noteSendTimer) {
+        clearTimeout(this.noteSendTimer);
+        this.noteSendTimer = null;
+      }
+      this.online?.sendNote(r.text);
+    } else if (this.noteDirty && !fromSync && !this.noteSendTimer && !this.online?.hasPendingNote()) {
+      this.online?.sendNote(this.noteText);
+    }
     this.renderTabs();
     this.refreshNotesCardInPlace();
     if (this.noteEditing) {
       const input = document.getElementById("play-notes-input") as HTMLTextAreaElement | null;
-      if (input && !this.noteDirty && (document.activeElement !== input || input.value === prev)) {
-        input.value = this.noteText;
+      if (input && !this.noteDirty) {
+        syncTextareaValue(input, this.noteText);
       }
       this.refreshNotesSheetMeta();
     }
@@ -1686,7 +1701,7 @@ class PlayApp {
       <h2>📝 ${escapeHtml(t("app:notes.sheetTitle"))}</h2>
       <p class="play-dim notes-privacy">${escapeHtml(privacy)}</p>
       <textarea id="play-notes-input" class="notes-textarea" rows="6" maxlength="${MAX_PLAYER_NOTE}"
-        placeholder="${escapeHtml(t("app:notes.placeholder"))}">${escapeHtml(this.noteText)}</textarea>
+        placeholder="${escapeHtml(t("app:notes.placeholder"))}"></textarea>
       <div class="notes-sheet-foot">
         <span id="play-notes-status" class="play-dim notes-status">${escapeHtml(this.noteSyncStatusText())}</span>
         <div class="notes-sheet-actions">
@@ -1697,7 +1712,9 @@ class PlayApp {
     </div>`, "form");
     const input = document.getElementById("play-notes-input") as HTMLTextAreaElement | null;
     if (input) {
+      input.value = this.noteText;
       input.addEventListener("input", () => this.editNoteLocally(input.value));
+      input.addEventListener("blur", () => this.flushNoteToRelay());
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
     }

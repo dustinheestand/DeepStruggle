@@ -12,7 +12,7 @@ import { WasmEngine } from "../../../web/ui/src/engine/wasm_engine";
 import { GameSession } from "../../../web/ui/src/game/session";
 import { Connect, LinkHandlers, LiveMovesEvent, OnlineGame, reconcile } from "../../../web/ui/src/game/online";
 import { NextToMove, MAX_PLAYER_NOTE, Seat, SeatNote, ServerMessage, WireStep, otherSeat, sameSteps } from "../../../web/ui/src/game/online_protocol";
-import { loadLocalNote, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "../../../web/ui/src/game/notes";
+import { adjustCursorPosition, loadLocalNote, reconcileRemoteNote, roomNoteKey, saveLocalNote } from "../../../web/ui/src/game/notes";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
   validateSimultaneousHeadline, viewForSimultaneousHeadline,
@@ -682,11 +682,85 @@ const memStore = new Map<string, string>();
 const rk = roomNoteKey("r".repeat(16), "US");
 saveLocalNote(rk, "Offline draft", true, 500);
 const recDirty = reconcileRemoteNote(rk, { text: "Older server text", updatedAt: 400 }, true);
+const recStaleLive = reconcileRemoteNote(rk, { text: "Older server text", updatedAt: 450 }, false);
 const recAck = reconcileRemoteNote(rk, { text: "Offline draft", updatedAt: 600 }, false);
 const recClear = reconcileRemoteNote(rk, { text: "", updatedAt: 700 }, true);
+// In-memory dirty edit survives stale live echo even when localStorage has no entry.
+const rkMem = roomNoteKey("m".repeat(16), "US");
+const recMemStale = reconcileRemoteNote(rkMem, { text: "T1", updatedAt: 100 }, false, { text: "T2", dirty: true });
+const recMemAck = reconcileRemoteNote(rkMem, { text: "T2", updatedAt: 200 }, false, { text: "T2", dirty: true });
+// Clean tab receiving a remote echo does not clobber another same-browser tab's dirty localStorage draft.
+const rkTab = roomNoteKey("t".repeat(16), "US");
+saveLocalNote(rkTab, "Other tab typing", true, 800);
+const recOtherTab = reconcileRemoteNote(rkTab, { text: "Earlier echo", updatedAt: 750 }, false, { text: "Old", dirty: false });
 const noteReconcileOk = recDirty.text === "Offline draft" && recDirty.pushToRelay && recDirty.dirty
+  && recStaleLive.text === "Offline draft" && !recStaleLive.pushToRelay && recStaleLive.dirty
   && recAck.text === "Offline draft" && !recAck.dirty && loadLocalNote(rk)?.dirty === false
-  && recClear.text === "" && !recClear.pushToRelay && !recClear.dirty;
+  && recClear.text === "" && !recClear.pushToRelay && !recClear.dirty
+  && recMemStale.text === "T2" && !recMemStale.pushToRelay && recMemStale.dirty
+  && recMemAck.text === "T2" && !recMemAck.dirty
+  && recOtherTab.text === "Earlier echo" && !recOtherTab.dirty && loadLocalNote(rkTab)?.dirty === true
+  && loadLocalNote(rkTab)?.text === "Other tab typing";
+
+// Rapid A -> B -> A in-flight sends: FIFO tracking suppresses intermediate stale echoes;
+// duplicate sendNote while already latest in-flight and sync-time noteChanged push do not double-send.
+let fifoHandler: LinkHandlers | null = null;
+const fifoSent: string[] = [];
+const fifoEvents: Array<string | null> = [];
+let fifoPushOnSync = false;
+const fifoGame = new OnlineGame(
+  (h) => {
+    fifoHandler = h;
+    return {
+      send(m) { if (m.t === "note") fifoSent.push(m.text); },
+      close() {},
+    };
+  },
+  {
+    steps: () => [],
+    start() {},
+    apply: () => null,
+    changed() {},
+    noteChanged(note, fromSync) {
+      fifoEvents.push(note?.text ?? null);
+      if (fromSync && fifoPushOnSync) fifoGame.sendNote("Offline dirty");
+    },
+  },
+);
+fifoGame.start();
+fifoHandler!.open();
+fifoHandler!.message({ t: "sync", seed: 1, engine: "eng", side: "US", steps: [], online: { US: true, USSR: false } });
+fifoEvents.length = 0;
+fifoGame.sendNote("A");
+fifoGame.sendNote("A"); // duplicate of latest in-flight: suppressed
+fifoGame.sendNote("B");
+fifoGame.sendNote("A");
+const fifoDedupOk = fifoSent.join(",") === "A,B,A" && fifoGame.hasPendingNote();
+fifoHandler!.message({ t: "note", note: { text: "A", updatedAt: 1 } });
+fifoHandler!.message({ t: "note", note: { text: "B", updatedAt: 2 } });
+const fifoSuppressedStale = fifoEvents.length === 0 && fifoGame.hasPendingNote();
+fifoHandler!.message({ t: "note", note: { text: "A", updatedAt: 3 } });
+const fifoSettledOk = fifoEvents.length === 1 && fifoEvents[0] === "A" && !fifoGame.hasPendingNote();
+// Reconnect sync where host.noteChanged pushes dirty note must only transmit once.
+fifoSent.length = 0;
+fifoGame.stop();
+fifoGame.sendNote("Offline dirty");
+fifoPushOnSync = true;
+fifoGame.start();
+fifoHandler!.open();
+fifoHandler!.message({
+  t: "sync", seed: 1, engine: "eng", side: "US", steps: [], online: { US: true, USSR: false },
+  note: { text: "Old server", updatedAt: 4 },
+});
+const fifoNoDoubleSendOnSync = fifoSent.length === 1 && fifoSent[0] === "Offline dirty";
+
+// Cursor adjustment preserves caret relative to unchanged prefix/suffix instead of jumping to end.
+const cursorAdjustOk = adjustCursorPosition("abc\ndef", "abc\ndef", 3) === 3
+  && adjustCursorPosition("abc\ndef", "abc\ndef\nghi", 3) === 3
+  && adjustCursorPosition("def", "abc\ndef", 1) === 5
+  && adjustCursorPosition("alpha beta gamma", "alpha XYZ gamma", 12) === 11
+  && adjustCursorPosition("alpha beta gamma", "alpha XYZ gamma", 8) === 8
+  && adjustCursorPosition("alpha beta", "", 5) === 0;
 
 // ---- last-move timestamp (`roomUpdated`, snapshot/sync `updated`, OnlineGame.updated) -------------
 const snapUpdatedOk =
@@ -776,6 +850,8 @@ Object.assign(checks, {
   notes_clear_propagates: noteClearPropagates,
   notes_clamp_and_rewind: badNoteRejected && rewindPreservesNote,
   notes_local_reconcile: noteReconcileOk,
+  notes_fifo_and_no_double_send: fifoDedupOk && fifoSuppressedStale && fifoSettledOk && fifoNoDoubleSendOnSync,
+  notes_cursor_adjust: cursorAdjustOk,
   updated_snapshot_and_sync: snapUpdatedOk && syncUpdatedOk,
   updated_online_lifecycle: tsAfterConnect && tsStableOnRevisit && tsSyncInit && tsAfterMove && tsAfterResign,
 });

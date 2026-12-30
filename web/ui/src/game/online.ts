@@ -105,6 +105,8 @@ export class OnlineGame {
   note: SeatNote | null = null;
   /** Locally edited note text waiting for relay ack (re-sent on reconnect if edited offline). */
   private pendingNote: string | null = null;
+  /** FIFO queue of note texts already transmitted on the current socket and awaiting their echo. */
+  private inFlightNotes: string[] = [];
   /** Pending simultaneous headline at the current step count, if either seat has committed. */
   headline: HeadlineStatus | null = null;
   /** Simultaneous headline committed locally (including while offline), waiting for relay ack. */
@@ -133,6 +135,7 @@ export class OnlineGame {
 
   stop(): void {
     this.stopped = true;
+    this.inFlightNotes = [];
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     const link = this.link;
     this.link = null;   // closed by us: no retry
@@ -193,11 +196,24 @@ export class OnlineGame {
   sendNote(text: string): void {
     const clean = text.slice(0, MAX_PLAYER_NOTE);
     this.pendingNote = clean;
+    if (
+      this.connected
+      && this.inFlightNotes.length > 0
+      && this.inFlightNotes[this.inFlightNotes.length - 1] === clean
+    ) {
+      return;
+    }
     this.pushNote();
+  }
+
+  /** Whether a local note save is still queued or awaiting its relay echo. */
+  hasPendingNote(): boolean {
+    return this.pendingNote !== null || this.inFlightNotes.length > 0;
   }
 
   private pushNote(): void {
     if (!this.connected || !this.link || this.pendingNote === null) return;
+    this.inFlightNotes.push(this.pendingNote);
     this.link.send({ t: "note", text: this.pendingNote });
   }
 
@@ -236,6 +252,7 @@ export class OnlineGame {
       closed: () => {
         if (!current()) return;
         this.connected = false;
+        this.inFlightNotes = [];
         this.link = null;
         if (this.status !== "desync") this.status = "offline";
         this.setPresence({ US: false, USSR: false });
@@ -311,11 +328,28 @@ export class OnlineGame {
     }
     if (m.t === "note") {
       this.note = m.note;
-      if (this.pendingNote !== null) {
+      if (this.inFlightNotes.length > 0) {
+        if (this.inFlightNotes[0] === m.note.text) {
+          this.inFlightNotes.shift();
+          if (this.inFlightNotes.length > 0) {
+            // Newer local note sends are still in flight: ignore the stale echo.
+            return;
+          }
+          if (this.pendingNote === m.note.text) {
+            this.pendingNote = null;
+          } else if (this.pendingNote !== null) {
+            return;
+          }
+        } else {
+          // Another device's note arrived ahead of our own in-flight send(s): ignore it until
+          // our latest send is echoed back.
+          return;
+        }
+      } else if (this.pendingNote !== null) {
         if (this.pendingNote === m.note.text) {
           this.pendingNote = null;
         } else {
-          // A newer local edit is still in flight: ignore the stale echo.
+          // A newer local edit is still pending: ignore the stale echo.
           return;
         }
       }
@@ -328,6 +362,7 @@ export class OnlineGame {
     }
     if (m.t === "sync") {
       this.connected = true;
+      this.inFlightNotes = [];
       this.status = "online";
       this.error = "";
       this.setPresence(m.online, m.seen);
@@ -335,6 +370,9 @@ export class OnlineGame {
       this.updated = m.updated ?? m.abandoned?.at ?? this.updated;
       this.reviews = m.reviews ?? null;
       this.note = m.note ?? null;
+      if (this.pendingNote !== null && this.note?.text === this.pendingNote) {
+        this.pendingNote = null;
+      }
       if (!this.visible) this.link?.send({ t: "visible", visible: false });
       if (this.seed !== m.seed || this.side !== m.side) {
         this.seed = m.seed;
@@ -370,7 +408,7 @@ export class OnlineGame {
       this.host.changed();
       this.push();
       this.pushHeadline();
-      this.pushNote();
+      if (this.inFlightNotes.length === 0) this.pushNote();
       return;
     }
     // Moves: the other side's, or this page's own coming back.
