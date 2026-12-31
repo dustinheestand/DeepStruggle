@@ -31,6 +31,7 @@ web/ui/
 │   │                           # log_view.ts (the log grouped into plays),
 │   │                           # names.ts (flat action names), position.ts (link tokens),
 │   │                           # branches.ts (what an event's branch choice means: HUD and log),
+│   │                           # cmc.ts (Cuban Missile Crisis payoff state, coup warnings, confirmations),
 │   │                           # view.ts (the US / USSR player views: what the other side hides),
 │   │                           # last_turn.ts (what the other side's latest turn did to the map),
 │   │                           # rolls.ts (the latest action round's dice, from the steps),
@@ -258,6 +259,10 @@ web/ui/
      Revolution with US Influence in one of its eight countries. The session sets
      `legal_actions.can_confirm_done` from the flat mask, and the panel then offers "✓ Done — no
      eligible target left" (`tests/web/test_e2e_muslim_revolution.py`).
+   - **Cuban Missile Crisis prompts and coup warnings (`game/cmc.ts`, `action_hud.ts`, `play/main.ts`, `main.ts`)**:
+     - On a `POINT_NODE` payoff decision (`resolving_card === 40`), the badge reads *CUBAN MISSILE CRISIS* and a `.cmc-alert` banner distinguishes the optional start-of-round cancel offer (`allow_early_stop`: primary *Keep Cuban Missile Crisis active — play Action Round* button first, followed by danger-styled *Cancel CMC: remove 2 … Influence from …* buttons showing exact `from → to` and a `loses control` badge when applicable; region cards in `play.html` tag eligible countries `-2 CMC`) from the mandatory coup-triggered West Germany / Turkey choice (`!allow_early_stop`: *Remove 2 US Influence from … & roll coup*).
+     - Whenever `CMC_ACTIVE_US` or `CMC_ACTIVE_USSR` stands against the deciding side, the Coup buttons in `SELECT_PLAY_MODE` and `SELECT_OP_MODE` carry an inline `.cmc-inline-warn` callout and coup-target `POINT_NODE` screens (regular Ops, Junta, Tear Down this Wall, Che, Ortega) show a top `.cmc-alert` banner stating whether couping will automatically remove 2 influence from the single eligible country (with `from → to` and `losing control`), require choosing between West Germany or Turkey, or immediately lose the game.
+     - Online (`play.html` and workbench `index.html`), clicking a coup target or mandatory payoff country that auto-cancels CMC, pays off a coup-triggered CMC choice, or triggers a CMC suicide loss pops a dedicated `window.confirm` spelling out the exact influence removal or immediate loss before committing.
    - `tests/web/test_e2e_card_choices.py` plays all of these from the US hand.
 5. **Deluxe Space Race Track & Modal Inspector (`tracks_view.ts`)**:
    - Renders the 9-step ladder (0..8) in the top status bar with US and USSR marker tokens and turn attempt counters (`Attempts: used/max`).

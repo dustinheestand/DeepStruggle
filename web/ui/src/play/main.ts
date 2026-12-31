@@ -24,6 +24,7 @@ import { WasmEngine } from "../engine/wasm_engine";
 import { GameSession } from "../game/session";
 import { GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
+import { cmcActionConsequence, cmcConfirmText, cmcPayoffDecision } from "../game/cmc";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
@@ -1066,6 +1067,7 @@ class PlayApp {
     const how = { source: "human" as const, analysis: false };
     const side = this.viewSide;
     const before = redactState(this.full, side).card_locations;
+    const cmcConseq = cmcActionConsequence(this.full, a);
     const why = this.session.apply(a, 0, how);
     if (why) {
       this.toast(why);
@@ -1079,10 +1081,15 @@ class PlayApp {
     };
     let outcome = chance();
     if (this.online) {
-      if (outcome.random) {
+      if (outcome.random || cmcConseq) {
         this.session.undo(false);   // nothing of it was drawn
-        const what = outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards");
-        if (!window.confirm(t("app:play.confirmReveal", { what, step: this.stepWords(a) }))) {
+        const prompt = cmcConseq
+          ? cmcConfirmText(cmcConseq)
+          : t("app:play.confirmReveal", {
+              what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
+              step: this.stepWords(a),
+            });
+        if (!window.confirm(prompt)) {
           this.update(false);
           return;
         }
@@ -1091,7 +1098,7 @@ class PlayApp {
           this.toast(again);
           return;
         }
-        this.committed = this.session.steps.length;
+        if (outcome.random) this.committed = this.session.steps.length;
         outcome = chance();
       }
     }
@@ -1984,7 +1991,9 @@ class PlayApp {
     const targets = this.targets();
     const L = this.engine.layout;
     const mode = s.decision_context.op_mode;
-    const verb = mode === L.op_modes.COUP ? t("app:play.coup") : mode === L.op_modes.REALIGN ? t("app:play.realign")
+    const verb = cmcPayoffDecision(s) ? t("app:play.cmcCancelShort")
+      : mode === L.op_modes.COUP ? t("app:play.coup")
+      : mode === L.op_modes.REALIGN ? t("app:play.realign")
       : s.decision_context.resolving_card ? t("app:play.choose") : "+1";
     const changed = new Map((s.last_turn?.countries || []).map(x => [x.id, x]));
     const byId = countriesById(s);

@@ -12,6 +12,7 @@ import { MapView } from "./map_view";
 import { TracksView } from "./tracks_view";
 import { CardsView } from "./cards_view";
 import { ActionHud } from "./action_hud";
+import { cmcActionConsequence, cmcConfirmText } from "./game/cmc";
 import { ReplayControls, ReplayStep } from "./replay_controls";
 import { DebugPanel } from "./debug_panel";
 import { decorateChoices, policyChipHtml, renderTracePanel, renderValueRibbon } from "./trace_view";
@@ -1492,6 +1493,10 @@ export class TSApp {
       this.renderState();
       this.renderOnlineBar();
       return;
+    }
+    if (this.online && this.state) {
+      const cmcConseq = cmcActionConsequence(this.state, action);
+      if (cmcConseq && !window.confirm(cmcConfirmText(cmcConseq))) return;
     }
     this.noteSettings();
     // Online, the engine always rolls: the dice come from the room's seed on both pages.

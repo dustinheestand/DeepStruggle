@@ -1247,3 +1247,177 @@ def test_asterisk_events_show_prominent_asterisks_in_hand_and_choices(play_phone
     assert play_phone.locator("#decision-body .card-choice[data-primary='7'] .card-star").count() == 0
 
 
+def test_cuban_missile_crisis_prompts_coup_warnings_and_online_confirm(play_phone: Any) -> None:
+    """Cuban Missile Crisis payoff prompts, coup warnings, and online confirmation dialogs spell out
+    optional vs mandatory cancellation, auto-removal (with influence drop / control loss), and suicide loss."""
+    west_germany, turkey, ethiopia, cuba = 7, 12, 54, 71
+    duck_and_cover, cmc_card = 4, 40
+
+    def cmc_state(*, wg_us: int, wg_ussr: int, tk_us: int, pre_round_prompt: bool) -> ts.GameState:
+        s = _us_action_round(7)
+        us_hand = ts.hand_of(ts.Player.US)
+        s.set_card_location(duck_and_cover, us_hand)
+        save = s.to_save_dict()
+        save["defcon"] = 2
+        save["persistent_effects"] = ts.EffectBits.CMC_ACTIVE_USSR
+        save["us_influence"][west_germany] = wg_us
+        save["ussr_influence"][west_germany] = wg_ussr
+        save["us_influence"][turkey] = tk_us
+        save["ussr_influence"][turkey] = 0
+        save["us_influence"][ethiopia] = 0
+        save["ussr_influence"][ethiopia] = 2
+        if pre_round_prompt:
+            ctx = save["ctx_stack"][0]
+            ctx["decision_player"] = int(ts.Player.US)
+            ctx["decision_type"] = int(ts.DecisionType.POINT_NODE)
+            ctx["resolving_card"] = cmc_card
+            ctx["remaining_steps"] = 1
+            ctx["allow_early_stop"] = 1
+        return ts.state_from_save_dict(save)
+
+    # 1. Optional pre-round CMC prompt with only West Germany eligible (5/1 -> 3/1, loses control).
+    _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=1, pre_round_prompt=True))
+    assert play_phone.locator("#decision-type-badge").inner_text() == "CUBAN MISSILE CRISIS"
+    prompt_text = play_phone.locator("#decision-body .cmc-alert").inner_text()
+    assert "Optional Cancel" in prompt_text and "Cuban Missile Crisis" in prompt_text, prompt_text
+
+    # Primary "Keep active" button comes before the danger "Cancel CMC" payoff button.
+    buttons = play_phone.locator("#decision-body .btn-hud-action")
+    assert buttons.count() == 2
+    assert "Keep Cuban Missile Crisis active" in buttons.nth(0).inner_text()
+    pay_text = buttons.nth(1).inner_text()
+    assert "Cancel CMC: remove 2 US Influence from West Germany" in pay_text, pay_text
+    assert "US: 5 → 3" in pay_text and "LOSES CONTROL" in pay_text.upper(), pay_text
+
+    # Region map & grid views tag West Germany with "-2 CMC" rather than generic "Choose".
+    play_phone.tap(".tile[data-region='Europe']")
+    wg_map_title = play_phone.locator(f".mcard[data-target='{west_germany}']").get_attribute("title") or ""
+    assert wg_map_title.startswith("-2 CMC:"), wg_map_title
+    play_phone.tap("button[data-region-view='grid']")
+    wg_verb = play_phone.locator(f".ccard[data-target='{west_germany}'] .ccard-act").inner_text()
+    assert wg_verb == "-2 CMC", wg_verb
+
+    def play_card(cid: int) -> None:
+        play_phone.wait_for_selector(f"#play-decision-cards .card[data-card='{cid}']")
+        play_phone.tap(f"#play-decision-cards .card[data-card='{cid}']")
+        play_phone.wait_for_selector(f"#play-sheet [data-play='{cid}']")
+        play_phone.tap(f"#play-sheet [data-play='{cid}']")
+
+    # 2. Keep CMC active -> select Duck and Cover -> Coup button & coup target screen warn of auto-removal.
+    play_phone.click("#decision-body .btn-cmc-keep")
+    play_card(duck_and_cover)
+    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+    coup_btn_text = play_phone.locator("#decision-body button[data-primary='3']").inner_text()
+    assert "automatically remove 2 US Influence from West Germany (5 → 3, losing control)" in coup_btn_text, coup_btn_text
+
+    play_phone.click("#decision-body button[data-primary='3']")  # OPS_COUP
+    play_phone.wait_for_selector("#decision-body .cmc-alert-warn")
+    coup_banner = play_phone.locator("#decision-body .cmc-alert-warn").inner_text()
+    assert "automatically remove 2 US Influence from West Germany (5 → 3, losing control)" in coup_banner, coup_banner
+
+    # Online mode: clicking Ethiopia asks for confirmation naming West Germany auto-removal; dismissing keeps WG=5.
+    seen_dialogs: List[str] = []
+
+    def _dismiss(dialog: Any) -> None:
+        seen_dialogs.append(dialog.message)
+        dialog.dismiss()
+
+    play_phone.on("dialog", _dismiss)
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.practice = false;
+      app.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: null, headline: null, push() {},
+      };
+      app.update(false);
+    }""")
+    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+    assert len(seen_dialogs) == 1, seen_dialogs
+    assert "AUTOMATICALLY REMOVE 2 US Influence from West Germany (5 → 3, losing control)" in seen_dialogs[0], seen_dialogs[0]
+    assert "Ethiopia" in seen_dialogs[0], seen_dialogs[0]
+    wg_after_dismiss = play_phone.evaluate("() => window.__play.full.countries['West Germany'].us_influence")
+    assert wg_after_dismiss == 5
+
+    # 3. Both West Germany (5/1) and Turkey (2/0) eligible -> coup warns of choice, then opens mandatory CMC prompt.
+    play_phone.evaluate("() => { window.__play.practice = true; window.__play.online = null; }")
+    _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=2, pre_round_prompt=False))
+    play_card(duck_and_cover)
+    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+    assert "West Germany or Turkey" in play_phone.locator("#decision-body button[data-primary='3']").inner_text()
+    play_phone.click("#decision-body button[data-primary='3']")
+    play_phone.wait_for_selector("#decision-body .cmc-alert-warn")
+    assert "West Germany or Turkey" in play_phone.locator("#decision-body .cmc-alert-warn").inner_text()
+    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+    play_phone.wait_for_selector("#decision-body .cmc-alert-danger")
+    assert play_phone.locator("#decision-body .btn-cmc-keep").count() == 0
+    assert "Cancel Required to Coup" in play_phone.locator("#decision-body .cmc-alert-danger").inner_text()
+    wg_pay = play_phone.locator(f"#decision-body .btn-cmc-payoff[data-primary='{west_germany}']").inner_text()
+    tk_pay = play_phone.locator(f"#decision-body .btn-cmc-payoff[data-primary='{turkey}']").inner_text()
+    assert "Remove 2 US Influence from West Germany & roll coup" in wg_pay and "US: 5 → 3" in wg_pay, wg_pay
+    assert "Remove 2 US Influence from Turkey & roll coup" in tk_pay and "US: 2 → 0" in tk_pay, tk_pay
+
+    # Online confirm on mandatory payoff describes removing 2 from West Germany, not "Coup: West Germany".
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.practice = false;
+      app.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: null, headline: null, push() {},
+      };
+      app.update(false);
+    }""")
+    play_phone.click(f"#decision-body .btn-cmc-payoff[data-primary='{west_germany}']")
+    assert len(seen_dialogs) == 2, seen_dialogs
+    assert "remove 2 US Influence from West Germany (5 → 3, losing control)" in seen_dialogs[1], seen_dialogs[1]
+    assert "Coup: West Germany" not in seen_dialogs[1], seen_dialogs[1]
+
+    # 4. Cannot pay off CMC (WG 1/1, Turkey 1/0) -> Coup button, target banner, and online confirm warn instant loss.
+    play_phone.evaluate("() => { window.__play.practice = true; window.__play.online = null; }")
+    _load(play_phone, cmc_state(wg_us=1, wg_ussr=1, tk_us=1, pre_round_prompt=False))
+    play_card(duck_and_cover)
+    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+    assert "IMMEDIATELY LOSES THE GAME" in play_phone.locator("#decision-body button[data-primary='3']").inner_text()
+    play_phone.click("#decision-body button[data-primary='3']")
+    play_phone.wait_for_selector("#decision-body .cmc-alert-danger")
+    assert "IMMEDIATELY LOSE THE GAME" in play_phone.locator("#decision-body .cmc-alert-danger").inner_text()
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.practice = false;
+      app.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: null, headline: null, push() {},
+      };
+      app.update(false);
+    }""")
+    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+    assert len(seen_dialogs) == 3, seen_dialogs
+    assert "IMMEDIATELY LOSE THE GAME" in seen_dialogs[2], seen_dialogs[2]
+    assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+
+    # 5. USSR under CMC_ACTIVE_US with Cuba 3/0 -> optional pre-round prompt names Cuba 3 -> 1 (loses control).
+    play_phone.remove_listener("dialog", _dismiss)
+    play_phone.evaluate("() => { window.__play.practice = true; window.__play.online = null; }")
+    s_ussr = _us_action_round(7)
+    save_u = s_ussr.to_save_dict()
+    save_u["defcon"] = 2
+    save_u["phasing_player"] = int(ts.Player.USSR)
+    save_u["persistent_effects"] = ts.EffectBits.CMC_ACTIVE_US
+    save_u["us_influence"][cuba] = 0
+    save_u["ussr_influence"][cuba] = 3
+    ctx_u = save_u["ctx_stack"][0]
+    ctx_u["decision_player"] = int(ts.Player.USSR)
+    ctx_u["decision_type"] = int(ts.DecisionType.POINT_NODE)
+    ctx_u["resolving_card"] = cmc_card
+    ctx_u["remaining_steps"] = 1
+    ctx_u["allow_early_stop"] = 1
+    _load(play_phone, ts.state_from_save_dict(save_u))
+    cuba_pay = play_phone.locator(f"#decision-body .btn-cmc-payoff[data-primary='{cuba}']").inner_text()
+    assert "Cancel CMC: remove 2 USSR Influence from Cuba" in cuba_pay, cuba_pay
+    assert "USSR: 3 → 1" in cuba_pay and "LOSES CONTROL" in cuba_pay.upper(), cuba_pay
+
+
+

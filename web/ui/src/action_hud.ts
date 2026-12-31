@@ -1,6 +1,7 @@
 import { GameState, MicroAction } from "./types";
 import { CARDS_METADATA } from "./metadata";
 import { branchMeta } from "./game/branches";
+import { cmcPayoffDecision, cmcPayoffOption, cmcStatus, CmcStatus, isCoupTargetDecision } from "./game/cmc";
 import { ActionLayout, engineLayout, namesByValue } from "./engine/layout";
 import { escapeHtml, num } from "./html";
 import { cardSpan } from "./game/log";
@@ -132,6 +133,53 @@ function revealBanner(side: "US" | "USSR", card: number): string {
   return `<div class="headline-reveal-box" style="background: rgba(148,163,184,0.12); border: 1px solid rgba(148,163,184,0.4); padding: 6px 10px; border-radius: 4px; margin-bottom: 8px; font-size: 13px;">${t("hud:prompt.headlineRevealed", { side: sideName(side), card: name })}</div>`;
 }
 
+/** Inline warning placed inside a Coup mode button whenever Cuban Missile Crisis stands against the decider. */
+function cmcCoupModeWarnHtml(cmc: CmcStatus): string {
+  const side = escapeHtml(sideName(cmc.side));
+  if (cmc.coupOutcome === "auto") {
+    const p = cmc.payers[0];
+    const country = escapeHtml(countryName(p.id, p.name));
+    const text = t(p.losesControl ? "hud:cmc.modeAutoLosesControl" : "hud:cmc.modeAuto", {
+      side, country, from: p.current, to: p.after,
+    });
+    return `<div class="cmc-inline-warn">${text}</div>`;
+  }
+  if (cmc.coupOutcome === "choose") {
+    const [a, b] = cmc.payers;
+    const text = t("hud:cmc.modeChoose", {
+      side,
+      first: escapeHtml(countryName(a.id, a.name)),
+      second: escapeHtml(countryName(b.id, b.name)),
+    });
+    return `<div class="cmc-inline-warn">${text}</div>`;
+  }
+  return `<div class="cmc-inline-warn cmc-inline-danger">${t("hud:cmc.modeLose")}</div>`;
+}
+
+/** Top banner on a coup-target decision whenever Cuban Missile Crisis stands against the decider. */
+function cmcCoupBannerHtml(cmc: CmcStatus): string {
+  const side = escapeHtml(sideName(cmc.side));
+  if (cmc.coupOutcome === "auto") {
+    const p = cmc.payers[0];
+    const country = escapeHtml(countryName(p.id, p.name));
+    const text = t(p.losesControl ? "hud:cmc.coupBannerAutoLosesControl" : "hud:cmc.coupBannerAuto", {
+      side, country, from: p.current, to: p.after,
+    });
+    return `<div class="cmc-alert cmc-alert-warn">${text}</div>`;
+  }
+  if (cmc.coupOutcome === "choose") {
+    const [a, b] = cmc.payers;
+    const text = t("hud:cmc.coupBannerChoose", {
+      side,
+      first: escapeHtml(countryName(a.id, a.name)),
+      second: escapeHtml(countryName(b.id, b.name)),
+    });
+    return `<div class="cmc-alert cmc-alert-warn">${text}</div>`;
+  }
+  const where = escapeHtml(t(cmc.side === "US" ? "hud:cmc.whereUs" : "hud:cmc.whereUssr"));
+  return `<div class="cmc-alert cmc-alert-danger">${t("hud:cmc.coupBannerLose", { side, where })}</div>`;
+}
+
 export class ActionHud {
   private container: HTMLElement;
   private onAction: (action: MicroAction) => void;
@@ -173,8 +221,10 @@ export class ActionHud {
     const phaseName = String(state.current_phase_name || state.phase_name || "ACTION");
     const card = (name: string) => L.card_ids[name] ?? -1;
 
+    const cmcPayoff = state.view_hidden_decision ? null : cmcPayoffDecision(state);
+
     if (badgeEl) {
-      badgeEl.textContent = enumLabel("decision", dTypeName);
+      badgeEl.textContent = cmcPayoff ? t("hud:cmc.badge") : enumLabel("decision", dTypeName);
       badgeEl.className = `badge badge-${playerRaw.toLowerCase().replace(/[^a-z]/g, "")}`;
     }
 
@@ -244,18 +294,22 @@ export class ActionHud {
       const opsValue = num(ctx.pending_ops_value);
       const ops = opsValue > 0 ? t("hud:mode.ops", { ops: opsValue }) : t("hud:mode.cardsOps");
       const modeNames = namesByValue(L.resolutions);
+      const cmc = cmcStatus(state, playerRaw);
       validIds.forEach(m => {
         // Loud, not bland: a mode the engine has and this table has not means the Resolution enum
         // grew. The engine's own name for it is still shown.
-        const cfg = modeLabel(modeNames[m] ?? "", ops) ?? {
-          title: t("hud:mode.unlabelled.title", { mode: m, name: escapeHtml(modeNames[m] ?? "unknown") }),
+        const modeName = modeNames[m] ?? "";
+        const cfg = modeLabel(modeName, ops) ?? {
+          title: t("hud:mode.unlabelled.title", { mode: m, name: escapeHtml(modeName || "unknown") }),
           desc: t("hud:mode.unlabelled.desc"),
           class: "btn-warning",
         };
+        const cmcWarn = modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml(cmc) : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${cfg.title}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
+            ${cmcWarn}
           </button>
         `;
       });
@@ -297,32 +351,98 @@ export class ActionHud {
     } else if (dType === DT.SELECT_OP_MODE) {
       promptText = t("hud:prompt.opMode", { player, ops: num(ctx.pending_ops_value) });
       const opNames = namesByValue(L.op_modes);
+      const cmc = cmcStatus(state, playerRaw);
       validIds.forEach(m => {
-        const cfg = opModeLabel(opNames[m] ?? "") ?? { text: t("hud:opMode.unknown", { mode: m }), desc: "", class: "btn-secondary" };
+        const opName = opNames[m] ?? "";
+        const cfg = opModeLabel(opName) ?? { text: t("hud:opMode.unknown", { mode: m }), desc: "", class: "btn-secondary" };
+        const cmcWarn = opName === "COUP" && cmc ? cmcCoupModeWarnHtml(cmc) : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold;">${cfg.text}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
+            ${cmcWarn}
           </button>
         `;
       });
+    } else if (dType === DT.POINT_NODE && cmcPayoff) {
+      const mandatory = cmcPayoff.mandatory;
+      const sideLabel = escapeHtml(sideName(cmcPayoff.side));
+      promptText = `
+        <div class="cmc-alert ${mandatory ? "cmc-alert-danger" : "cmc-alert-warn"}">
+          <div class="cmc-alert-title">${mandatory ? t("hud:cmc.mandatoryTitle") : t("hud:cmc.optionalTitle")}</div>
+          <div>${t(mandatory ? "hud:cmc.mandatoryPrompt" : "hud:cmc.optionalPrompt", { player })}</div>
+        </div>
+      `;
+      // Answering a coup-triggered payoff rolls the staged coup die immediately; an optional
+      // pre-round cancellation never rolls a die.
+      showDieSelector = mandatory;
+
+      if (!mandatory && allowEarlyStop) {
+        buttonsHtml += `
+          <button class="btn btn-primary btn-block btn-hud-action btn-choice-card btn-cmc-keep" data-flags="128" data-primary="0" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
+            <div style="font-weight: bold; font-size: 13px;">${t("hud:cmc.keepActiveTitle")}</div>
+            <div style="font-size: 11px; opacity: 0.9; margin-top: 2px;">${t("hud:cmc.keepActiveDesc")}</div>
+          </button>
+        `;
+      }
+
+      const byId = new Map(Object.values(state.countries || {}).map(c => [num(c.id), c]));
+      let payHtml = "";
+      validIds.filter(id => id < 84).forEach(cid => {
+        const opt = cmcPayoffOption(state, cmcPayoff.side, cid);
+        const country = byId.get(cid);
+        const cName = escapeHtml(opt ? countryName(opt.id, opt.name)
+          : country?.name ? countryName(cid, country.name) : t("hud:countryNumber", { id: cid }));
+        const cStab = opt ? opt.stability : num(country?.stability ?? 0);
+        const isBg = opt ? opt.battleground : !!country?.battleground;
+        const usInf = opt ? opt.us : num(country?.us_influence ?? 0);
+        const ussrInf = opt ? opt.ussr : num(country?.ussr_influence ?? 0);
+        const title = t(mandatory ? "hud:cmc.payButtonMandatory" : "hud:cmc.payButtonOptional", {
+          side: sideLabel, country: cName,
+        });
+        const effectHtml = opt
+          ? `${t("hud:cmc.payEffect", { side: sideLabel, from: opt.current, to: opt.after })}${opt.losesControl ? `<span class="cmc-loses-control">${t("hud:cmc.losesControl")}</span>` : ""}`
+          : "";
+        payHtml += `
+          <button class="btn btn-cmc-payoff btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${mandatory ? this.selectedDieRoll : 0}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap;">
+              <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${title}${isBg ? '<span class="bg-pill">BG</span>' : ''}</span>
+              ${effectHtml ? `<span style="font-size: 11px; opacity: 0.95; white-space: nowrap;">${effectHtml}</span>` : ""}
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; opacity: 0.85; margin-top: 3px;">
+              <span>${t("hud:target.name", { name: cName, stab: cStab })}</span>
+              <span>${this.influenceHtml ? this.influenceHtml(usInf, ussrInf) : t("hud:target.influence", { us: usInf, ussr: ussrInf })}</span>
+            </div>
+          </button>
+        `;
+      });
+      if (payHtml) {
+        buttonsHtml += `
+          ${!mandatory ? `<div class="hud-target-list-header" style="font-size: 11px; font-weight: 700; color: var(--text-dim); margin: 4px 0 4px 0; text-transform: uppercase; letter-spacing: 0.5px;">${t("hud:cmc.cancelHeader")}</div>` : ""}
+          <div class="hud-targets-scroll-list" style="max-height: 200px; overflow-y: auto; padding-right: 2px;">
+            ${payHtml}
+          </div>
+        `;
+      }
     } else if (dType === DT.POINT_NODE) {
       const opMode = ctx.op_mode;
       const isCoup = opMode === L.op_modes.COUP;
       const isRealign = opMode === L.op_modes.REALIGN;
       const resolving = num(ctx.resolving_card || 0);
       const remaining = num(ctx.remaining_steps);
+      const coupCmc = isCoupTargetDecision(state) ? cmcStatus(state, playerRaw) : null;
+      const coupBanner = coupCmc ? cmcCoupBannerHtml(coupCmc) : "";
 
       if (phaseName === "SETUP") {
         const region = regionName(playerRaw === "USSR" ? "Eastern Europe" : "Western Europe");
         promptText = t("hud:prompt.setup", { player, region, remaining });
       } else if (resolving > 0) {
         const resCard = escapeHtml(ctx.resolving_card_name ? cardName(resolving, ctx.resolving_card_name) : t("hud:cardNumber", { id: resolving }));
-        promptText = t("hud:prompt.resolvingEvent", { player, card: resCard, remaining });
+        promptText = `${coupBanner}${t("hud:prompt.resolvingEvent", { player, card: resCard, remaining })}`;
         // An event's target may be rolled for (a war, a coup the event grants).
         showDieSelector = true;
       } else if (isCoup) {
-        promptText = t("hud:prompt.coup", { player, ops: num(ctx.pending_ops_value) });
+        promptText = `${coupBanner}${t("hud:prompt.coup", { player, ops: num(ctx.pending_ops_value) })}`;
         showDieSelector = true;
       } else if (isRealign) {
         promptText = t("hud:prompt.realign", { player });
