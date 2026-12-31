@@ -100,8 +100,8 @@ are cited from elsewhere; keep them.
     record `us_obs_features` / `ussr_obs_features`, which `WarmupDataset` seats (absent: 0). The wasm
     build exports `ts_seat_obs_features`, `ts_seat_rules` and `ts_obs_features_rules`, the rules a
     person plays: `OBS_FEATURES_PERSON_RULES`, every rule bit but the canonical orders
-    (`OBS_FEATURE_OPP_EVENT_GATED`, and `OBS_FEATURE_OWN_EVENT_GATED`, a person's rule with no training name,
-    [`engine/AGENTS.md`](../engine/AGENTS.md) §22). `OBS_FEATURE_ALWAYS_ASK_DISCARD` (bit 10) is retired
+    (`OBS_FEATURE_OPP_EVENT_GATED`, `OBS_FEATURE_OWN_EVENT_GATED`, and `OBS_FEATURE_STRICT_CMC`, person
+    rules with no training names, [`engine/AGENTS.md`](../engine/AGENTS.md) §22). `OBS_FEATURE_ALWAYS_ASK_DISCARD` (bit 10) is retired
     (2026-12-14: every seat is asked its questions) and kept reserved: accepted by `seat_obs_features`, a no-op.
     `OBS_FEATURE_UNCAPPED_DEFICIT` (bit 11), `OBS_FEATURE_HONEST_CONTEXT` (bit 12) and `OBS_FEATURE_RELATIVE_EFFECTS`
     (bit 13, with `OBS_RELATIVE_EFFECT_PAIRS`, `OBS_RELATIVE_ATTEMPT_BITS`, `OBS_GLOBAL_EFFECT_BITS`), all 2026-11-26,

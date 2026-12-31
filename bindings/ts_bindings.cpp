@@ -1904,6 +1904,7 @@ NB_MODULE(ts_engine, m) {
     m.attr("OBS_FEATURE_COUP_LOSS_SLOT") = static_cast<uint32_t>(ts::obs_features::COUP_LOSS_SLOT);
     m.attr("OBS_FEATURE_TURN_RECORD") = static_cast<uint32_t>(ts::obs_features::TURN_RECORD);
     m.attr("OBS_FEATURE_LEAKY_STOP") = static_cast<uint32_t>(ts::obs_features::LEAKY_STOP);
+    m.attr("OBS_FEATURE_STRICT_CMC") = static_cast<uint32_t>(ts::obs_features::STRICT_CMC);
     m.attr("OBS_TURN_RECORD_WIDTH") = static_cast<int>(ts::obs_features::TURN_RECORD_WIDTH);
     m.attr("OBS_TURN_RECORD_FIELDS") = static_cast<int>(ts::obs_features::TURN_RECORD_FIELDS);
     m.attr("TURN_RECORD_CAPACITY") = static_cast<int>(ts::TurnRecord::CAPACITY);

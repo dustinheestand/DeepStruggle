@@ -772,6 +772,13 @@ namespace obs_features {
     // it ("the old leaky view"): kept only to reproduce that view for comparisons and old records; no run names it by
     // default.
     constexpr uint32_t LEAKY_STOP = 1u << 18;
+    // A rule bit (no width, owner 2026-12-30): no magic Cuban Missile Crisis payoff inside a coup.
+    // The affected player must cancel CMC explicitly beforehand (the head-of-round offer); any coup
+    // attempted while CMC still stands against them immediately loses the game (CMC_SUICIDE_LOSS)
+    // without removing influence from West Germany, Turkey or Cuba, and without opening the mid-coup
+    // West Germany / Turkey prompt. In RULES and PERSON_RULES (no training name; AI seats keep the
+    // upstream coup-time payoff so existing checkpoints and human-corpus replays stay compatible).
+    constexpr uint32_t STRICT_CMC = 1u << 19;
     constexpr std::array<std::pair<uint8_t, uint8_t>, 5> RELATIVE_EFFECT_PAIRS{{
         {6, 18},    // CONTAINMENT_ACTIVE / BREZHNEV_DOCTRINE_ACTIVE: +1 Ops this turn
         {7, 8},     // PURGE_US_ACTIVE / PURGE_USSR_ACTIVE (Red Scare/Purge): -1 Ops this turn
@@ -788,13 +795,13 @@ namespace obs_features {
     constexpr float BOARD_BLOCKED_BY_ORDER = 0.5f;
     constexpr size_t BOARD_MY_PLACEABLE = 19;
     // The bits that change the rules a seat plays (GameState::seat_rules), not its observation.
-    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED;
+    constexpr uint32_t RULES       = OPP_EVENT_GATED | CANONICAL | OWN_EVENT_GATED | STRICT_CMC;
     // The rule bits a person plays (the page's current rules): game rules, not a model's action order.
-    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED;
+    constexpr uint32_t PERSON_RULES = OPP_EVENT_GATED | OWN_EVENT_GATED | STRICT_CMC;
     constexpr uint32_t ALL         = OPS_BUDGET | HEADLINE_REVEAL | OPP_EVENT_GATED | CANONICAL | PLACEMENT_LEGAL |
                                      PLACEMENT_ORDER | OWN_EVENT_GATED | ALWAYS_ASK_DISCARD | UNCAPPED_DEFICIT |
                                      HONEST_CONTEXT | RELATIVE_EFFECTS | LAST_PLAY | OWN_KNOWN | COUP_LOSS_SLOT |
-                                     TURN_RECORD | LEAKY_STOP;
+                                     TURN_RECORD | LEAKY_STOP | STRICT_CMC;
 
     constexpr size_t OPS_BUDGET_WIDTH = 3;
 
@@ -939,6 +946,15 @@ inline bool can_pay_off_cuban_missile_crisis(const GameState& state, Player p) n
                state.countries[countries::TURKEY].us_influence >= 2;
     }
     return state.countries[countries::CUBA].ussr_influence >= 2;
+}
+
+// Whether a coup by p while Cuban Missile Crisis stands against p immediately loses the game
+// without paying the crisis off: always under STRICT_CMC (human seats must cancel CMC explicitly
+// beforehand), otherwise only when p lacks 2 Influence in an eligible country to pay it off.
+inline bool cmc_coup_loses_immediately(const GameState& state, Player p) noexcept {
+    if (!cuban_missile_crisis_against(state, p)) return false;
+    if (seat_plays_rule(state, p, obs_features::STRICT_CMC)) return true;
+    return !can_pay_off_cuban_missile_crisis(state, p);
 }
 
 // How many Red Scare/Purge penalties are active against `p` this turn (0..4).

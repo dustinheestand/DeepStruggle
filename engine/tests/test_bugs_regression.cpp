@@ -7,6 +7,7 @@
 #include "ts/card_data.hpp"
 #include "ts/action_mask.hpp"
 #include "ts/card_handlers.hpp"
+#include "ts/ops.hpp"
 
 using namespace ts;
 
@@ -1296,4 +1297,92 @@ TEST(RegionBonusBudget, ChinaCardLastRealignmentStaysInAsia) {
     ASSERT_EQ(s.ctx().pending_ops_value, 5);
     spend_in(s, countries::INDIA, 4);
     expect_targets(s, true, true, false);
+}
+
+// STRICT_CMC (a person's rule bit, owner 2026-12-30): couping while Cuban Missile Crisis stands
+// against the seat loses immediately to thermonuclear war without auto-removing influence or
+// opening the mid-coup West Germany / Turkey choice. Unseated seats keep the upstream payoff.
+namespace {
+GameState cmc_coup_setup(Player mover, uint8_t wg_us, uint8_t tk_us, uint8_t cuba_ussr, bool strict) {
+    GameState s{};
+    Engine::init_game(s, 42);
+    s.current_phase = Phase::ACTION_ROUND;
+    s.turn = 9;
+    s.action_round = 4;
+    s.defcon = 2;
+    s.phasing_player = mover;
+    s.set_flag(mover == Player::US ? effect_bits::CMC_ACTIVE_USSR : effect_bits::CMC_ACTIVE_US);
+    s.countries[countries::WEST_GERMANY].us_influence = wg_us;
+    s.countries[countries::WEST_GERMANY].ussr_influence = 1;
+    s.countries[countries::TURKEY].us_influence = tk_us;
+    s.countries[countries::TURKEY].ussr_influence = 0;
+    s.countries[countries::CUBA].us_influence = 0;
+    s.countries[countries::CUBA].ussr_influence = cuba_ussr;
+    // Ethiopia (non-BG in Africa): legal coup target at DEFCON 2.
+    s.countries[countries::ETHIOPIA].us_influence = (mover == Player::USSR) ? 2 : 0;
+    s.countries[countries::ETHIOPIA].ussr_influence = (mover == Player::US) ? 2 : 0;
+    s.card_locations[card_ids::DUCK_AND_COVER] = ts::hand_of(mover);
+    s.ctx().decision_player = mover;
+    s.ctx().decision_type = DecisionType::SELECT_CARD;
+    s.ctx().resolving_card = 0;
+    if (strict) seat_obs_features(s, mover, obs_features::STRICT_CMC);
+    return s;
+}
+} // namespace
+
+TEST(RegressionTest, StrictCmcUsCoupWithOnePayerLosesWithoutRemovingInfluence) {
+    GameState s = cmc_coup_setup(Player::US, /*wg_us=*/5, /*tk_us=*/1, /*cuba_ussr=*/3, /*strict=*/true);
+    ASSERT_TRUE(Operations::coup_loses_game(s, Player::US, countries::ETHIOPIA));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_PLAY_MODE, static_cast<uint8_t>(Resolution::OPS_COUP), 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::POINT_NODE, countries::ETHIOPIA, 0, 0}));
+    ASSERT_EQ(s.ctx().decision_type, DecisionType::ROLL_DIE);
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::ROLL_DIE, 4, 0, 0}));
+    ASSERT_EQ(s.current_phase, Phase::GAME_OVER);
+    ASSERT_EQ(s.victory_points, -20);
+    ASSERT_TRUE(s.has_flag(effect_bits::CMC_SUICIDE_LOSS));
+    ASSERT_TRUE(s.has_flag(effect_bits::CMC_ACTIVE_USSR));
+    ASSERT_EQ(s.countries[countries::WEST_GERMANY].us_influence, 5);
+}
+
+TEST(RegressionTest, StrictCmcUsCoupWithTwoPayersSkipsPromptAndLosesImmediately) {
+    GameState s = cmc_coup_setup(Player::US, /*wg_us=*/5, /*tk_us=*/2, /*cuba_ussr=*/3, /*strict=*/true);
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_PLAY_MODE, static_cast<uint8_t>(Resolution::OPS_COUP), 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::POINT_NODE, countries::ETHIOPIA, 0, 0}));
+    ASSERT_EQ(s.ctx().decision_type, DecisionType::ROLL_DIE);
+    ASSERT_NE(s.ctx().resolving_card, card_ids::CUBAN_MISSILE_CRISIS);
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::ROLL_DIE, 4, 0, 0}));
+    ASSERT_EQ(s.current_phase, Phase::GAME_OVER);
+    ASSERT_EQ(s.victory_points, -20);
+    ASSERT_TRUE(s.has_flag(effect_bits::CMC_SUICIDE_LOSS));
+    ASSERT_EQ(s.countries[countries::WEST_GERMANY].us_influence, 5);
+    ASSERT_EQ(s.countries[countries::TURKEY].us_influence, 2);
+}
+
+TEST(RegressionTest, StrictCmcUssrCoupWithCubaInfluenceLosesWithoutRemovingInfluence) {
+    GameState s = cmc_coup_setup(Player::USSR, /*wg_us=*/5, /*tk_us=*/1, /*cuba_ussr=*/3, /*strict=*/true);
+    ASSERT_TRUE(Operations::coup_loses_game(s, Player::USSR, countries::ETHIOPIA));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_PLAY_MODE, static_cast<uint8_t>(Resolution::OPS_COUP), 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::POINT_NODE, countries::ETHIOPIA, 0, 0}));
+    ASSERT_EQ(s.ctx().decision_type, DecisionType::ROLL_DIE);
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::ROLL_DIE, 4, 0, 0}));
+    ASSERT_EQ(s.current_phase, Phase::GAME_OVER);
+    ASSERT_EQ(s.victory_points, 20);
+    ASSERT_TRUE(s.has_flag(effect_bits::CMC_SUICIDE_LOSS));
+    ASSERT_TRUE(s.has_flag(effect_bits::CMC_ACTIVE_US));
+    ASSERT_EQ(s.countries[countries::CUBA].ussr_influence, 3);
+}
+
+TEST(RegressionTest, StrictCmcUnseatedStillPaysInlineOnCoup) {
+    GameState s = cmc_coup_setup(Player::US, /*wg_us=*/5, /*tk_us=*/1, /*cuba_ussr=*/3, /*strict=*/false);
+    ASSERT_FALSE(Operations::coup_loses_game(s, Player::US, countries::ETHIOPIA));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_CARD, card_ids::DUCK_AND_COVER, 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::SELECT_PLAY_MODE, static_cast<uint8_t>(Resolution::OPS_COUP), 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::POINT_NODE, countries::ETHIOPIA, 0, 0}));
+    ASSERT_TRUE(Engine::step(s, MicroAction{DecisionType::ROLL_DIE, 4, 0, 0}));
+    ASSERT_NE(s.current_phase, Phase::GAME_OVER);
+    ASSERT_FALSE(s.has_flag(effect_bits::CMC_ACTIVE_USSR));
+    ASSERT_EQ(s.countries[countries::WEST_GERMANY].us_influence, 3);
 }

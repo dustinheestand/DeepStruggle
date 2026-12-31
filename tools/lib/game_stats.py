@@ -281,8 +281,9 @@ def outcome(state: ts.GameState) -> ResultDict:
 OPP_EVENT_GATED = int(ts.OBS_FEATURE_OPP_EVENT_GATED)
 OWN_EVENT_GATED = int(ts.OBS_FEATURE_OWN_EVENT_GATED)
 ALWAYS_ASK_DISCARD = int(ts.OBS_FEATURE_ALWAYS_ASK_DISCARD)
+STRICT_CMC = int(ts.OBS_FEATURE_STRICT_CMC)
 _RULE_NAMES = ((OPP_EVENT_GATED, "opp_event_gated"), (OWN_EVENT_GATED, "own_event_gated"),
-               (ALWAYS_ASK_DISCARD, "always_ask_discard"))
+               (ALWAYS_ASK_DISCARD, "always_ask_discard"), (STRICT_CMC, "strict_cmc"))
 
 
 def rule_names(bits: int) -> str:
@@ -339,6 +340,9 @@ class PersonRules:
 #: (`seatSides`), bindings/wasm/ts_engine_wasm.cpp (`ts_obs_features_rules`, the page's currentRules)
 #: and engine/include/ts/game_state.hpp (obs_features::RULES, PERSON_RULES).
 PERSON_RULES_HISTORY: Tuple[PersonRules, ...] = (
+    PersonRules("f7f72caf48cf4151a9768e83595988ab6c65e141", OPP_EVENT_GATED | OWN_EVENT_GATED | STRICT_CMC,
+                "strict_cmc: couping while Cuban Missile Crisis stands against a human seat loses immediately "
+                "instead of auto-removing influence (2026-12-30)", CURRENT_ENVY),
     PersonRules("ca708568ac49326efa726c943991d399e438451a", OPP_EVENT_GATED | OWN_EVENT_GATED,
                 "every seat is asked Blockade's, Latin American Debt Crisis's and Missile Envy's question; "
                 "always_ask_discard retired (2026-12-14)", CURRENT_ENVY),

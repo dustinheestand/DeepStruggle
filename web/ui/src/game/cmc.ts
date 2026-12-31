@@ -1,15 +1,20 @@
 /**
- * Cuban Missile Crisis state and payoff helpers, shared by the Decision HUD (action_hud.ts),
+ * Cuban Missile Crisis & thermonuclear-coup helpers, shared by the Decision HUD (action_hud.ts),
  * the phone page (play/main.ts) and the workbench (main.ts).
  *
  * Mirrors engine/include/ts/game_state.hpp (`cuban_missile_crisis_against`,
- * `can_pay_off_cuban_missile_crisis`), engine/src/ops.cpp (`execute_coup`) and
- * engine/src/state_machine.cpp (`offer_cuban_missile_payoff` and the coup-time payoff choice).
+ * `can_pay_off_cuban_missile_crisis`, `cmc_coup_loses_immediately`) and engine/src/ops.cpp
+ * (`coup_lowers_defcon`, `coup_loses_game`, `execute_coup`).
+ *
+ * Human seats play `obs_features::STRICT_CMC` (in `PERSON_RULES`): couping while Cuban Missile
+ * Crisis stands against you never auto-removes influence and instead causes thermonuclear war
+ * (`CMC_SUICIDE_LOSS`) immediately; the player must cancel CMC beforehand via the start-of-round
+ * offer.
  */
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { engineLayout } from "../engine/layout";
 import { num } from "../html";
-import { countryName, sideName, t } from "../i18n";
+import { countryName, t } from "../i18n";
 import { CountryNode, GameState, MicroAction } from "../types";
 
 const cardIdByName = (name: string): number =>
@@ -43,13 +48,8 @@ export interface CmcPayoffOption {
 
 export interface CmcStatus {
   side: "US" | "USSR";
-  /** Countries where `side` currently has >= 2 influence and may pay off CMC. */
+  /** Countries where `side` currently has >= 2 influence and may pay off CMC (at the start-of-round offer). */
   payers: CmcPayoffOption[];
-  /** What the engine will do if `side` makes a coup right now:
-   *  - "lose": 0 payers -> any coup immediately loses the game (CMC_SUICIDE_LOSS).
-   *  - "auto": 1 payer -> any coup automatically removes 2 influence from payers[0] and clears CMC.
-   *  - "choose": 2 payers (US with both WG and Turkey >= 2) -> engine opens a mandatory payoff choice. */
-  coupOutcome: "lose" | "auto" | "choose";
 }
 
 function countryById(state: GameState, id: number): CountryNode | undefined {
@@ -92,15 +92,13 @@ export function cmcStatus(state: GameState, player: string): CmcStatus | null {
     const payers = [WEST_GERMANY_ID, TURKEY_ID]
       .map(id => cmcPayoffOption(state, "US", id))
       .filter((x): x is CmcPayoffOption => x !== null);
-    const coupOutcome = payers.length === 0 ? "lose" : payers.length === 1 ? "auto" : "choose";
-    return { side: "US", payers, coupOutcome };
+    return { side: "US", payers };
   }
   if (player === "USSR" && flags.includes("CMC_ACTIVE_US")) {
     const payers = [CUBA_ID]
       .map(id => cmcPayoffOption(state, "USSR", id))
       .filter((x): x is CmcPayoffOption => x !== null);
-    const coupOutcome = payers.length === 0 ? "lose" : "auto";
-    return { side: "USSR", payers, coupOutcome };
+    return { side: "USSR", payers };
   }
   return null;
 }
@@ -109,7 +107,7 @@ export function cmcStatus(state: GameState, player: string): CmcStatus | null {
  * Whether the current open decision is a Cuban Missile Crisis payoff prompt (`POINT_NODE` with
  * `resolving_card === CMC_CARD_ID`):
  *  - `mandatory: false`: optional offer at the head of the player's Action Round (`allow_early_stop`).
- *  - `mandatory: true`: coup-triggered choice between West Germany and Turkey (`!allow_early_stop`).
+ *  - `mandatory: true`: legacy mid-coup choice (only reachable when a seat does not play `STRICT_CMC`).
  */
 export function cmcPayoffDecision(state: GameState): { side: "US" | "USSR"; mandatory: boolean } | null {
   const L = engineLayout();
@@ -134,16 +132,21 @@ export function isCoupTargetDecision(state: GameState): boolean {
   return resolving === 0 && ctx.op_mode === L.op_modes.COUP;
 }
 
+/** Whether a Battleground coup by `player` in `state` degrades DEFCON to 1 (loses the game). */
+export function defconCoupLoses(state: GameState, player: string): boolean {
+  if (num(state.defcon) > 2) return false;
+  if (player === "US" && (state.flags || []).includes("NUCLEAR_SUBS_ACTIVE")) return false;
+  return player === "US" || player === "USSR";
+}
+
 /**
- * Immediate Cuban Missile Crisis consequence of taking `action` in `state`, or null if none:
- *  - `autoPay`: couping `target` automatically removes 2 influence from `payer` to cancel CMC.
- *  - `mandatoryPay`: answering the coup-triggered CMC choice removes 2 influence from `payer` and rolls the coup.
- *  - `suicide`: couping `target` with no way to pay loses the game immediately.
+ * Thermonuclear-war consequence of taking `action` in `state`, or null if none:
+ *  - `cmcThermonuclear`: couping while Cuban Missile Crisis stands against the decider loses immediately.
+ *  - `defconThermonuclear`: couping a Battleground at DEFCON <= 2 (without Nuclear Subs) drops DEFCON to 1.
  */
 export type CmcActionConsequence =
-  | { kind: "autoPay"; side: "US" | "USSR"; payer: CmcPayoffOption; targetId: number; targetName: string }
-  | { kind: "mandatoryPay"; side: "US" | "USSR"; payer: CmcPayoffOption }
-  | { kind: "suicide"; side: "US" | "USSR"; targetId: number; targetName: string };
+  | { kind: "cmcThermonuclear"; side: "US" | "USSR"; targetId: number; targetName: string }
+  | { kind: "defconThermonuclear"; side: "US" | "USSR"; defcon: number; targetId: number; targetName: string };
 
 export function cmcActionConsequence(state: GameState, action: MicroAction): CmcActionConsequence | null {
   const L = engineLayout();
@@ -154,41 +157,27 @@ export function cmcActionConsequence(state: GameState, action: MicroAction): Cmc
   const cid = num(action.primary_id);
   if (cid >= 84) return null;
   if (!(state.legal_actions?.valid_ids || []).map(num).includes(cid)) return null;
+  if (!isCoupTargetDecision(state)) return null;
 
-  const payoff = cmcPayoffDecision(state);
-  if (payoff?.mandatory) {
-    const payer = cmcPayoffOption(state, payoff.side, cid);
-    return payer ? { kind: "mandatoryPay", side: payoff.side, payer } : null;
+  const side = ctx.decision_player;
+  if (side !== "US" && side !== "USSR") return null;
+  const target = countryById(state, cid);
+  const targetName = target?.name ?? `#${cid}`;
+
+  if (cmcStatus(state, side)) {
+    return { kind: "cmcThermonuclear", side, targetId: cid, targetName };
   }
-
-  if (isCoupTargetDecision(state)) {
-    const status = cmcStatus(state, ctx.decision_player);
-    if (!status) return null;
-    const target = countryById(state, cid);
-    const targetName = target?.name ?? `#${cid}`;
-    if (status.coupOutcome === "auto") {
-      return { kind: "autoPay", side: status.side, payer: status.payers[0], targetId: cid, targetName };
-    }
-    if (status.coupOutcome === "lose") {
-      return { kind: "suicide", side: status.side, targetId: cid, targetName };
-    }
+  if (target?.battleground && defconCoupLoses(state, side)) {
+    return { kind: "defconThermonuclear", side, defcon: num(state.defcon), targetId: cid, targetName };
   }
   return null;
 }
 
-/** Plain-text confirmation message for `window.confirm` before a click that auto-pays, pays, or loses to CMC. */
+/** Plain-text confirmation warning before a coup that causes thermonuclear war and loses the game. */
 export function cmcConfirmText(c: CmcActionConsequence): string {
-  const side = sideName(c.side);
-  if (c.kind === "suicide") {
-    return t("hud:cmc.confirmSuicide", { target: countryName(c.targetId, c.targetName) });
+  const target = countryName(c.targetId, c.targetName);
+  if (c.kind === "cmcThermonuclear") {
+    return t("hud:cmc.confirmThermonuclear", { target });
   }
-  const country = countryName(c.payer.id, c.payer.name);
-  const base = { side, country, from: c.payer.current, to: c.payer.after };
-  if (c.kind === "autoPay") {
-    return t(c.payer.losesControl ? "hud:cmc.confirmAutoLosesControl" : "hud:cmc.confirmAuto", {
-      ...base,
-      target: countryName(c.targetId, c.targetName),
-    });
-  }
-  return t(c.payer.losesControl ? "hud:cmc.confirmMandatoryLosesControl" : "hud:cmc.confirmMandatory", base);
+  return t("hud:cmc.confirmDefconThermonuclear", { target, defcon: c.defcon });
 }

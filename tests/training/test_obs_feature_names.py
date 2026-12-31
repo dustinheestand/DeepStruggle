@@ -11,7 +11,7 @@ import ts_engine as ts
 from ai.training.generic_trainer import OBS_FEATURE_BITS, RULE_FEATURES, VIEW_RULE_FEATURES
 
 #: Rule bits a person plays and no network does (engine/AGENTS.md §22): no training name.
-PERSON_ONLY = {"own_event_gated"}
+PERSON_ONLY = {"own_event_gated", "strict_cmc"}
 #: Retired bits, reserved so they are never reused (engine/AGENTS.md §22): accepted, read by nothing, in no rule set.
 RETIRED = {"always_ask_discard"}
 #: Blocks no network is trained with yet, so no training name (P65's turn record: its encoder is still being settled).

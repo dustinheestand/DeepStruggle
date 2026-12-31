@@ -340,6 +340,7 @@ TS_API const char* ts_action_layout_json() {
     TS_OBS_BIT(COUP_LOSS_SLOT);
     TS_OBS_BIT(TURN_RECORD);
     TS_OBS_BIT(LEAKY_STOP);
+    TS_OBS_BIT(STRICT_CMC);
 #undef TS_OBS_BIT
     v.set("obs_features", std::move(bits));
     return keep(v.dump());

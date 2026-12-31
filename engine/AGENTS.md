@@ -230,10 +230,12 @@ from it the same way, with `ASAN_OPTIONS=detect_leaks=0`.
 10. **A card in play is not in hand**: an Ops card stays in its owner's hand until the play finishes,
    so Grain Sales, Five Year Plan, Terrorism and Missile Envy skip whatever `resolving_card` names.
 11. **Cancelling Cuban Missile Crisis is a choice, at two moments**: at the head of the payer's own
-   action round (declining allowed and usual) and inside a coup they make (declining loses the game).
-   Both are a `POINT_NODE` with `resolving_card == CUBAN_MISSILE_CRISIS` (US: West Germany or Turkey;
-   USSR: Cuba); the coup's is asked before its die, and `ctx().pending_roll == RollType::COUP` tells
-   the two apart. With one payer or none, `execute_coup` settles it inline.
+   action round (declining allowed and usual) and — for seats without `STRICT_CMC` — inside a coup
+   they make (declining loses the game). Both are a `POINT_NODE` with `resolving_card == CUBAN_MISSILE_CRISIS`
+   (US: West Germany or Turkey; USSR: Cuba); the coup's is asked before its die, and `ctx().pending_roll == RollType::COUP`
+   tells the two apart. With one payer or none, `execute_coup` settles it inline. Under `STRICT_CMC`
+   (in `PERSON_RULES`, §22), no coup-time payoff occurs: couping while CMC stands against the seat
+   immediately loses the game (`CMC_SUICIDE_LOSS`) without removing influence.
 12. **An opponent's card owes its Event in a headline too**: since P17 retired
    `CHOOSE_TIMING_BRANCH`, `Resolution::EVENT` on an opponent card means event-first and any `OPS_*`
    ops-first; `timing_branch` survives as internal state. `advance_after_ops` fires the owed Event on
@@ -727,6 +729,12 @@ is the rule from before it.
   **Wargames** (only at DEFCON 2), whose Events are nothing but their "If ...". Played anyway (a headline),
   such a card did not occur, so a starred one is discarded rather than removed (`relocate_played_card`).
   Without the bit both cases return true, as before: offered, nothing happens, removed.
+* **`STRICT_CMC`** (bit 19, owner 2026-12-30): in `RULES` and `PERSON_RULES` (no training name; AI
+  models and human-corpus replays keep the upstream coup-time payoff). A seat playing `STRICT_CMC`
+  must cancel Cuban Missile Crisis explicitly beforehand (the head-of-round offer); any coup attempted
+  while CMC stands against it loses immediately (`CMC_SUICIDE_LOSS`, `cmc_coup_loses_immediately`)
+  without auto-removing influence from West Germany, Turkey or Cuba and without opening the mid-coup
+  West Germany / Turkey prompt.
 * **Discards that tell: always asked** (bit 10, `ALWAYS_ASK_DISCARD`, retired 2026-12-14). Blockade and Latin
   American Debt Crisis ask the US whether to discard a card of 3+ effective Ops even when it holds none; its one
   legal answer is then CONFIRM_DONE (West Germany cleared; the USSR's doubling). Resolving at once told the USSR
@@ -754,7 +762,7 @@ headline's last frame in place, so `ts_first_headline_json` sets it to `Decision
 display state -- which builds the legal masks, and on a spent `POINT_NODE` reported a false "POINT_NODE with no
 legal target" anomaly with the whole state (2026-12-02).
 
-Tests: `OwnEventGated*`, `BlockadeAsksWithNothingToDiscard`, `LatinAmericanDebtCrisisAsksWithNothingToDiscard`,
+Tests: `OwnEventGated*`, `StrictCmc*`, `BlockadeAsksWithNothingToDiscard`, `LatinAmericanDebtCrisisAsksWithNothingToDiscard`,
 `MissileEnvyAsksWithOneCandidate` in `engine/tests/test_bugs_regression.cpp`.
 
 ## 23. Star Wars may not take UN Intervention in a headline (2026-11-18)

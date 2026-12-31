@@ -1727,6 +1727,7 @@ bool StateMachine::step_impl(GameState& state, const MicroAction& action, const 
                     // nothing to rebuild. Where only one country can pay, or neither, there is
                     // no choice to make and execute_coup settles it as before.
                     if (p == Player::US && state.has_flag(effect_bits::CMC_ACTIVE_USSR) &&
+                        !seat_plays_rule(state, p, obs_features::STRICT_CMC) &&
                         state.countries[countries::WEST_GERMANY].us_influence >= 2 &&
                         state.countries[countries::TURKEY].us_influence >= 2) {
                         state.ctx().decision_player = Player::US;

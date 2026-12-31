@@ -55,12 +55,12 @@
   },
   "CMC_ACTIVE_US": {
     "name": "Cuban Missile Crisis (no USSR coups)",
-    "description": "A USSR Coup anywhere loses the game this turn, unless the USSR cancels the crisis by removing 2 Influence from Cuba.",
+    "description": "A USSR Coup anywhere causes thermonuclear war and loses the game this turn, unless the USSR first cancels the crisis by removing 2 Influence from Cuba.",
     "short": "CMC (no USSR coups)"
   },
   "CMC_ACTIVE_USSR": {
     "name": "Cuban Missile Crisis (no US coups)",
-    "description": "A US Coup anywhere loses the game this turn, unless the US cancels the crisis by removing 2 Influence from West Germany or Turkey.",
+    "description": "A US Coup anywhere causes thermonuclear war and loses the game this turn, unless the US first cancels the crisis by removing 2 Influence from West Germany or Turkey.",
     "short": "CMC (no US coups)"
   },
   "NUCLEAR_SUBS_ACTIVE": {

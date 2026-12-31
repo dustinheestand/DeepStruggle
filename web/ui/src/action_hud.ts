@@ -1,7 +1,7 @@
 import { GameState, MicroAction } from "./types";
 import { CARDS_METADATA } from "./metadata";
 import { branchMeta } from "./game/branches";
-import { cmcPayoffDecision, cmcPayoffOption, cmcStatus, CmcStatus, isCoupTargetDecision } from "./game/cmc";
+import { cmcPayoffDecision, cmcPayoffOption, cmcStatus, defconCoupLoses, isCoupTargetDecision } from "./game/cmc";
 import { ActionLayout, engineLayout, namesByValue } from "./engine/layout";
 import { escapeHtml, num } from "./html";
 import { cardSpan } from "./game/log";
@@ -134,50 +134,13 @@ function revealBanner(side: "US" | "USSR", card: number): string {
 }
 
 /** Inline warning placed inside a Coup mode button whenever Cuban Missile Crisis stands against the decider. */
-function cmcCoupModeWarnHtml(cmc: CmcStatus): string {
-  const side = escapeHtml(sideName(cmc.side));
-  if (cmc.coupOutcome === "auto") {
-    const p = cmc.payers[0];
-    const country = escapeHtml(countryName(p.id, p.name));
-    const text = t(p.losesControl ? "hud:cmc.modeAutoLosesControl" : "hud:cmc.modeAuto", {
-      side, country, from: p.current, to: p.after,
-    });
-    return `<div class="cmc-inline-warn">${text}</div>`;
-  }
-  if (cmc.coupOutcome === "choose") {
-    const [a, b] = cmc.payers;
-    const text = t("hud:cmc.modeChoose", {
-      side,
-      first: escapeHtml(countryName(a.id, a.name)),
-      second: escapeHtml(countryName(b.id, b.name)),
-    });
-    return `<div class="cmc-inline-warn">${text}</div>`;
-  }
+function cmcCoupModeWarnHtml(): string {
   return `<div class="cmc-inline-warn cmc-inline-danger">${t("hud:cmc.modeLose")}</div>`;
 }
 
 /** Top banner on a coup-target decision whenever Cuban Missile Crisis stands against the decider. */
-function cmcCoupBannerHtml(cmc: CmcStatus): string {
-  const side = escapeHtml(sideName(cmc.side));
-  if (cmc.coupOutcome === "auto") {
-    const p = cmc.payers[0];
-    const country = escapeHtml(countryName(p.id, p.name));
-    const text = t(p.losesControl ? "hud:cmc.coupBannerAutoLosesControl" : "hud:cmc.coupBannerAuto", {
-      side, country, from: p.current, to: p.after,
-    });
-    return `<div class="cmc-alert cmc-alert-warn">${text}</div>`;
-  }
-  if (cmc.coupOutcome === "choose") {
-    const [a, b] = cmc.payers;
-    const text = t("hud:cmc.coupBannerChoose", {
-      side,
-      first: escapeHtml(countryName(a.id, a.name)),
-      second: escapeHtml(countryName(b.id, b.name)),
-    });
-    return `<div class="cmc-alert cmc-alert-warn">${text}</div>`;
-  }
-  const where = escapeHtml(t(cmc.side === "US" ? "hud:cmc.whereUs" : "hud:cmc.whereUssr"));
-  return `<div class="cmc-alert cmc-alert-danger">${t("hud:cmc.coupBannerLose", { side, where })}</div>`;
+function cmcCoupBannerHtml(): string {
+  return `<div class="cmc-alert cmc-alert-danger">${t("hud:cmc.coupBannerLose")}</div>`;
 }
 
 export class ActionHud {
@@ -304,7 +267,7 @@ export class ActionHud {
           desc: t("hud:mode.unlabelled.desc"),
           class: "btn-warning",
         };
-        const cmcWarn = modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml(cmc) : "";
+        const cmcWarn = modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml() : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${cfg.title}</div>
@@ -355,7 +318,7 @@ export class ActionHud {
       validIds.forEach(m => {
         const opName = opNames[m] ?? "";
         const cfg = opModeLabel(opName) ?? { text: t("hud:opMode.unknown", { mode: m }), desc: "", class: "btn-secondary" };
-        const cmcWarn = opName === "COUP" && cmc ? cmcCoupModeWarnHtml(cmc) : "";
+        const cmcWarn = opName === "COUP" && cmc ? cmcCoupModeWarnHtml() : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold;">${cfg.text}</div>
@@ -430,8 +393,10 @@ export class ActionHud {
       const isRealign = opMode === L.op_modes.REALIGN;
       const resolving = num(ctx.resolving_card || 0);
       const remaining = num(ctx.remaining_steps);
-      const coupCmc = isCoupTargetDecision(state) ? cmcStatus(state, playerRaw) : null;
-      const coupBanner = coupCmc ? cmcCoupBannerHtml(coupCmc) : "";
+      const isCoupTarget = isCoupTargetDecision(state);
+      const coupCmc = isCoupTarget ? cmcStatus(state, playerRaw) : null;
+      const coupBanner = coupCmc ? cmcCoupBannerHtml() : "";
+      const bgDefconLoses = isCoupTarget && !coupCmc && defconCoupLoses(state, playerRaw);
 
       if (phaseName === "SETUP") {
         const region = regionName(playerRaw === "USSR" ? "Eastern Europe" : "Western Europe");
@@ -462,10 +427,11 @@ export class ActionHud {
           const isBg = !!country?.battleground;
           const usInf = num(country?.us_influence ?? 0);
           const ussrInf = num(country?.ussr_influence ?? 0);
+          const defconTag = bgDefconLoses && isBg ? `<span class="cmc-loses-control">${t("hud:cmc.defconLossPill")}</span>` : "";
           targetsHtml += `
             <button class="btn btn-secondary btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${this.selectedDieRoll}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.12);">
               <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}${isBg ? '<span class="bg-pill">BG</span>' : ''}</span>
+                <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}${isBg ? '<span class="bg-pill">BG</span>' : ''}${defconTag}</span>
                 <span style="font-size: 11px; opacity: 0.85;">${this.influenceHtml ? this.influenceHtml(usInf, ussrInf) : t("hud:target.influence", { us: usInf, ussr: ussrInf })}</span>
               </div>
             </button>

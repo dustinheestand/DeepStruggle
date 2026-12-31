@@ -1080,27 +1080,26 @@ class PlayApp {
       return { facts, rolled: !!tag?.rolled, random: !!tag?.rolled || shows || facts.some(l => l.mark === "✂") };
     };
     let outcome = chance();
-    if (this.online) {
-      if (outcome.random || cmcConseq) {
-        this.session.undo(false);   // nothing of it was drawn
-        const prompt = cmcConseq
-          ? cmcConfirmText(cmcConseq)
-          : t("app:play.confirmReveal", {
-              what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
-              step: this.stepWords(a),
-            });
-        if (!window.confirm(prompt)) {
-          this.update(false);
-          return;
-        }
-        const again = this.session.apply(a, 0, how);
-        if (again) {
-          this.toast(again);
-          return;
-        }
-        if (outcome.random) this.committed = this.session.steps.length;
-        outcome = chance();
+    const needsConfirm = !!cmcConseq || (!!this.online && outcome.random);
+    if (needsConfirm) {
+      this.session.undo(false);   // nothing of it was drawn
+      const prompt = cmcConseq
+        ? cmcConfirmText(cmcConseq)
+        : t("app:play.confirmReveal", {
+            what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
+            step: this.stepWords(a),
+          });
+      if (!window.confirm(prompt)) {
+        this.update(false);
+        return;
       }
+      const again = this.session.apply(a, 0, how);
+      if (again) {
+        this.toast(again);
+        return;
+      }
+      if (this.online && outcome.random) this.committed = this.session.steps.length;
+      outcome = chance();
     }
     this.update();
     if (!this.over && (outcome.rolled || (outcome.random && outcome.facts.length))) {
@@ -1420,6 +1419,7 @@ class PlayApp {
     if (this.pendingHeadline && this.pendingHeadline.at !== this.session.steps.length) {
       this.pendingHeadline = null;
     }
+    for (const player of [1, -1]) this.engine.seat(player, this.engine.currentRules);
     const full = this.session.state();
     this.full = full;
     this.boardDirty = false;

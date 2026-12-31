@@ -268,7 +268,7 @@ bool Operations::coup_lowers_defcon(const GameState& state, Player p, uint8_t co
 
 bool Operations::coup_loses_game(const GameState& state, Player p, uint8_t country_id) noexcept {
     if (country_id >= 84 || p == Player::NONE) return false;
-    if (cuban_missile_crisis_against(state, p) && !can_pay_off_cuban_missile_crisis(state, p)) return true;
+    if (cmc_coup_loses_immediately(state, p)) return true;
     return state.defcon <= 2 && coup_lowers_defcon(state, p, country_id);
 }
 
@@ -280,40 +280,31 @@ CoupResult Operations::execute_coup(GameState& state, Player p, uint8_t country_
     const auto& c_info = MapData::get_country(country_id);
     bool defcon_one_loss = false;
 
-    // 1. Cuban Missile Crisis check & cancellation (the crisis and whether it can be paid:
-    // cuban_missile_crisis_against / can_pay_off_cuban_missile_crisis, which coup_loses_game reads too)
-    if (p == Player::USSR && cuban_missile_crisis_against(state, p)) {
-        if (can_pay_off_cuban_missile_crisis(state, p)) {
-            // Cancel CMC by removing 2 USSR influence from Cuba
+    // 1. Cuban Missile Crisis check & cancellation (the crisis and whether it loses immediately:
+    // cuban_missile_crisis_against / cmc_coup_loses_immediately, which coup_loses_game reads too).
+    // Under STRICT_CMC (human seats), couping while CMC is active never auto-removes influence and
+    // always loses immediately; without STRICT_CMC (AI / legacy corpus), an eligible payer pays inline.
+    if (cuban_missile_crisis_against(state, p)) {
+        if (cmc_coup_loses_immediately(state, p)) {
+            // Couping player loses immediately. DEFCON is deliberately NOT set to 1: this is a
+            // Cuban Missile Crisis loss, not a thermonuclear DEFCON-track drop. The flag records it
+            // so the loss is distinguishable from a legitimate 20 VP win, which otherwise looks
+            // identical from the outside -- same victory_points, same GAME_OVER, DEFCON untouched.
+            state.set_flag(effect_bits::CMC_SUICIDE_LOSS);
+            state.victory_points = (p == Player::US) ? -20 : 20;
+            state.current_phase = Phase::GAME_OVER;
+            res.caused_defcon_suicide = true;
+            return res;
+        }
+        if (p == Player::USSR) {
             state.countries[countries::CUBA].remove_influence(Player::USSR, 2);
             state.clear_flag(effect_bits::CMC_ACTIVE_US);
         } else {
-            // USSR loses immediately. DEFCON is deliberately NOT set to 1: this is a Cuban
-            // Missile Crisis loss, not a thermonuclear one. The flag records it so the loss
-            // is distinguishable from a legitimate 20 VP win, which otherwise looks
-            // identical from the outside -- same victory_points, same GAME_OVER, DEFCON
-            // untouched.
-            state.set_flag(effect_bits::CMC_SUICIDE_LOSS);
-            state.victory_points = 20;
-            state.current_phase = Phase::GAME_OVER;
-            res.caused_defcon_suicide = true;
-            return res;
-        }
-    }
-    if (p == Player::US && cuban_missile_crisis_against(state, p)) {
-        if (!can_pay_off_cuban_missile_crisis(state, p)) {
-            // US loses immediately. See the note above on why DEFCON stays put.
-            state.set_flag(effect_bits::CMC_SUICIDE_LOSS);
-            state.victory_points = -20;
-            state.current_phase = Phase::GAME_OVER;
-            res.caused_defcon_suicide = true;
-            return res;
-        }
-        if (state.countries[countries::WEST_GERMANY].us_influence >= 2) {
-            state.countries[countries::WEST_GERMANY].remove_influence(Player::US, 2);
-            state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
-        } else {
-            state.countries[countries::TURKEY].remove_influence(Player::US, 2);
+            if (state.countries[countries::WEST_GERMANY].us_influence >= 2) {
+                state.countries[countries::WEST_GERMANY].remove_influence(Player::US, 2);
+            } else {
+                state.countries[countries::TURKEY].remove_influence(Player::US, 2);
+            }
             state.clear_flag(effect_bits::CMC_ACTIVE_USSR);
         }
     }
