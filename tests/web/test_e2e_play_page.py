@@ -1449,5 +1449,164 @@ def test_unseen_scoring_card_pops_against_discarded_in_overview(play_phone: Any)
     assert discard["bg"] == "rgba(0, 0, 0, 0)", discard
 
 
+def test_norad_waiting_status_hud_and_history_clarity(play_phone: Any) -> None:
+    """When a battleground coup drops DEFCON 3 -> 2 with NORAD active and US-controlled Canada:
+    - US sees a dedicated NORAD HUD prompt/badge (no die selector) and '+1 NORAD' on region cards;
+    - USSR online sees 'US to move — NORAD' in the status bar, a NORAD waiting banner on Board,
+      and a NORAD triggered badge in the live move modal while waiting for US's placement;
+    - Once US places +1 Influence via NORAD, History, 'Since your last move', and the live outcome
+      modal all split the Action Round cleanly into two labeled parts: Ops: Coup and NORAD (DEFCON → 2)."""
+    us_japan = 27
+    norad_id = 106
+    canada, mexico, pakistan = 0, 64, 32
+
+    def make_norad_state() -> ts.GameState:
+        s = _us_action_round(7)
+        save = s.to_save_dict()
+        save["turn"] = 10
+        save["action_round"] = 1
+        save["defcon"] = 3
+        save["persistent_effects"] = int(save["persistent_effects"]) | ts.EffectBits.NORAD_ACTIVE
+        save["phasing_player"] = int(ts.Player.US)
+        save["ctx_stack"][0]["decision_player"] = int(ts.Player.US)
+        save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+        save["ctx_stack"][0]["resolving_card"] = 0
+        us_hand = int(ts.hand_of(ts.Player.US))
+        for cid in range(1, 111):
+            if save["card_locations"][cid] == us_hand:
+                save["card_locations"][cid] = int(ts.CardLocation.DISCARD_PILE)
+        save["card_locations"][us_japan] = us_hand
+        save["card_locations"][1] = us_hand
+        save["us_influence"][canada] = 4
+        save["ussr_influence"][canada] = 0
+        save["us_influence"][mexico] = 0
+        save["ussr_influence"][mexico] = 1
+        save["us_influence"][pakistan] = 1
+        save["ussr_influence"][pakistan] = 0
+        return ts.state_from_save_dict(save)
+
+    # 1. US perspective (practice): US coups Mexico (DEFCON 3 -> 2), triggering NORAD.
+    _load(play_phone, make_norad_state())
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      const L = app.engine.layout;
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {us_japan}, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.OPS_COUP, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.POINT_NODE, primary_id: {mexico}, secondary_id: 0, flags: 0 }}, 2);
+      app.update(false);
+      const step = app.session.steps.length;
+      app.showOutcomeRange(step, step, "What happened", false, "US");
+    }}""")
+
+    # US's coup outcome modal flags NORAD triggered before closing.
+    us_sheet = play_phone.locator("#play-sheet")
+    assert us_sheet.is_visible()
+    assert us_sheet.locator(".outcome-norad").count() == 1
+    assert "NORAD triggered" in us_sheet.locator(".outcome-norad").inner_text()
+    play_phone.click("#play-sheet [data-close-sheet]")
+
+    # US's HUD shows NORAD badge, dedicated blue .norad-alert prompt, and no die selector.
+    assert play_phone.inner_text("#decision-type-badge").strip() == "NORAD"
+    norad_alert = play_phone.locator("#decision-body .norad-alert")
+    assert norad_alert.count() == 1
+    alert_text = norad_alert.inner_text()
+    assert "NORAD Triggered (DEFCON → 2)" in alert_text, alert_text
+    assert "1 US Influence" in alert_text, alert_text
+    assert play_phone.locator("#decision-body .die-roll-selector-container").count() == 0
+    assert "NORAD" in play_phone.inner_text("#play-status")
+
+    # Opening Asia region in grid view tags Pakistan '+1 NORAD' instead of generic 'Choose'.
+    play_phone.click(".tile[data-region='Asia']")
+    play_phone.click("[data-region-view='grid']")
+    pak_act = play_phone.locator(f".ccard[data-target='{pakistan}'] .ccard-act").inner_text()
+    assert pak_act.strip() == "+1 NORAD", pak_act
+
+    # 2. USSR online perspective: while waiting on US's NORAD placement, then after US places in Pakistan.
+    play_phone.click("[data-back]")
+    _load(play_phone, make_norad_state())
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      app.practice = false;
+      app.online = {{
+        side: "USSR", seed: 7, status: "online",
+        online: {{ US: true, USSR: true }}, seen: {{ US: "here", USSR: "here" }},
+        abandoned: null, headline: null, push() {{}},
+      }};
+      app.update(false);
+      const L = app.engine.layout;
+      const from1 = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.SELECT_CARD, primary_id: {us_japan}, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.OPS_COUP, secondary_id: 0, flags: 0 }}, 0);
+      app.session.apply({{ decision_type: L.decision_types.POINT_NODE, primary_id: {mexico}, secondary_id: 0, flags: 0 }}, 2);
+      const to1 = app.session.steps.length;
+      app.committed = to1;
+      app.update(false);
+      app.onLiveMoves({{ from: from1, to: to1, by: "US", resolvedHeadline: false }});
+    }}""")
+
+    # Status bar explicitly says US to move — NORAD, and Board shows the NORAD waiting banner.
+    status_waiting = play_phone.inner_text("#play-status")
+    assert "US to move — NORAD" in status_waiting, status_waiting
+    assert play_phone.locator("#play-status .status-norad").count() == 1
+    waiting_banner = play_phone.locator(".norad-waiting")
+    assert waiting_banner.count() == 1
+    assert "NORAD" in waiting_banner.inner_text() and "DEFCON → 2" in waiting_banner.inner_text()
+
+    # Live move modal shows the NORAD triggered pill while waiting (and NOT 'your move' yet).
+    sheet = play_phone.locator("#play-sheet")
+    assert sheet.is_visible()
+    assert sheet.locator(".outcome-norad").count() == 1
+    assert "NORAD triggered" in sheet.locator(".outcome-norad").inner_text()
+    assert sheet.locator(".outcome-your-move").count() == 0
+
+    # US now places +1 US Influence in Pakistan via NORAD -> extends modal in place and hands turn to USSR.
+    play_phone.evaluate(f"""() => {{
+      const app = window.__play;
+      const L = app.engine.layout;
+      const from2 = app.session.steps.length + 1;
+      app.session.apply({{ decision_type: L.decision_types.POINT_NODE, primary_id: {pakistan}, secondary_id: 0, flags: 0 }}, 0);
+      const to2 = app.session.steps.length;
+      app.committed = to2;
+      app.update(false);
+      app.onLiveMoves({{ from: from2, to: to2, by: "US", resolvedHeadline: false }});
+    }}""")
+
+    assert sheet.is_visible()
+    assert sheet.locator(".outcome-your-move").count() == 1
+    assert sheet.locator(".outcome-norad").count() == 0
+    modal_parts = sheet.locator(".outcome-item .entry-part")
+    assert modal_parts.count() == 2
+    assert "Ops: Coup" in modal_parts.nth(0).inner_text()
+    assert "Mexico" in modal_parts.nth(0).inner_text()
+    assert "DEFCON 3→2" in modal_parts.nth(0).inner_text()
+    assert modal_parts.nth(1).get_attribute("data-part-resolving") == str(norad_id)
+    modal_norad_text = modal_parts.nth(1).inner_text()
+    assert "NORAD" in modal_norad_text and "DEFCON → 2" in modal_norad_text and "Pakistan +1" in modal_norad_text, modal_norad_text
+
+    # Close modal: waiting banner is gone, status says 'your move', and 'Since your last move' shows both parts.
+    play_phone.click("#play-sheet [data-close-sheet]")
+    assert play_phone.locator(".norad-waiting").count() == 0
+    assert "your move" in play_phone.inner_text("#play-status")
+    since_parts = play_phone.locator(".happened .entry .entry-part")
+    assert since_parts.count() == 2
+    assert "Ops: Coup" in since_parts.nth(0).inner_text() and "Mexico +1" in since_parts.nth(0).inner_text()
+    assert since_parts.nth(1).get_attribute("data-part-resolving") == str(norad_id)
+    assert "NORAD" in since_parts.nth(1).inner_text() and "DEFCON → 2" in since_parts.nth(1).inner_text()
+    assert "Pakistan +1" in since_parts.nth(1).inner_text()
+
+    # History tab also clearly separates Ops: Coup from NORAD, and tapping expands 'NORAD (#106) — US'.
+    play_phone.click("button.play-tab[data-tab='history']")
+    hist_entry = play_phone.locator(".entry").first
+    hist_parts = hist_entry.locator(".entry-part")
+    assert hist_parts.count() == 2
+    assert "Ops: Coup" in hist_parts.nth(0).inner_text()
+    assert "NORAD" in hist_parts.nth(1).inner_text() and "Pakistan +1" in hist_parts.nth(1).inner_text()
+    assert hist_entry.locator(".entry-part-norad .norad-trigger-tag").inner_text().strip() == "DEFCON → 2"
+    hist_entry.locator(".entry-head").click()
+    expanded = hist_entry.locator(".entry-lines").inner_text()
+    assert "NORAD (#106) — US" in expanded and "Pakistan Influence: US: 1 -> 2 (+1)" in expanded, expanded
+
+
+
 
 

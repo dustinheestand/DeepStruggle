@@ -13,8 +13,8 @@ import { startOnlineGame, nextTurnNote } from "../../../web/ui/src/game/online_s
 import { renderEnglish } from "../../../web/ui/src/i18n";
 import { cardsIn, lineEnglish } from "../../../web/ui/src/game/log";
 import {
-  REGIONS, SCORING_VALUES, countriesById, roundsIn, history, notableLines, outcomeForSteps, regionCounts, revealed,
-  sinceLastMove,
+  NORAD_CARD_ID, REGIONS, SCORING_VALUES, countriesById, roundsIn, history, notableLines, outcomeForSteps, regionCounts,
+  revealed, sinceLastMove,
 } from "../../../web/ui/src/play/summary";
 
 const engine = await WasmEngine.load(pathToFileURL(process.argv[2]).href);
@@ -510,6 +510,138 @@ const turnEndKnownOk = (() => {
   return true;
 })();
 
+// 6. NORAD triggered by same-player Ops Coup, same-player own Event (Duck and Cover), and
+//    opponent Ops Coup: History, Since your last move, sliced outcome modals, expanded log lines,
+//    and turn notifications all separate and label NORAD clearly.
+const US_JAPAN = 27, DUCK_AND_COVER = 4;
+const CANADA = 0, MEXICO = 64, PAKISTAN = 32;
+const NORAD_BIT = 2 ** 33;
+
+const noradSamePlayerCoupOk = (() => {
+  const sess = makeActionRoundSession(10, 1, [US_JAPAN, 1, 2], [3, 4], save => {
+    save.defcon = 3;
+    save.persistent_effects = Number(BigInt(save.persistent_effects as number) | BigInt(NORAD_BIT));
+    const us = save.us_influence as number[];
+    const ussr = save.ussr_influence as number[];
+    us[CANADA] = 4; ussr[CANADA] = 0;
+    us[MEXICO] = 0; ussr[MEXICO] = 1;
+    us[PAKISTAN] = 1; ussr[PAKISTAN] = 0;
+  });
+  applyMust(sess, DT.SELECT_CARD, US_JAPAN);
+  applyMust(sess, DT.SELECT_PLAY_MODE, RES.OPS_COUP);
+  const coupErr = sess.apply({ decision_type: DT.POINT_NODE, primary_id: MEXICO, secondary_id: 0, flags: 0 }, 2);
+  if (coupErr) throw new Error(coupErr);
+  const coupStep = sess.steps.length;
+  // Engine paused on NORAD for US.
+  if (sess.state().decision_context.resolving_card !== NORAD_CARD_ID) return false;
+  applyMust(sess, DT.POINT_NODE, PAKISTAN);
+  const noradStep = sess.steps.length;
+  const note = nextTurnNote(engine, sess.state(), "US", "USSR");
+  const ussrLogs = redactState(sess.state(), "USSR").action_logs || [];
+  const hist = history(engine, sess.start!, sess.steps, ussrLogs);
+  const entry = hist[hist.length - 1];
+  const since = sinceLastMove(hist, ussrLogs, "USSR");
+  // Sliced outcome covering [coupStep, noradStep] (as when live modal extends from coup into NORAD).
+  const slicedOut = outcomeForSteps(engine, sess.start!, sess.steps, ussrLogs, coupStep, noradStep);
+  // Single-step outcome covering only [noradStep].
+  const noradOnlyOut = outcomeForSteps(engine, sess.start!, sess.steps, ussrLogs, noradStep, noradStep);
+
+  const p0 = entry.parts[0], p1 = entry.parts[1];
+  return (
+    entry.parts.length === 2 &&
+    p0.player === "US" &&
+    renderEnglish(p0.label!) === "Ops: Coup" &&
+    !p0.resolving &&
+    p0.upshot.countries.some(c => c.id === MEXICO && c.us > 0) &&
+    !p0.upshot.countries.some(c => c.id === PAKISTAN) &&
+    JSON.stringify(p0.upshot.defcon) === "[3,2]" &&
+    p0.facts.some(l => l.mark === "🎲") &&
+    p1.player === "US" &&
+    p1.resolving === NORAD_CARD_ID &&
+    renderEnglish(p1.label!) === "NORAD" &&
+    p1.upshot.countries.length === 1 &&
+    p1.upshot.countries[0].id === PAKISTAN &&
+    p1.upshot.countries[0].us === 1 &&
+    since.length === 1 &&
+    since[0].parts.length === 2 &&
+    since[0].parts[1].resolving === NORAD_CARD_ID &&
+    slicedOut.length === 1 &&
+    slicedOut[0].parts.length === 2 &&
+    renderEnglish(slicedOut[0].parts[0].label!) === "Ops: Coup" &&
+    slicedOut[0].parts[0].rolls.length === 1 &&
+    slicedOut[0].parts[1].resolving === NORAD_CARD_ID &&
+    renderEnglish(slicedOut[0].parts[1].label!) === "NORAD" &&
+    slicedOut[0].parts[1].upshot.countries.some(c => c.id === PAKISTAN && c.us === 1) &&
+    noradOnlyOut.length === 1 &&
+    noradOnlyOut[0].parts.length === 1 &&
+    noradOnlyOut[0].parts[0].resolving === NORAD_CARD_ID &&
+    renderEnglish(noradOnlyOut[0].parts[0].label!) === "NORAD" &&
+    entry.entry.lines.map(lineEnglish).some(l => l.includes("NORAD (#106) — US")) &&
+    note.includes("+ NORAD")
+  );
+})();
+
+const noradSamePlayerOwnEventOk = (() => {
+  const sess = makeActionRoundSession(10, 1, [DUCK_AND_COVER, 1, 2], [3, 8], save => {
+    save.defcon = 3;
+    save.persistent_effects = Number(BigInt(save.persistent_effects as number) | BigInt(NORAD_BIT));
+    const us = save.us_influence as number[];
+    const ussr = save.ussr_influence as number[];
+    us[CANADA] = 4; ussr[CANADA] = 0;
+    us[PAKISTAN] = 1; ussr[PAKISTAN] = 0;
+  });
+  applyMust(sess, DT.SELECT_CARD, DUCK_AND_COVER);
+  applyMust(sess, DT.SELECT_PLAY_MODE, RES.EVENT);
+  if (sess.state().decision_context.resolving_card !== NORAD_CARD_ID) return false;
+  applyMust(sess, DT.POINT_NODE, PAKISTAN);
+  const ussrLogs = redactState(sess.state(), "USSR").action_logs || [];
+  const hist = history(engine, sess.start!, sess.steps, ussrLogs);
+  const entry = hist[hist.length - 1];
+  return (
+    entry.parts.length === 2 &&
+    entry.parts[0].player === "US" &&
+    renderEnglish(entry.parts[0].label!) === "Duck and Cover" &&
+    entry.parts[0].upshot.vp === 3 &&
+    JSON.stringify(entry.parts[0].upshot.defcon) === "[3,2]" &&
+    entry.parts[1].player === "US" &&
+    entry.parts[1].resolving === NORAD_CARD_ID &&
+    renderEnglish(entry.parts[1].label!) === "NORAD" &&
+    entry.parts[1].upshot.countries.some(c => c.id === PAKISTAN && c.us === 1) &&
+    entry.entry.lines.map(lineEnglish).some(l => l.includes("NORAD (#106) — US"))
+  );
+})();
+
+const noradOpponentCoupOk = (() => {
+  const sess = makeActionRoundSession(10, -1, [1, 2], [RED_SCARE, 3, 4], save => {
+    save.defcon = 3;
+    save.persistent_effects = Number(BigInt(save.persistent_effects as number) | BigInt(NORAD_BIT));
+    const us = save.us_influence as number[];
+    const ussr = save.ussr_influence as number[];
+    us[CANADA] = 4; ussr[CANADA] = 0;
+    us[IRAN] = 2; ussr[IRAN] = 0;
+    us[PAKISTAN] = 1; ussr[PAKISTAN] = 0;
+  });
+  applyMust(sess, DT.SELECT_CARD, RED_SCARE);
+  applyMust(sess, DT.SELECT_PLAY_MODE, RES.OPS_COUP);
+  const coupErr = sess.apply({ decision_type: DT.POINT_NODE, primary_id: IRAN, secondary_id: 0, flags: 0 }, 4);
+  if (coupErr) throw new Error(coupErr);
+  if (sess.state().decision_context.resolving_card !== NORAD_CARD_ID) return false;
+  applyMust(sess, DT.POINT_NODE, PAKISTAN);
+  const note = nextTurnNote(engine, sess.state(), "US", "USSR");
+  const ussrLogs = redactState(sess.state(), "USSR").action_logs || [];
+  const hist = history(engine, sess.start!, sess.steps, ussrLogs);
+  const entry = hist[hist.length - 1];
+  return (
+    entry.parts.length === 2 &&
+    entry.parts[0].player === "USSR" &&
+    entry.parts[1].player === "US" &&
+    entry.parts[1].resolving === NORAD_CARD_ID &&
+    renderEnglish(entry.parts[1].label!) === "NORAD" &&
+    entry.parts[1].upshot.countries.some(c => c.id === PAKISTAN && c.us === 1) &&
+    note === "US resolved NORAD (#106)"
+  );
+})();
+
 const checks = {
   entries: h.length > 20,
   regions_told: h.some(e => e.upshot.regions.length > 0),
@@ -534,6 +666,9 @@ const checks = {
   outcome_turn_end_cross: outcomeTurnEndCrossOk,
   outcome_multi_and_hl: outcomeMultiAndHlOk,
   turn_end_known_draws: turnEndKnownOk,
+  norad_same_player_coup: noradSamePlayerCoupOk,
+  norad_same_player_own_event: noradSamePlayerOwnEventOk,
+  norad_opponent_coup: noradOpponentCoupOk,
   reveals: reveals > 0,
   scoring_values: scoringValuesOk,
   rounds: roundsOk && roundsSeen > 0,

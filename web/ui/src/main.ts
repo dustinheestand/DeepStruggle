@@ -47,7 +47,7 @@ import {
   viewForSimultaneousHeadline,
 } from "./game/online_session";
 import { escapeHtml, num } from "./html";
-import { bindLanguageSelects, initLanguage, onLanguageChange, sideName, t } from "./i18n";
+import { bindLanguageSelects, cardName, initLanguage, onLanguageChange, sideName, t } from "./i18n";
 
 /** Pause before an auto-played move, long enough to see each one land. */
 const AUTO_PLAY_DELAY_MS = 350;
@@ -1709,8 +1709,14 @@ export class TSApp {
         const p = this.engine.decisionPlayer();
         const mover: Seat | "" = p > 0 ? "US" : p < 0 ? "USSR" : "";
         mine = mover === me;
-        if (mine) parts.push(t("app:online.yourMove"));
-        else if (mover) parts.push(t("app:online.theirMove", { side: sideName(mover) }));
+        const rc = this.liveState?.decision_context?.resolving_card ?? 0;
+        const ev = rc === this.engine.layout.card_ids.EAGLE_BEAR_LANDED_DISCARD
+          ? t("app:play.turnEndDiscard")
+          : rc >= 1 && rc <= 110
+            ? cardName(rc, this.liveState?.decision_context?.resolving_card_name || this.engine.cardName(rc))
+            : "";
+        if (mine) parts.push(ev ? t("app:online.yourMoveEvent", { event: ev }) : t("app:online.yourMove"));
+        else if (mover) parts.push(ev ? t("app:online.theirMoveEvent", { side: sideName(mover), event: ev }) : t("app:online.theirMove", { side: sideName(mover) }));
       }
     }
     el.textContent = parts.join(" · ");

@@ -445,7 +445,8 @@ export function groupLog(items: ActionLogItem[]): LogEntry[] {
         segment = resolving;
         segmentPlayer = item.player;
         // Which Event the lines below are, unless the play is that card's own Event.
-        const ownEvent = kind === "play" && modes.length === 1 && modes[0].key === "log:mode.event";
+        const ownEvent = kind === "play" && modes.length === 1 && modes[0].key === "log:mode.event"
+          && resolving === (anchor?.cards?.[0] ?? 0);
         if (resolving && item.resolving_name && !ownEvent && (resolving !== prevSegment || playerChanged)) {
           add(logLine("▸", "log:entry.eventOf", { card: cardArg(resolving, item.resolving_name), id: resolving, side: sideArg(item.player) }), null);
         }

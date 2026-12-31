@@ -87,6 +87,8 @@
   "loadingEngine": "正在加载游戏引擎……",
   "hidden": {
     "toMove": "轮到<strong>{{player}}</strong>——{{phase}}。",
+    "toMoveEvent": "轮到<strong>{{player}}</strong>——<em>{{event}}</em>（{{phase}}）。",
+    "toMoveNorad": "轮到<strong>{{player}}</strong>——<em>北美防空司令部</em>（核危机降至 2 级：放置 1 点美国影响力）。",
     "note": "{{view}}视角隐藏此方的选项；模型会自动操作此方。"
   },
   "prompt": {
@@ -161,5 +163,10 @@
     "coupBannerLose": "☠ <strong>古巴导弹危机生效中：</strong>对任意国家发动政变都将引发<strong>热核战争并导致你输掉游戏！</strong>如需政变，请先取消古巴导弹危机。",
     "confirmThermonuclear": "⚠ 警告：古巴导弹危机正在生效！\n\n对{{target}}发动政变将引发热核战争，你将输掉游戏。\n\n确定继续吗？",
     "confirmDefconThermonuclear": "⚠ 警告：核危机等级为 {{defcon}}，且{{target}}是战场国！\n\n对{{target}}发动政变将引发热核战争，你将输掉游戏。\n\n确定继续吗？"
+  },
+  "norad": {
+    "badge": "北美防空司令部",
+    "title": "北美防空司令部触发（核危机 → 2）",
+    "prompt": "<strong>{{player}}：</strong>本行动轮内核危机降至 2 级且美国控制加拿大。请在任意已有美国影响力的国家添加 <strong>1 点美国影响力</strong>："
   }
 }

@@ -9,6 +9,7 @@ import { cardDescription, cardName, countryName, regionName, render, sideName, t
 import { enumLabel } from "./i18n/enums";
 
 const CARD_META = new Map(CARDS_METADATA.map(c => [c.id, c]));
+const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
 
 /** Where a card an event offers sits, in words ("Drawn", "Discard pile", "US hand", ...). */
 function whereLabel(loc: string | undefined): string {
@@ -185,16 +186,29 @@ export class ActionHud {
     const card = (name: string) => L.card_ids[name] ?? -1;
 
     const cmcPayoff = state.view_hidden_decision ? null : cmcPayoffDecision(state);
+    const resolvingHidden = num(ctx.resolving_card || 0);
+    const isNoradPoint = !state.view_hidden_decision && dType === L.decision_types.POINT_NODE && resolvingHidden === NORAD_CARD_ID;
 
     if (badgeEl) {
-      badgeEl.textContent = cmcPayoff ? t("hud:cmc.badge") : enumLabel("decision", dTypeName);
+      badgeEl.textContent = cmcPayoff ? t("hud:cmc.badge")
+        : isNoradPoint ? t("hud:norad.badge")
+        : enumLabel("decision", dTypeName);
       badgeEl.className = `badge badge-${playerRaw.toLowerCase().replace(/[^a-z]/g, "")}`;
     }
 
     // A player's view while the other side decides (game/view.ts): its options are its own.
     if (state.view_hidden_decision) {
+      let toMoveHtml: string;
+      if (resolvingHidden === NORAD_CARD_ID) {
+        toMoveHtml = t("hud:hidden.toMoveNorad", { player });
+      } else if (resolvingHidden >= 1 && resolvingHidden <= 110) {
+        const evName = escapeHtml(ctx.resolving_card_name ? cardName(resolvingHidden, ctx.resolving_card_name) : t("hud:cardNumber", { id: resolvingHidden }));
+        toMoveHtml = t("hud:hidden.toMoveEvent", { player, event: evName, phase: escapeHtml(enumLabel("phase", phaseName)) });
+      } else {
+        toMoveHtml = t("hud:hidden.toMove", { player, phase: escapeHtml(enumLabel("phase", phaseName)) });
+      }
       this.container.innerHTML = `<div class="hud-waiting">
-        <div>${t("hud:hidden.toMove", { player, phase: escapeHtml(enumLabel("phase", phaseName)) })}</div>
+        <div>${toMoveHtml}</div>
         <div class="hud-waiting-note">${this.online ? t("hud:hidden.noteOnline") : t("hud:hidden.note", { view: escapeHtml(sideName(String(state.view))) })}</div>
       </div>`;
       return;
@@ -401,6 +415,14 @@ export class ActionHud {
       if (phaseName === "SETUP") {
         const region = regionName(playerRaw === "USSR" ? "Eastern Europe" : "Western Europe");
         promptText = t("hud:prompt.setup", { player, region, remaining });
+      } else if (resolving === NORAD_CARD_ID) {
+        promptText = `
+          <div class="norad-alert">
+            <div class="norad-alert-title">${t("hud:norad.title")}</div>
+            <div>${t("hud:norad.prompt", { player })}</div>
+          </div>
+        `;
+        showDieSelector = false;
       } else if (resolving > 0) {
         const resCard = escapeHtml(ctx.resolving_card_name ? cardName(resolving, ctx.resolving_card_name) : t("hud:cardNumber", { id: resolving }));
         promptText = `${coupBanner}${t("hud:prompt.resolvingEvent", { player, card: resCard, remaining })}`;

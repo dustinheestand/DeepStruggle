@@ -51,9 +51,9 @@ import { ABBR, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
 import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
 import { endingLabel } from "../i18n/enums";
 import {
-  Count, HistoryEntry, HistoryPart, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS, SE_ASIA, Upshot,
-  cardWhere, countText, history, isEmptyUpshot, isSeaScoringRemoved, notableLines, outcomeForSteps, regionCountries,
-  regionCounts, revealed, roundsIn, SCORING_VALUES, sinceLastMove, spaceAbilities,
+  Count, HistoryEntry, HistoryPart, NORAD_CARD_ID, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS,
+  SE_ASIA, Upshot, cardWhere, countText, history, isEmptyUpshot, isSeaScoringRemoved, notableLines, outcomeForSteps,
+  regionCountries, regionCounts, revealed, roundsIn, SCORING_VALUES, sinceLastMove, spaceAbilities,
 } from "./summary";
 
 type Tab = "board" | "hand" | "history";
@@ -489,7 +489,15 @@ class PlayApp {
     const picked = sim && snap.headline?.at === snap.steps.length && !!snap.headline.mine;
     const d = sim ? (picked ? otherSeat(snap.side) : snap.side) : deciderOf(s);
     const mine = d === snap.side;
-    const who = mine ? `<b>${t("app:online.yourMove")}</b>` : d ? t("app:online.theirMove", { side: sideName(d) }) : "";
+    const rc = sim ? 0 : (s.decision_context.resolving_card ?? 0);
+    const ev = rc === e.layout.card_ids.EAGLE_BEAR_LANDED_DISCARD
+      ? escapeHtml(t("app:play.turnEndDiscard"))
+      : rc >= 1 && rc <= 110
+        ? escapeHtml(cardName(rc, s.decision_context.resolving_card_name || e.cardName(rc)))
+        : "";
+    const who = mine
+      ? `<b>${ev ? t("app:online.yourMoveEvent", { event: ev }) : t("app:online.yourMove")}</b>`
+      : d ? (ev ? t("app:online.theirMoveEvent", { side: sideName(d), event: ev }) : t("app:online.theirMove", { side: sideName(d) })) : "";
     return { html: `T${s.turn} ${round} · ${vpText} · ${who}`, mine, over: false };
   }
 
@@ -1293,8 +1301,20 @@ class PlayApp {
     const yourMoveBadge = showYourMove && this.canMove() && !this.over
       ? `<span class="outcome-your-move">${t("app:online.yourMove")}</span>`
       : "";
+    let pendingEventBadge = "";
+    if (!this.over) {
+      if (this.full.decision_context.resolving_card === NORAD_CARD_ID) {
+        pendingEventBadge = `<span class="outcome-waiting-event outcome-norad">${t("app:play.noradPendingBadge", { side: escapeHtml(sideName("US")) })}</span>`;
+      } else if (showYourMove && !this.canMove()) {
+        const d = deciderOf(this.full);
+        const evHtml = this.resolvingEventHtml(this.full, false);
+        if (d && evHtml) {
+          pendingEventBadge = `<span class="outcome-waiting-event">${t("app:online.theirMoveEvent", { side: escapeHtml(sideName(d)), event: evHtml })}</span>`;
+        }
+      }
+    }
     this.outcomeRange = { from, to };
-    this.sheet(`<div class="outcome-head"><h2>${titleHtml}</h2>${yourMoveBadge}</div>
+    this.sheet(`<div class="outcome-head"><h2>${titleHtml}</h2>${pendingEventBadge}${yourMoveBadge}</div>
       <div class="outcome-items">${items.map(item => this.outcomeItemHtml(item)).join("")}</div>
       <button class="btn btn-primary btn-big outcome-ok" data-close-sheet>${t("app:play.ok")}</button>`, "outcome");
   }
@@ -1318,12 +1338,15 @@ class PlayApp {
 
   private outcomePartHtml(p: OutcomePart): string {
     const sCls = sideCls(p.player);
+    const isNorad = p.resolving === NORAD_CARD_ID;
+    const noradTag = isNorad ? `<span class="norad-trigger-tag">${t("app:play.noradTriggerTag")}</span>` : "";
     const head = sCls || p.label
       ? `<div class="entry-part-head">
           ${sCls ? `<span class="entry-side ${sCls}">${sideName(p.player)}</span>` : ""}
-          ${p.label ? `<span class="entry-part-label">${messageHtml(p.label)}</span>` : ""}</div>`
+          ${p.label ? `<span class="entry-part-label">${messageHtml(p.label)}</span>` : ""}
+          ${noradTag}</div>`
       : "";
-    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"}" data-part-player="${escapeHtml(p.player)}">
+    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"}${isNorad ? " entry-part-norad" : ""}" data-part-player="${escapeHtml(p.player)}"${p.resolving ? ` data-part-resolving="${p.resolving}"` : ""}>
       ${head}
       ${this.outcomeRollsHtml(p.rolls)}
       ${this.upshotHtml(p.upshot)}
@@ -1498,13 +1521,30 @@ class PlayApp {
     return meta ? cardSpan(id, cardName(id, meta.name)) : escapeHtml(t("hud:pass.default"));
   }
 
+  /** Name of the public Event currently resolving (if any), optionally as a clickable card ref. */
+  private resolvingEventHtml(s: GameState, clickable: boolean): string | null {
+    const rc = s.decision_context?.resolving_card ?? 0;
+    if (rc <= 0) return null;
+    if (rc === this.engine.layout.card_ids.EAGLE_BEAR_LANDED_DISCARD) {
+      return escapeHtml(t("app:play.turnEndDiscard"));
+    }
+    if (rc >= 1 && rc <= 110) {
+      const name = cardName(rc, s.decision_context.resolving_card_name || this.engine.cardName(rc));
+      return clickable ? cardSpan(rc, name) : escapeHtml(name);
+    }
+    return null;
+  }
+
   private renderStatus() {
     const el = document.getElementById("play-status")!;
     const g = this.online;
     let mine = false;
     let text = "";
     if (this.practice) {
-      text = t("app:play.practiceStatus", { side: sideName(this.viewSide) });
+      const evHtml = this.full && !this.full.is_terminal ? this.resolvingEventHtml(this.full, true) : null;
+      const isNorad = this.full?.decision_context?.resolving_card === NORAD_CARD_ID;
+      text = t("app:play.practiceStatus", { side: sideName(this.viewSide) })
+        + (evHtml ? ` — ${isNorad ? `<span class="status-norad">${evHtml}</span>` : evHtml}` : "");
       mine = true;
     } else if (g) {
       const parts: string[] = [];
@@ -1540,8 +1580,16 @@ class PlayApp {
         } else {
           const d = deciderOf(this.full);
           mine = d === g.side;
-          if (mine) parts.push(`<b>${t("app:online.yourMove")}</b>`);
-          else if (d) parts.push(t("app:online.theirMove", { side: sideName(d) }));
+          const evRaw = this.resolvingEventHtml(this.full, true);
+          const isNorad = this.full.decision_context.resolving_card === NORAD_CARD_ID;
+          const evHtml = evRaw && isNorad ? `<span class="status-norad">${evRaw}</span>` : evRaw;
+          if (mine) {
+            parts.push(`<b>${evHtml ? t("app:online.yourMoveEvent", { event: evHtml }) : t("app:online.yourMove")}</b>`);
+          } else if (d) {
+            parts.push(evHtml
+              ? t("app:online.theirMoveEvent", { side: sideName(d), event: evHtml })
+              : t("app:online.theirMove", { side: sideName(d) }));
+          }
         }
       }
       text = parts.join(" · ");
@@ -1736,10 +1784,19 @@ class PlayApp {
     });
   }
 
+  private noradWaitingHtml(): string {
+    if (!this.shown || this.canMove() || this.over) return "";
+    if (this.shown.decision_context.resolving_card !== NORAD_CARD_ID) return "";
+    return `<div class="norad-waiting">${t("app:play.noradWaiting", {
+      card: cardSpan(NORAD_CARD_ID, cardName(NORAD_CARD_ID, "NORAD")),
+      side: `<span class="us">${escapeHtml(sideName("US"))}</span>`,
+    })}</div>`;
+  }
+
   private renderMain() {
     if (this.tab === "hand") this.main().innerHTML = this.handHtml();
     else if (this.tab === "history") this.main().innerHTML = this.historyHtml();
-    else this.main().innerHTML = this.region ? this.regionHtml(this.region) : this.boardHtml();
+    else this.main().innerHTML = this.noradWaitingHtml() + (this.region ? this.regionHtml(this.region) : this.boardHtml());
   }
 
   // ---- board ----------------------------------------------------------------------------------
@@ -1992,6 +2049,7 @@ class PlayApp {
     const L = this.engine.layout;
     const mode = s.decision_context.op_mode;
     const verb = cmcPayoffDecision(s) ? t("app:play.cmcCancelShort")
+      : s.decision_context.resolving_card === NORAD_CARD_ID ? t("app:play.noradAddShort")
       : mode === L.op_modes.COUP ? t("app:play.coup")
       : mode === L.op_modes.REALIGN ? t("app:play.realign")
       : s.decision_context.resolving_card ? t("app:play.choose") : "+1";
@@ -2185,10 +2243,13 @@ class PlayApp {
 
   private partHtml(p: HistoryPart, open: boolean, pending: boolean): string {
     const sCls = sideCls(p.player);
+    const isNorad = p.resolving === NORAD_CARD_ID;
+    const noradTag = isNorad ? `<span class="norad-trigger-tag">${t("app:play.noradTriggerTag")}</span>` : "";
     const head = sCls || p.label || pending
       ? `<div class="entry-part-head">
           ${sCls ? `<span class="entry-side ${sCls}">${sideName(p.player)}</span>` : ""}
           ${p.label ? `<span class="entry-part-label">${messageHtml(p.label)}</span>` : ""}
+          ${noradTag}
           ${pending ? `<span class="chip">${t("app:play.notSent")}</span>` : ""}</div>`
       : "";
     const extra = open ? ""
@@ -2196,7 +2257,7 @@ class PlayApp {
       : isEmptyUpshot(p.upshot) && p.notes.length
         ? `<div class="facts entry-part-notes">${p.notes.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>`
       : "";
-    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"} ${pending ? "entry-part-pending" : ""}" data-part-player="${escapeHtml(p.player)}">
+    return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"}${isNorad ? " entry-part-norad" : ""} ${pending ? "entry-part-pending" : ""}" data-part-player="${escapeHtml(p.player)}"${p.resolving ? ` data-part-resolving="${p.resolving}"` : ""}>
       ${head}
       ${this.upshotHtml(p.upshot)}
       ${extra}
@@ -2208,7 +2269,8 @@ class PlayApp {
     const when = e.phase === "SETUP" ? t("app:play.setup") : e.phase === "HEADLINE" ? `T${e.turn} ${t("app:play.headline")}`
       : e.phase === "TURN_END" ? `T${e.turn}` : `T${e.turn} AR${e.ar}`;
     const isStepPending = (step: number) => !!this.online && Math.min(step, this.session.steps.length) > this.committed;
-    const showParts = !!h.sliced || h.parts.length > 1 || (h.parts.length === 1 && h.parts[0].player !== e.player);
+    const showParts = !!h.sliced || h.parts.length > 1
+      || (h.parts.length === 1 && (h.parts[0].player !== e.player || h.parts[0].resolving === NORAD_CARD_ID));
     const entryPending = showParts
       ? h.parts.length > 0 && h.parts.every(p => isStepPending(p.lastStep))
       : isStepPending(h.step);

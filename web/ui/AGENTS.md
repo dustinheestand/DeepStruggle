@@ -259,6 +259,10 @@ web/ui/
      Revolution with US Influence in one of its eight countries. The session sets
      `legal_actions.can_confirm_done` from the flat mask, and the panel then offers "✓ Done — no
      eligible target left" (`tests/web/test_e2e_muslim_revolution.py`).
+   - **NORAD waiting clarity, HUD prompt, and same-player event splitting (`action_hud.ts`, `play/summary.ts`, `play/main.ts`, `game/log_view.ts`, `game/online_session.ts`)**:
+     - While an opponent (or either side) resolves a public `resolving_card` (such as NORAD `#106`), `#play-status` (on `play.html` and the games list), `#online-status` (on `index.html`), and `ActionHud`'s waiting panel include the resolving Event name (e.g. `US to move — NORAD`), and `play.html` adds a blue `.norad-waiting` callout on the Board tab plus an `.outcome-norad` pill in the live outcome modal while US's NORAD placement is pending.
+     - For US's own NORAD `POINT_NODE` decision, `ActionHud` sets the badge to *NORAD*, renders a blue `.norad-alert` prompt explaining that DEFCON moved to 2 while US controls Canada (`showDieSelector = false`), and `play.html` tags legal countries `+1 NORAD`.
+     - `summary.ts` (`startsNewRun`, shared by `buildParts` and `outcomeForSteps`) splits an Action Round or Headline whenever either the acting player OR the resolving Event changes (keeping a card's `play`/`mode` prelude attached to its own Event), so same-player Ops Coup + NORAD or own Event (e.g. Duck and Cover) + NORAD render as two distinct labeled parts across History, *Since your last move*, and the outcome modal — with NORAD parts highlighted (`.entry-part-norad`) and tagged `DEFCON → 2` (`.norad-trigger-tag`). `log_view.ts` checks `resolving === playedCard` before suppressing `▸ <Card> (#id) — <Side>`, and `online_session.ts nextTurnNote` appends `+ NORAD` when NORAD triggers inside the phasing player's Action Round.
    - **Cuban Missile Crisis prompts and thermonuclear-coup warnings (`game/cmc.ts`, `action_hud.ts`, `play/main.ts`, `main.ts`)**:
      - Human seats play `obs_features::STRICT_CMC` (`PERSON_RULES`), so couping while Cuban Missile Crisis stands against you never auto-removes influence and instead immediately loses the game (`CMC_SUICIDE_LOSS`).
      - On a `POINT_NODE` payoff decision (`resolving_card === 40`, the start-of-round optional cancel offer), the badge reads *CUBAN MISSILE CRISIS* and a `.cmc-alert` banner explains that any coup causes thermonuclear war unless CMC is canceled first, with the primary *Keep Cuban Missile Crisis active — play Action Round* button first and danger-styled *Cancel CMC: remove 2 … Influence from …* buttons below showing exact `from → to` and a `loses control` badge when applicable (region cards in `play.html` tag eligible countries `-2 CMC`).
@@ -728,11 +732,13 @@ web/ui/
      gained or lost, VP, DEFCON -- and under it what the move did not fix (`notableLines`): every
      die, in short (`🎲 Coup Iran: USSR 4+3 = 7 vs 4 → success, +3`, `rollHtml`), a random discard
      (Five Year Plan, Terrorism), Missile Envy's exchange, a card chosen, taken, discarded, removed
-     or revealed -- not the play's own card. When more than one player acts in a play or Headline
-     (including an opponent's automatic Event before Ops on `eventThenOps`), the entry splits into
-     per-player `parts` (`.entry-parts` / `.entry-part`), each with its own side badge, label,
-     upshot and facts so opposite-side changes to the same country stay separate instead of
-     cancelling into one net delta; single-player plays stay flat. A tap shows the play's full
+     or revealed -- not the play's own card. When more than one player acts or the resolving Event
+     changes within a play or Headline (including an opponent's automatic Event before Ops on
+     `eventThenOps`, or NORAD `#106` triggered at the end of an Action Round), the entry splits into
+     labeled `parts` (`.entry-parts` / `.entry-part`; NORAD highlighted with `.entry-part-norad`
+     and a `DEFCON → 2` badge), each with its own side badge, label,
+     upshot and facts so separate events and opposite-side changes stay distinct instead of
+     merging into one net delta; simple single-event plays stay flat. A tap shows the play's full
      lines (`groupLog` also flushes board deltas when the acting player changes or after an
      automatic `eventThenOps` Event). Both whole-entry upshots and chained `parts` take the start
      to the end exactly, and every die is among the lines shown (`tests/web/test_play_summary.py`).

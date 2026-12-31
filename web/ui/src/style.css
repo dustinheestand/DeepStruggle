@@ -1426,6 +1426,22 @@ body.show-bg-labels .bg-pill { display: inline-flex; }
   font-weight: 700;
   margin-bottom: 3px;
 }
+.norad-alert {
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1.5px solid rgba(96, 165, 250, 0.78);
+  color: #DBEAFE;
+}
+.norad-alert-title {
+  font-weight: 700;
+  color: #EFF6FF;
+  margin-bottom: 3px;
+}
 .cmc-inline-warn {
   margin-top: 6px;
   padding: 5px 8px;

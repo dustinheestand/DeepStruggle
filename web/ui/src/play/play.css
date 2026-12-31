@@ -123,6 +123,10 @@ button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border:
 .play-status:empty { display: none; }
 .play-status.mine { color: var(--accent); }
 .play-status[data-status="desync"] { color: var(--ussr); }
+.status-norad {
+  color: #93c5fd;
+  font-weight: 700;
+}
 .play-tabs { display: flex; margin-top: 6px; }
 .play-tab {
   flex: 1;
@@ -190,6 +194,16 @@ body.play-starting .play-decision { display: none; }
 .effects { margin-top: 6px; }
 
 /* Since your last move */
+.norad-waiting {
+  background: rgba(59, 130, 246, 0.16);
+  border: 1.5px solid rgba(96, 165, 250, 0.65);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #dbeafe;
+}
 .happened {
   background: rgba(245, 158, 11, 0.07);
   border: 1px solid rgba(245, 158, 11, 0.35);
@@ -305,6 +319,22 @@ body.play-starting .play-decision { display: none; }
 .entry-part { border-left: 2px solid var(--border-color); padding: 2px 0 2px 8px; }
 .entry-part-us { border-left-color: var(--us); }
 .entry-part-ussr { border-left-color: var(--ussr); }
+.entry-part-norad {
+  background: rgba(59, 130, 246, 0.12);
+  border-left: 3px solid #60a5fa;
+  border-radius: 0 6px 6px 0;
+  padding: 4px 8px;
+}
+.norad-trigger-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 1.45;
+}
 .entry-part-pending { opacity: 0.75; border-left-style: dashed; }
 .entry-part-head { font-size: 13px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
 .entry-part-head .entry-side { margin-right: 0; }
@@ -399,6 +429,21 @@ body.play-starting .play-decision { display: none; }
 }
 .cmc-alert-title {
   font-weight: 700;
+  margin-bottom: 3px;
+}
+.norad-alert {
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1.5px solid rgba(96, 165, 250, 0.78);
+  color: #dbeafe;
+}
+.norad-alert-title {
+  font-weight: 700;
+  color: #eff6ff;
   margin-bottom: 3px;
 }
 .cmc-inline-warn {
@@ -1006,6 +1051,20 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
   border: 1px solid rgba(245, 158, 11, 0.45);
   border-radius: 10px;
   padding: 2px 8px;
+}
+.outcome-waiting-event {
+  font-size: 12px;
+  font-weight: 700;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 10px;
+  padding: 2px 8px;
+}
+.outcome-waiting-event.outcome-norad {
+  color: #bfdbfe;
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.65);
 }
 .outcome-items {
   display: flex;

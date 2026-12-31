@@ -22,6 +22,9 @@ import { SpaceBoxMetadata } from "../tracks_view";
 
 export type Side = "US" | "USSR";
 
+/** NORAD's card id, looked up by name from the rules table. */
+export const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
+
 /** The six regions in scoring-slot order (Region: Europe 0 .. South America 5); 6 is Southeast Asia. */
 export const REGIONS: ReadonlyArray<{ slot: number; name: string }> = [
   { slot: 0, name: "Europe" }, { slot: 1, name: "Asia" }, { slot: 2, name: "Middle East" },
@@ -110,6 +113,8 @@ export interface HistoryPart {
   player: string;
   /** What this player did inside the play (e.g. an Event card name or "Ops: Influence"). */
   label?: Message;
+  /** Card id of the Event resolved in this part (e.g. NORAD = 106), if any. */
+  resolving?: number;
   upshot: Upshot;
   /** Notable lines (dice, random discards, Missile Envy exchange, card choices/moves) from these steps. */
   facts: LogLine[];
@@ -151,7 +156,8 @@ function otherSide(p: string): string {
 }
 
 function partLabel(engine: WasmEngine, e: LogEntry, anchor: ActionLogItem | undefined,
-                   actor: string, items: ActionLogItem[], autoEventCard: number): Message | undefined {
+                   actor: string, items: ActionLogItem[], autoEventCard: number,
+                   multiPart: boolean): Message | undefined {
   if (actor !== "US" && actor !== "USSR") return undefined;
   let resolving = 0;
   let resolvingName = "";
@@ -167,13 +173,27 @@ function partLabel(engine: WasmEngine, e: LogEntry, anchor: ActionLogItem | unde
     resolvingName = engine.cardName(autoEventCard);
   }
   let opMode: Message | undefined;
+  let playedOwnEvent = false;
   for (const it of items) {
     if (it.kind !== "mode" || !it.mode) continue;
     if (it.mode.key === "log:mode.ops" || it.mode.key === "log:mode.space") opMode = it.mode;
     else if (it.mode.key === "log:mode.opsThenEvent") opMode = message("log:mode.ops", { ops: param(it.mode, "ops") ?? "" });
+    else if (it.mode.key === "log:mode.event") playedOwnEvent = true;
   }
   if (resolving) return message("log:verbatim", { text: cardArg(resolving, resolvingName) });
   const playedCard = e.phase === "ACTION_ROUND" ? (anchor?.cards?.[0] ?? 0) : 0;
+  if (!opMode && multiPart) {
+    if (playedOwnEvent && playedCard > 0) {
+      return message("log:verbatim", { text: cardArg(playedCard, engine.cardName(playedCard)) });
+    }
+    if (items.some(it => it.text.key === "log:action.coup")) {
+      opMode = message("log:mode.ops", { ops: message("log:ops.COUP") });
+    } else if (items.some(it => it.text.key === "log:action.realign")) {
+      opMode = message("log:mode.ops", { ops: message("log:ops.REALIGN") });
+    } else if (items.some(it => it.text.key === "log:action.influence")) {
+      opMode = message("log:mode.ops", { ops: message("log:ops.INFLUENCE") });
+    }
+  }
   if (opMode) {
     if (actor !== e.player && playedCard > 0) {
       return message("log:entry.withModes", {
@@ -187,6 +207,33 @@ function partLabel(engine: WasmEngine, e: LogEntry, anchor: ActionLogItem | unde
     return message("log:verbatim", { text: cardArg(playedCard, engine.cardName(playedCard)) });
   }
   return undefined;
+}
+
+/**
+ * Whether an item starts a new `RawRun` inside a play or Headline. Splits whenever the acting
+ * player changes OR the resolving Event changes (e.g. US conducts an Ops coup and then resolves
+ * NORAD, or resolves an own Event like Duck and Cover and then NORAD, or resolves an Event and
+ * then spends Ops), while keeping an Action Round card's `play`/`mode` prelude attached to its
+ * own card's Event (`resolving === playedCard`).
+ */
+function startsNewRun(
+  cur: RawRun | undefined,
+  actor: string,
+  resolving: number,
+  phase: string,
+  playedCard: number,
+): boolean {
+  if (!cur || cur.actor !== actor) return true;
+  if (resolving === cur.resolving) return false;
+  if (
+    phase === "ACTION_ROUND" &&
+    cur.resolving === 0 &&
+    resolving === playedCard &&
+    cur.items.every(it => it.kind === "play" || it.kind === "mode")
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function notableLinesWithSteps(e: LogEntry): Array<{ line: LogLine; step: number | null }> {
@@ -266,9 +313,7 @@ function buildParts(
     }
 
     const cur = runs[runs.length - 1];
-    const headlineEventSwitch = !!cur && e.phase === "HEADLINE" && cur.actor !== "SYSTEM"
-      && resolving !== 0 && cur.resolving !== resolving;
-    if (!cur || cur.actor !== actor || headlineEventSwitch) {
+    if (startsNewRun(cur, actor, resolving, e.phase, playedCard)) {
       const steps = new Set<number>();
       if (step > 0) steps.add(step);
       runs.push({
@@ -289,7 +334,7 @@ function buildParts(
   }
 
   const assignedSteps = new Set<number>();
-  const parts: HistoryPart[] = [];
+  const kept: Array<{ run: RawRun; partUpshot: Upshot; facts: LogLine[]; notes: LogLine[] }> = [];
   runs.forEach((run, idx) => {
     const isLast = idx === runs.length - 1;
     const vp = run.items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
@@ -301,23 +346,29 @@ function buildParts(
       return s !== null && run.steps.has(s) && isPartNote(l);
     });
     const isPrelude = idx === 0 && runs.length > 1 && (
-      (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode"))
+      (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode" || it.kind === "step"))
       || (e.title.key === "log:entry.headlines" && run.actor === "SYSTEM")
     );
     // Drop a pure card-play/mode or reveal prelude once real action parts follow and it had no
     // effect of its own: its before/after boards are equal, so the upshot chain stays exact.
     if (isPrelude && isEmptyUpshot(partUpshot) && facts.length === 0 && notes.length === 0) return;
     for (const s of run.steps) assignedSteps.add(s);
-    const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard);
-    parts.push({
+    kept.push({ run, partUpshot, facts, notes });
+  });
+  const multiPart = kept.length > 1;
+  const parts: HistoryPart[] = kept.map(({ run, partUpshot, facts, notes }) => {
+    const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard, multiPart);
+    const resolving = run.resolving || run.autoEventCard;
+    return {
       player: run.actor,
       ...(label ? { label } : {}),
+      ...(resolving ? { resolving } : {}),
       upshot: partUpshot,
       facts,
       notes,
       firstStep: run.firstStep,
       lastStep: run.lastStep,
-    });
+    };
   });
 
   const extraFacts = notable.filter(n => n.step === null || !assignedSteps.has(n.step)).map(n => n.line);
@@ -413,6 +464,8 @@ export function notableLines(e: LogEntry, step?: number): LogLine[] {
 export interface OutcomePart {
   player: string;
   label?: Message;
+  /** Card id of the Event resolved in this part (e.g. NORAD = 106), if any. */
+  resolving?: number;
   /** Visual dice rolled during these steps, in order. */
   rolls: RecentRoll[];
   upshot: Upshot;
@@ -601,9 +654,7 @@ export function outcomeForSteps(
       }
 
       const cur = runs[runs.length - 1];
-      const headlineEventSwitch = !!cur && e.phase === "HEADLINE" && cur.actor !== "SYSTEM"
-        && resolving !== 0 && cur.resolving !== resolving;
-      if (!cur || cur.actor !== actor || headlineEventSwitch) {
+      if (startsNewRun(cur, actor, resolving, e.phase, playedCard)) {
         runs.push({
           actor, resolving, autoEventCard, items: [item], steps: new Set([step]),
           firstStep: step, lastStep: step, before: itemBefore, after: itemAfter,
@@ -619,7 +670,7 @@ export function outcomeForSteps(
     }
 
     const assignedSteps = new Set<number>();
-    const parts: OutcomePart[] = [];
+    const kept: Array<{ run: RawRun; runRolls: RecentRoll[]; partUpshot: Upshot; facts: LogLine[]; notes: LogLine[] }> = [];
     runs.forEach((run, idx) => {
       const runSteps = [...run.steps].sort((a, b) => a - b);
       const runRolls = runSteps.flatMap(s => rollsOf(s));
@@ -639,22 +690,28 @@ export function outcomeForSteps(
         return true;
       });
       const isPrelude = idx === 0 && runs.length > 1 && (
-        (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode"))
+        (e.phase === "ACTION_ROUND" && run.actor === e.player && run.items.every(it => it.kind === "play" || it.kind === "mode" || it.kind === "step"))
         || (isHeadlineReveal && run.actor === "SYSTEM")
       );
       if (isPrelude && isEmptyUpshot(partUpshot) && runRolls.length === 0 && facts.length === 0 && notes.length === 0) return;
       for (const s of run.steps) assignedSteps.add(s);
-      const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard);
-      parts.push({
+      kept.push({ run, runRolls, partUpshot, facts, notes });
+    });
+    const multiPart = kept.length > 1;
+    const parts: OutcomePart[] = kept.map(({ run, runRolls, partUpshot, facts, notes }) => {
+      const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard, multiPart);
+      const resolving = run.resolving || run.autoEventCard;
+      return {
         player: run.actor,
         ...(label ? { label } : {}),
+        ...(resolving ? { resolving } : {}),
         rolls: runRolls,
         upshot: partUpshot,
         facts,
         notes,
         firstStep: run.firstStep,
         lastStep: run.lastStep,
-      });
+      };
     });
 
     const allRolls = parts.flatMap(p => p.rolls);

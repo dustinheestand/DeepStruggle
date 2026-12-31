@@ -12,6 +12,9 @@ import { GameState, MicroAction } from "../types";
 import { redactState } from "./view";
 import { groupLog } from "./log_view";
 import { renderEnglish } from "../i18n";
+import { CARDS_METADATA } from "../metadata";
+
+const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
 
 export function sessionSteps(s: GameSession): WireStep[] {
   return s.steps.map(x => [x.action.decision_type, x.action.primary_id, x.action.secondary_id ?? 0, x.action.flags ?? 0]);
@@ -132,7 +135,14 @@ export function nextTurnNote(engine: WasmEngine, full: GameState, me: Seat, next
     e => e.phase !== "TURN_END" && e.phase !== "GAME_OVER" && e.player !== "DEBUG",
   );
   if (!lastEntry) return "";
-  if (lastEntry.player === me) return renderEnglish(lastEntry.title);
+  if (lastEntry.player === me) {
+    const title = renderEnglish(lastEntry.title);
+    const playedCard = lastEntry.phase === "ACTION_ROUND" ? (logs[lastEntry.first]?.cards?.[0] ?? 0) : 0;
+    const triggeredNorad = playedCard !== NORAD_CARD_ID && logs
+      .slice(lastEntry.first, lastEntry.last + 1)
+      .some(it => it.resolving === NORAD_CARD_ID);
+    return triggeredNorad ? `${title} + NORAD` : title;
+  }
 
   const isHeadlineReveal = lastEntry.title.key === "log:entry.headlines";
   const startIdx = isHeadlineReveal ? lastEntry.first + 1 : lastEntry.first;

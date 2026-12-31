@@ -48,5 +48,16 @@
     "round": "[第 {{turn}} 回合，第 {{ar}} 行动轮]",
     "player": "{{player}}：",
     "vpDelta": "{{vp}} 胜利点数"
+  },
+  "online": {
+    "yourMoveEvent": "轮到你行动——{{event}}",
+    "theirMoveEvent": "轮到{{side}}行动——{{event}}"
+  },
+  "play": {
+    "turnEndDiscard": "太空第 6 格弃牌",
+    "noradAddShort": "+1 北美防空",
+    "noradTriggerTag": "核危机 → 2",
+    "noradWaiting": "{{card}} 已触发（核危机 → 2）——等待{{side}}放置 1 点影响力。",
+    "noradPendingBadge": "北美防空司令部触发——{{side}}放置 +1"
   }
 }

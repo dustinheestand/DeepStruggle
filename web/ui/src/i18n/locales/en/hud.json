@@ -87,6 +87,8 @@
   "loadingEngine": "Loading the engine…",
   "hidden": {
     "toMove": "<strong>{{player}}</strong> to move — {{phase}}.",
+    "toMoveEvent": "<strong>{{player}}</strong> to move — <em>{{event}}</em> ({{phase}}).",
+    "toMoveNorad": "<strong>{{player}}</strong> to move — <em>NORAD</em> (DEFCON moved to 2: placing 1 US Influence).",
     "note": "Its options are hidden in the {{view}} view; the model plays this side (auto-play).",
     "noteOnline": "Its options are hidden; your friend plays this side."
   },
@@ -162,5 +164,10 @@
     "coupBannerLose": "☠ <strong>Cuban Missile Crisis is active:</strong> Couping any country will cause <strong>thermonuclear war and you will lose the game!</strong> Cancel Cuban Missile Crisis first before couping.",
     "confirmThermonuclear": "⚠ Warning: Cuban Missile Crisis is active!\n\nCouping {{target}} will cause thermonuclear war and you will lose the game.\n\nGo ahead?",
     "confirmDefconThermonuclear": "⚠ Warning: DEFCON is {{defcon}} and {{target}} is a Battleground!\n\nCouping {{target}} will cause thermonuclear war and you will lose the game.\n\nGo ahead?"
+  },
+  "norad": {
+    "badge": "NORAD",
+    "title": "NORAD Triggered (DEFCON → 2)",
+    "prompt": "<strong>{{player}}:</strong> DEFCON moved to 2 this Action Round while the US controls Canada. Add <strong>1 US Influence</strong> to any country that already contains US Influence:"
   }
 }
