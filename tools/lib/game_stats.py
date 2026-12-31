@@ -340,7 +340,7 @@ class PersonRules:
 #: (`seatSides`), bindings/wasm/ts_engine_wasm.cpp (`ts_obs_features_rules`, the page's currentRules)
 #: and engine/include/ts/game_state.hpp (obs_features::RULES, PERSON_RULES).
 PERSON_RULES_HISTORY: Tuple[PersonRules, ...] = (
-    PersonRules("f7f72caf48cf4151a9768e83595988ab6c65e141", OPP_EVENT_GATED | OWN_EVENT_GATED | STRICT_CMC,
+    PersonRules("6c22eba889f4a17dd5e7a7b8415f9026e31c3886", OPP_EVENT_GATED | OWN_EVENT_GATED | STRICT_CMC,
                 "strict_cmc: couping while Cuban Missile Crisis stands against a human seat loses immediately "
                 "instead of auto-removing influence (2026-12-30)", CURRENT_ENVY),
     PersonRules("ca708568ac49326efa726c943991d399e438451a", OPP_EVENT_GATED | OWN_EVENT_GATED,
