@@ -641,19 +641,59 @@ def play_by_play(meta: Dict[str, Any], a: argparse.Namespace, model: Any, cards:
 # ---- the page ------------------------------------------------------------------------------------
 
 CSS = """
-:root{--ussr:#b3261e;--us:#1f5fbf;--mute:#667;--line:#dde;--bg:#fbfbfd}
-body{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0 auto;max-width:1040px;padding:24px;color:#223;background:#fff}
-h1{font-size:22px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px;padding-top:12px;border-top:2px solid #223}
+:root{
+  color-scheme:dark;
+  --bg:#0b1220;--card:#131c2e;--soft:#182338;--chip-bg:#1b2640;--code-bg:#1b2640;
+  --ink:#e5e9f2;--mute:#8b97ad;--link:#60a5fa;--line:#2a3654;--line-hi:#3b4d74;--sep:#35476e;
+  --pill-bg:#1b2640;--pill-hover:#243354;--row-hi:rgba(96,165,250,.11);
+  --ussr:#f87171;--ussr-ink:#fca5a5;--ussr-bg:rgba(239,68,68,.15);--ussr-bd:rgba(248,113,113,.42);
+  --us:#60a5fa;--us-ink:#93c5fd;--us-bg:rgba(59,130,246,.16);--us-bd:rgba(96,165,250,.42);
+  --score-ink:#fde68a;--score-bg:rgba(245,158,11,.15);--score-bd:rgba(251,191,36,.44);--star:#fde047;
+  --warn-ink:#fed7aa;--warn-bg:rgba(249,115,22,.16);--warn-accent:#f59e0b;
+  --ok-ink:#86efac;--ok-bg:rgba(34,197,94,.15);
+}
+html[data-theme="light"]{
+  color-scheme:light;
+  --bg:#ffffff;--card:#ffffff;--soft:#fbfbfd;--chip-bg:#ffffff;--code-bg:#eef2f7;
+  --ink:#223;--mute:#667;--link:#1f5fbf;--line:#dde;--line-hi:#bbc;--sep:#223;
+  --pill-bg:#eef;--pill-hover:#dde4f0;--row-hi:#f3f4f9;
+  --ussr:#b3261e;--ussr-ink:#8e1d17;--ussr-bg:#ffffff;--ussr-bd:#e3b4b1;
+  --us:#1f5fbf;--us-ink:#174a96;--us-bg:#ffffff;--us-bd:#b4c9ea;
+  --score-ink:#6d5310;--score-bg:#fff4d6;--score-bd:#d8b45a;--star:inherit;
+  --warn-ink:#7a4b00;--warn-bg:#ffe9c7;--warn-accent:#c77700;
+  --ok-ink:#1d5c26;--ok-bg:#e4f4e6;
+}
+body{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0 auto;max-width:1040px;padding:24px;color:var(--ink);background:var(--bg)}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:var(--code-bg);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.top-hdr{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.theme-btn{padding:3px 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:600;color:var(--ink);background:var(--pill-bg);border:1px solid var(--line);cursor:pointer;white-space:nowrap;flex-shrink:0}
+.theme-btn:hover{background:var(--pill-hover);border-color:var(--line-hi)}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px;padding-top:12px;border-top:2px solid var(--sep)}
 .mute{color:var(--mute)}table{border-collapse:collapse;width:100%;margin:6px 0}th,td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}
-.ar{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:8px 12px;background:#fff}.ar.big{border-left:4px solid #c77700}.ar.opp{background:var(--bg);padding:6px 12px;font-size:13px}
-.head{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.head b{font-size:14px}.pill{font-size:12px;padding:1px 7px;border-radius:9px;background:#eef}.pill.warn{background:#ffe9c7;color:#7a4b00}.pill.ok{background:#e4f4e6;color:#1d5c26}
-.hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:#fff}.c.USSR{border-color:#e3b4b1;color:#8e1d17}.c.US{border-color:#b4c9ea;color:#174a96}.c.scoring{background:#fff4d6;border-color:#d8b45a;color:#6d5310}.c.used{outline:2px solid #223}.cstar{font-weight:900;font-size:1.25em;line-height:1;margin-left:1px}
-tr.you td{background:#f3f4f9}tr.best td:first-child{font-weight:600}tr.real td{background:#f3f4f9;font-weight:600}
+.ar{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:8px 12px;background:var(--card)}.ar.big{border-left:4px solid var(--warn-accent)}.ar.opp{background:var(--soft);padding:6px 12px;font-size:13px}
+.head{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.head b{font-size:14px}.pill{font-size:12px;padding:1px 7px;border-radius:9px;background:var(--pill-bg);color:var(--ink)}.pill.warn{background:var(--warn-bg);color:var(--warn-ink)}.pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
+.hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:var(--chip-bg);color:var(--ink)}.c.USSR{border-color:var(--ussr-bd);color:var(--ussr-ink);background:var(--ussr-bg)}.c.US{border-color:var(--us-bd);color:var(--us-ink);background:var(--us-bg)}.c.scoring{background:var(--score-bg);border-color:var(--score-bd);color:var(--score-ink)}.c.used{outline:2px solid var(--ink)}.cstar{color:var(--star);font-weight:900;font-size:1.25em;line-height:1;margin-left:1px}
+tr.you td{background:var(--row-hi)}tr.best td:first-child{font-weight:600}tr.real td{background:var(--row-hi);font-weight:600}
 .small{font-size:12px}.delta{color:var(--mute);font-size:12.5px}
-th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:#223;text-decoration:underline}
+th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);text-decoration:underline}
 @media (max-width:640px){body{padding:12px;font-size:13.5px}h1{font-size:19px}h2{font-size:16px}table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}th,td{padding:3px 6px}}
+@media print{
+  :root{
+    color-scheme:light;
+    --bg:#ffffff;--card:#ffffff;--soft:#fbfbfd;--chip-bg:#ffffff;--code-bg:#eef2f7;
+    --ink:#223;--mute:#667;--link:#1f5fbf;--line:#dde;--line-hi:#bbc;--sep:#223;
+    --pill-bg:#eef;--row-hi:#f3f4f9;
+    --ussr:#b3261e;--ussr-ink:#8e1d17;--ussr-bg:#ffffff;--ussr-bd:#e3b4b1;
+    --us:#1f5fbf;--us-ink:#174a96;--us-bg:#ffffff;--us-bd:#b4c9ea;
+    --score-ink:#6d5310;--score-bg:#fff4d6;--score-bd:#d8b45a;--star:inherit;
+    --warn-ink:#7a4b00;--warn-bg:#ffe9c7;--warn-accent:#c77700;
+    --ok-ink:#1d5c26;--ok-bg:#e4f4e6;
+  }
+  .theme-btn{display:none}
+}
 """
 
 
@@ -969,7 +1009,12 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
     """The review page; with `intro` (title, paragraph) a model game's page instead, without the review's notes."""
     side = data["side"]
     chunks = [dict(c) for c in data["chunks"]]
-    out = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"]
+    out = [
+        f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<meta name='color-scheme' content='dark light'><meta name='theme-color' content='#0b1220'>"
+        f"<script>(function(){{try{{if(localStorage.getItem('ts.review.theme')==='light'){{document.documentElement.dataset.theme='light';var m=document.querySelector('meta[name=theme-color]');if(m)m.content='#ffffff';}}}}catch(e){{}}}})();</script>"
+        f"<title>Deep Struggle play-by-play</title><style>{CSS}</style></head><body>"
+    ]
     res = meta.get("result") or {}
     if isinstance(res, dict):
         w = str(res.get("winner", "?"))
@@ -978,7 +1023,9 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
         result = f"{w.title()}, turn {turn_s}: {reason_s}" if w in ("INCOMPLETE", "ABANDONED", "DRAW") else f"{w} won, turn {turn_s}: {reason_s}"
     else:
         result = str(res)
-    out.append(f"<h1>{html.escape(intro[0]) if intro else f'Your game as {side}, turn by turn'}</h1><p class='mute'>{html.escape(result)}"
+    out.append(f"<div class='top-hdr'><h1>{html.escape(intro[0]) if intro else f'Your game as {side}, turn by turn'}</h1>"
+               "<button type='button' class='theme-btn' id='theme-toggle' title='Switch light/dark theme' aria-label='Switch light/dark theme'>☀ Light</button></div>"
+               f"<p class='mute'>{html.escape(result)}"
                + (f" · {meta['undos']} moves taken back, so only the line you finally played is here" if meta.get("undos") and not intro else "") + "</p>")
     if intro:
         out.append(f"<p class='small'>{intro[1]}</p>")
@@ -1044,7 +1091,15 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
                 out.append(board_html(c["board_start"], side))
         out.append(chunk_html(c, cards, side))
     out.append("<h2>Final board</h2>" + board_html(data["final"], side))
-    out.append("</body></html>")
+    out.append(
+        "<script>(function(){const b=document.getElementById('theme-toggle');if(!b)return;"
+        "const sync=()=>{const l=document.documentElement.dataset.theme==='light';"
+        "b.textContent=l?'☾ Dark':'☀ Light';b.setAttribute('aria-pressed',l?'true':'false');"
+        "const m=document.querySelector('meta[name=theme-color]');if(m)m.content=l?'#ffffff':'#0b1220';};"
+        "sync();b.addEventListener('click',()=>{const nl=document.documentElement.dataset.theme!=='light';"
+        "if(nl)document.documentElement.dataset.theme='light';else delete document.documentElement.dataset.theme;"
+        "try{localStorage.setItem('ts.review.theme',nl?'light':'dark');}catch(e){}sync();});})();</script></body></html>"
+    )
     return "".join(out)
 
 
