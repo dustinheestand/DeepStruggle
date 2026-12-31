@@ -79,6 +79,7 @@ DICE_STEER_WORLDS = 32
 EOT_DEAL_WORLDS = 32
 OPP_BLUNDER_WORLDS = 32
 OPP_BLUNDER_K = 8
+EAGLE_BEAR_LANDED_DISCARD = 250  # ts::card_ids::EAGLE_BEAR_LANDED_DISCARD
 
 
 def load_cards_and_map() -> Tuple[Dict[int, Any], Dict[str, Any]]:
@@ -159,6 +160,27 @@ def country_controller(us: int, ussr: int, stab: int) -> Optional[str]:
     return None
 
 
+def _held_hands_after_cleanup(
+    st_pre_cleanup: Optional[ts.GameState],
+    pre_cleanup_action: Optional[int],
+    board_end: Dict[str, Any],
+    side: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Extract `(my_hand, opp_hand)` held across the turn boundary, excluding any card discarded via Space Box 6."""
+    if st_pre_cleanup is None:
+        return (list(board_end["my_hand"]), list(board_end["opp_hand"])) if board_end.get("terminal") else ([], [])
+    pre_snap = board_snapshot(st_pre_cleanup, side)
+    my_hand = list(pre_snap["my_hand"])
+    opp_hand = list(pre_snap["opp_hand"])
+    if pre_cleanup_action is not None and int(st_pre_cleanup.ctx().resolving_card) == EAGLE_BEAR_LANDED_DISCARD:
+        ma = ActionEncoder.decode(st_pre_cleanup, int(pre_cleanup_action))
+        if not ma.is_confirm_done() and 1 <= int(ma.primary_id) <= 110:
+            disc_id = int(ma.primary_id)
+            my_hand = [c for c in my_hand if int(c["id"]) != disc_id]
+            opp_hand = [c for c in opp_hand if int(c["id"]) != disc_id]
+    return my_hand, opp_hand
+
+
 def eval_eot_win_pct(
     st_pre_cleanup: Optional[ts.GameState],
     st_end: ts.GameState,
@@ -166,6 +188,7 @@ def eval_eot_win_pct(
     search: TurnSearch,
     turn_completed: int,
     n_deals: int = EOT_DEAL_WORLDS,
+    pre_cleanup_action: Optional[int] = None,
 ) -> float:
     """Deal-free end-of-turn Win% from `pov`'s perspective (averaging over `n_deals` random Turn T+1 deals)."""
     if ts.Engine.is_terminal(st_end):
@@ -180,10 +203,9 @@ def eval_eot_win_pct(
         w = st_pre_cleanup.clone()
         seat_tree(w, search.features)
         w.rng_state = (810000 + turn_completed * 10000 + k * 7919 + side_tag) & MASK64
+        if pre_cleanup_action is not None:
+            step_checked(w, int(pre_cleanup_action), context="eot_box6_deal")
         drain_chance(w, context="eot_deal")
-        if ts.Engine.is_terminal(w):
-            dealt.append(w)
-            continue
         dealt.append(w)
     if not dealt:
         return float("nan")
@@ -199,30 +221,32 @@ def eval_eot_win_pct(
             live_states.append(w)
     if not live_states:
         return float((np.nanmean(vals) + 1.0) * 50.0)
-    # If opponent acts first at next turn's Headline, advance opponent greedily so `pov` is acting
-    # (on-distribution for `pov`'s value head, matching luck_audit).
-    if acting_player(live_states[0]) != pov:
+    # If opponent acts first at next turn's Headline (or if an unhandled Box 6 discard paused before deal),
+    # advance opponent greedily so `pov` is acting (on-distribution for `pov`'s value head, matching luck_audit).
+    for _ in range(2):
+        if not live_states or acting_player(live_states[0]) == pov:
+            break
         obs_o = np.stack([observe(w, acting_player(w), search.features) for w in live_states])
         mk_o = np.stack([np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8) for w in live_states])
         lg_o, _ = search.root._net(np.ascontiguousarray(obs_o, dtype=np.float32), np.ascontiguousarray(mk_o))
-        for w, lg, mk in zip(live_states, lg_o, mk_o):
+        next_idx: List[int] = []
+        next_states: List[ts.GameState] = []
+        for idx_i, w, lg, mk in zip(live_idx, live_states, lg_o, mk_o):
             a = _guarded(w, lg, mk)
             ts.Engine.step_flat(w, a)
             drain_chance(w, context="eot_hl")
-    eval_idx: List[int] = []
-    eval_states: List[ts.GameState] = []
-    for idx_i, w in zip(live_idx, live_states):
-        if ts.Engine.is_terminal(w):
-            u = float(ts.Engine.get_terminal_utility(w))
-            vals[idx_i] = u if pov == ts.Player.US else -u
-        else:
-            eval_idx.append(idx_i)
-            eval_states.append(w)
-    if eval_states:
-        obs_p = np.stack([observe(w, pov, search.features) for w in eval_states])
-        mk_p = np.stack([np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8) for w in eval_states])
+            if ts.Engine.is_terminal(w):
+                u = float(ts.Engine.get_terminal_utility(w))
+                vals[idx_i] = u if pov == ts.Player.US else -u
+            else:
+                next_idx.append(idx_i)
+                next_states.append(w)
+        live_idx, live_states = next_idx, next_states
+    if live_states:
+        obs_p = np.stack([observe(w, pov, search.features) for w in live_states])
+        mk_p = np.stack([np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8) for w in live_states])
         _, v_p = search.root._net(np.ascontiguousarray(obs_p, dtype=np.float32), np.ascontiguousarray(mk_p))
-        for idx_i, v in zip(eval_idx, v_p):
+        for idx_i, v in zip(live_idx, v_p):
             vals[idx_i] = float(v)
     return float((np.nanmean(vals) + 1.0) * 50.0)
 
@@ -431,6 +455,7 @@ class TurnSegmentBuilder:
         if (
             self.plays
             and g["phase"] == "ACTION_ROUND"
+            and desc["mode"] != "SPACE_DISCARD"
             and self.plays[-1]["phase"] == "ACTION_ROUND"
             and self.plays[-1]["ar"] == g["ar"]
             and self.plays[-1]["phasing"] == g["phasing"]
@@ -828,6 +853,27 @@ class TurnSegmentBuilder:
                 mode="HEADLINE_RESOLVE" if phase == "HEADLINE" else ("SUB" if is_sub else "EVENT"),
                 text=txt,
                 is_sub=is_sub,
+            )
+
+        # Special Case 8: Eagle/Bear Has Landed (Space Race Box 6) end-of-turn held-card discard (`rc0 == 250`)
+        if rc0 == EAGLE_BEAR_LANDED_DISCARD:
+            disc_cid = next(
+                (int(m_c.group(1)) for n in names if (m_c := re.match(r"SelectCard #(\d+)", n))),
+                None,
+            )
+            txt = (
+                f"discards {self._card_label(disc_cid)}"
+                if (disc_cid and disc_cid in self.cards)
+                else "keeps all held cards"
+            )
+            return dict(
+                card_id=disc_cid,
+                card_name="Space Box 6",
+                card_ops=0,
+                card_side=actor,
+                mode="SPACE_DISCARD",
+                text=txt,
+                is_sub=False,
             )
 
         # Detect Scoring card
@@ -1347,6 +1393,7 @@ def simulate_turn_line(
     builder = TurnSegmentBuilder(turn, side, cards, countries)
     board_start = board_snapshot(cur, side)
     st_pre_cleanup: Optional[ts.GameState] = None
+    pre_cleanup_action: Optional[int] = None
 
     # Dice steering state
     dtgt = dice_target or dict(total=0.0, own=0.0, opp=0.0, count=0)
@@ -1376,8 +1423,11 @@ def simulate_turn_line(
             rt = cur.ctx().pending_roll_type
             if rt == ts.RollType.TURN_CLEANUP:
                 st_pre_cleanup = cur.clone()
+                pre_cleanup_action = None
                 step_checked(cur, ts.MicroAction(ts.DecisionType.ROLL_DIE, 0, 0, 0), context="sim cleanup")
-                break
+                if ts.Engine.is_terminal(cur) or int(cur.turn) != turn:
+                    break
+                continue
             # Stray chance node at start
             step_checked(cur, ts.MicroAction(ts.DecisionType.ROLL_DIE, 0, 0, 0), context="sim chance")
             continue
@@ -1481,6 +1531,9 @@ def simulate_turn_line(
                     a = int(play_root.choose([cur.clone()])[0])
 
         st_before = cur.clone()
+        if int(st_before.ctx().resolving_card) == EAGLE_BEAR_LANDED_DISCARD:
+            st_pre_cleanup = st_before.clone()
+            pre_cleanup_action = a
         step_checked(cur, a, context=f"sim T{turn} ply {ply}")
         step_no += 1
 
@@ -1490,6 +1543,7 @@ def simulate_turn_line(
             rt = cur.ctx().pending_roll_type
             if rt == ts.RollType.TURN_CLEANUP:
                 st_pre_cleanup = cur.clone()
+                pre_cleanup_action = None
                 step_checked(cur, ts.MicroAction(ts.DecisionType.ROLL_DIE, 0, 0, 0), context="sim cleanup")
                 break
             roller = decider
@@ -1522,17 +1576,11 @@ def simulate_turn_line(
 
     builder.flush()
     board_end = board_snapshot(cur, side)
-    held_cards: List[Dict[str, Any]] = []
-    opp_held_cards: List[Dict[str, Any]] = []
-    if st_pre_cleanup is not None:
-        pre_snap = board_snapshot(st_pre_cleanup, side)
-        held_cards = pre_snap["my_hand"]
-        opp_held_cards = pre_snap["opp_hand"]
-    elif board_end["terminal"]:
-        held_cards = board_end["my_hand"]
-        opp_held_cards = board_end["opp_hand"]
+    held_cards, opp_held_cards = _held_hands_after_cleanup(st_pre_cleanup, pre_cleanup_action, board_end, side)
 
-    eot_win = eval_eot_win_pct(st_pre_cleanup, cur, pov, eval_search, turn)
+    eot_win = eval_eot_win_pct(
+        st_pre_cleanup, cur, pov, eval_search, turn, pre_cleanup_action=pre_cleanup_action
+    )
 
     return dict(
         turn=turn,
@@ -1593,14 +1641,19 @@ def replay_actual_turns(
     builder: Optional[TurnSegmentBuilder] = None
     turn_board_start: Optional[Dict[str, Any]] = None
     st_pre_cleanup: Optional[ts.GameState] = None
+    pre_cleanup_action: Optional[int] = None
 
-    def finish_turn(t: int, end_st: ts.GameState, pre_cl: Optional[ts.GameState]) -> None:
+    def finish_turn(
+        t: int,
+        end_st: ts.GameState,
+        pre_cl: Optional[ts.GameState],
+        pre_act: Optional[int],
+    ) -> None:
         assert builder is not None and turn_board_start is not None
         builder.flush()
         b_end = board_snapshot(end_st, side)
-        held = board_snapshot(pre_cl, side)["my_hand"] if pre_cl is not None else b_end["my_hand"]
-        opp_held = board_snapshot(pre_cl, side)["opp_hand"] if pre_cl is not None else b_end["opp_hand"]
-        eot_win = eval_eot_win_pct(pre_cl, end_st, pov, eval_search, t)
+        held, opp_held = _held_hands_after_cleanup(pre_cl, pre_act, b_end, side)
+        eot_win = eval_eot_win_pct(pre_cl, end_st, pov, eval_search, t, pre_cleanup_action=pre_act)
         actual_turns[t] = dict(
             turn=t,
             plays=builder.plays,
@@ -1621,9 +1674,10 @@ def replay_actual_turns(
         sidx = int(rec["step_index"])
         if t != cur_turn:
             if cur_turn > 0:
-                finish_turn(cur_turn, st, st_pre_cleanup)
+                finish_turn(cur_turn, st, st_pre_cleanup, pre_cleanup_action)
             cur_turn = t
             st_pre_cleanup = None
+            pre_cleanup_action = None
             builder = TurnSegmentBuilder(t, side, cards, countries)
             turn_board_start = board_snapshot(st, side)
             if t > 1 or side == "USSR":
@@ -1637,6 +1691,9 @@ def replay_actual_turns(
         st_before = st.clone()
         decider = _player_str(st.ctx().decision_player)
         flat = int(rec["flat"])
+        if int(st_before.ctx().resolving_card) == EAGLE_BEAR_LANDED_DISCARD:
+            st_pre_cleanup = st_before.clone()
+            pre_cleanup_action = flat
         step_checked(st, flat, context=f"actual step {sidx}")
 
         dice_info: List[Dict[str, Any]] = []
@@ -1644,6 +1701,7 @@ def replay_actual_turns(
             rt = st.ctx().pending_roll_type
             if rt == ts.RollType.TURN_CLEANUP:
                 st_pre_cleanup = st.clone()
+                pre_cleanup_action = None
                 step_checked(st, ts.MicroAction(ts.DecisionType.ROLL_DIE, 0, 0, 0), context="actual cleanup")
                 break
             st_c = st.clone()
@@ -1656,7 +1714,7 @@ def replay_actual_turns(
         builder.add_step(st_before, flat, st, sidx, dice_info)
 
     if cur_turn > 0:
-        finish_turn(cur_turn, st, st_pre_cleanup)
+        finish_turn(cur_turn, st, st_pre_cleanup, pre_cleanup_action)
 
     return actual_turns, turn_start_states, step_start_states
 
@@ -2567,7 +2625,11 @@ def _build_run_timeline(
             )
 
     for p in plays:
-        ar_lbl = "HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}")
+        ar_lbl = (
+            "End"
+            if p.get("mode") == "SPACE_DISCARD"
+            else ("HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}"))
+        )
         process_node(p, f"{ar_lbl} ({p['actor']})")
         for se in p.get("sub_events") or []:
             process_node(se, f"{ar_lbl} ({se['actor']} event)")
@@ -2819,7 +2881,11 @@ def _render_play_row(
     meta_by_obj: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> str:
     is_me = p["actor"] == side
-    ar_lbl = "HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}")
+    ar_lbl = (
+        "End"
+        if p.get("mode") == "SPACE_DISCARD"
+        else ("HL" if p["phase"] == "HEADLINE" else ("Setup" if p["ar"] == 0 else f"AR{p['ar']}"))
+    )
     actor_cls = "u" if p["actor"] == "US" else "r"
 
     # Check if this play contains any evals (on actual side)

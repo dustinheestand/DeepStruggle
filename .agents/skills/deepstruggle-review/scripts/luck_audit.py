@@ -63,6 +63,7 @@ BEFORE_SEARCH_HANDS = 48
 BEFORE_SEARCH_SELECT = 16
 BEFORE_SEARCH_EVAL = 16
 HEADLINE_TOPK = 4
+EAGLE_BEAR_LANDED_DISCARD = 250  # ts::card_ids::EAGLE_BEAR_LANDED_DISCARD
 
 
 # ---- low-level state helpers -------------------------------------------------------------------
@@ -135,6 +136,24 @@ def _opp_max_scoring_cards(st: ts.GameState, pov: ts.Player) -> Optional[int]:
     return None
 
 
+def _require_opp_card_for_action(
+    st_b: ts.GameState,
+    pov: ts.Player,
+    ma: ts.MicroAction,
+) -> Optional[int]:
+    """If `ma` is an opponent `SELECT_CARD` picking a specific card (1..110), return that card ID
+    so determinized worlds keep it in the opponent's hand (e.g. Headline reveal, Space Box 6
+    end-of-turn discard, or Missile Envy tie handover)."""
+    if (
+        acting_player(st_b) != pov
+        and ma.decision_type == ts.DecisionType.SELECT_CARD
+        and not ma.is_confirm_done()
+        and 1 <= int(ma.primary_id) <= 110
+    ):
+        return int(ma.primary_id)
+    return None
+
+
 def _determinize_worlds(
     st: ts.GameState,
     pov: ts.Player,
@@ -143,29 +162,39 @@ def _determinize_worlds(
     scoring_ids: Optional[Set[int]] = None,
     max_opp_scoring: Optional[int] = None,
     require_opp_card: Optional[int] = None,
+    require_legal_flat: Optional[int] = None,
 ) -> List[Tuple[ts.GameState, int]]:
     """Sample `n` determinized worlds from `pov`'s knowledge, paired with SplitMix64 rollout keys."""
     opp_key = "US_cards" if pov == ts.Player.USSR else "USSR_cards"
     opp_known_loc = ts.CardLocation.HAND_US_KNOWN if pov == ts.Player.USSR else ts.CardLocation.HAND_USSR_KNOWN
     opp_unk_loc = ts.CardLocation.HAND_US_UNKNOWN if pov == ts.Player.USSR else ts.CardLocation.HAND_USSR_UNKNOWN
     base = st
-    # If `require_opp_card` is specified (e.g. opp's revealed headline card), ensure it stays in opp's hand
-    # without needing rejection sampling over the whole deck.
+    # If `require_opp_card` is specified (e.g. opp's revealed headline card, Space Box 6 discard,
+    # or Missile Envy tie handover), ensure it stays in opp's hand without rejection sampling over the deck.
     if require_opp_card is not None:
         loc = st.get_card_location(require_opp_card)
         if loc == opp_unk_loc:
             base = st.clone()
             base.set_card_location(require_opp_card, opp_known_loc)
+
+    def _is_flat_legal(w: ts.GameState) -> bool:
+        if require_legal_flat is None:
+            return True
+        mk = np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8)
+        return 0 <= require_legal_flat < len(mk) and bool(mk[require_legal_flat])
+
     out: List[Tuple[ts.GameState, int]] = []
     rng = seed
     attempt = 0
-    max_attempts = max(n * 40, 2000)
+    max_attempts = max(n * (80 if require_legal_flat is not None else 40), 2000)
     while len(out) < n and attempt < max_attempts:
         attempt += 1
         w = ts.determinize(base, pov, (seed * 1_000_003 + attempt) & MASK64, False, True)
         if require_opp_card is not None and base is not st:
             # Restore original UNKNOWN location tag so the observation doesn't falsely see it as pre-known.
             w.set_card_location(require_opp_card, opp_unk_loc)
+        if not _is_flat_legal(w):
+            continue
         if max_opp_scoring is not None and scoring_ids:
             opp_ids = {c["id"] for c in ts.state_to_dict(w)["hands"][opp_key]}
             if len(opp_ids & scoring_ids) > max_opp_scoring:
@@ -174,12 +203,17 @@ def _determinize_worlds(
         w.rng_state = key
         out.append((w, key))
     if len(out) < n:
-        # Fallback without scoring filter if genuinely impossible (e.g. forced scoring cards in tiny deck)
-        while len(out) < n:
+        # Fallback without scoring filter if genuinely impossible (e.g. forced scoring cards in tiny deck),
+        # while still enforcing `require_legal_flat` when requested.
+        fb_attempts = 0
+        while len(out) < n and fb_attempts < max_attempts:
             attempt += 1
+            fb_attempts += 1
             w = ts.determinize(base, pov, (seed * 1_000_003 + attempt) & MASK64, False, True)
             if require_opp_card is not None and base is not st:
                 w.set_card_location(require_opp_card, opp_unk_loc)
+            if not _is_flat_legal(w):
+                continue
             rng, key = splitmix(rng)
             w.rng_state = key
             out.append((w, key))
@@ -363,6 +397,8 @@ def _unbiased_before_deal_search(
     n_eval: int = BEFORE_SEARCH_EVAL,
     k_cands: int = HEADLINE_TOPK,
     hide_new_opp_known: Optional[Set[int]] = None,
+    before_action: Optional[ts.MicroAction] = None,
+    before_flat: Optional[int] = None,
 ) -> Tuple[float, float]:
     """Unbiased split-sample top-k headline search over `n_hands` random deals for Turn `turn`.
 
@@ -372,13 +408,21 @@ def _unbiased_before_deal_search(
     """
     side_tag = 1 if pov == ts.Player.USSR else 2
     pre_known = _opp_known_ids(before_st, pov)
+    req_opp = _require_opp_card_for_action(before_st, pov, before_action) if before_action is not None else None
+    max_opp_sc = 1 if (req_opp is not None and req_opp in scoring_ids) else 0
     pre_worlds = _determinize_worlds(
-        before_st, pov, n_hands, 21000 + turn * 100 + side_tag, scoring_ids=scoring_ids, max_opp_scoring=0
+        before_st, pov, n_hands, 21000 + turn * 100 + side_tag,
+        scoring_ids=scoring_ids, max_opp_scoring=max_opp_sc,
+        require_opp_card=req_opp,
+        require_legal_flat=before_flat if (before_action is not None and acting_player(before_st) != pov) else None,
     )
     dealt_hands: List[ts.GameState] = []
     for k, (w, _key) in enumerate(pre_worlds):
         w.rng_state = (710000 + turn * 10000 + k * 37 + side_tag) & MASK64
-        ts.Engine.auto_advance_step(w, 1)
+        if before_action is not None:
+            step_checked(w, before_action)
+        else:
+            ts.Engine.auto_advance_step(w, 1)
         if ts.Engine.is_terminal(w) or int(w.turn) != turn or w.current_phase != ts.Phase.HEADLINE:
             continue
         if hide_new_opp_known is not None:
@@ -526,6 +570,10 @@ def _eval_turn_deals(
             continue
 
         assert before is not None
+        before_action: Optional[ts.MicroAction] = td.get("before_action")
+        before_flat: Optional[int] = td.get("before_flat")
+        req_opp = _require_opp_card_for_action(before, pov, before_action) if before_action is not None else None
+        max_opp_sc = 1 if (req_opp is not None and req_opp in scoring_ids) else 0
         pre_known = _opp_known_ids(before, pov)
         post_known = _opp_known_ids(after, pov)
         newly_known = post_known - pre_known
@@ -533,12 +581,18 @@ def _eval_turn_deals(
 
         # High-N greedy baseline (variance-reduced anchor)
         pre_ws = _determinize_worlds(
-            before, pov, n_worlds, 20000 + t * 100 + side_tag, scoring_ids=scoring_ids, max_opp_scoring=0
+            before, pov, n_worlds, 20000 + t * 100 + side_tag,
+            scoring_ids=scoring_ids, max_opp_scoring=max_opp_sc,
+            require_opp_card=req_opp,
+            require_legal_flat=before_flat if (before_action is not None and acting_player(before) != pov) else None,
         )
         before_ws: List[Tuple[ts.GameState, int]] = []
         for k, (w, key) in enumerate(pre_ws):
             w.rng_state = (700000 + t * 10000 + k * 37 + side_tag) & MASK64
-            ts.Engine.auto_advance_step(w, 1)
+            if before_action is not None:
+                step_checked(w, before_action)
+            else:
+                ts.Engine.auto_advance_step(w, 1)
             if ts.Engine.is_terminal(w) or int(w.turn) != t:
                 continue
             w.rng_state = key
@@ -552,7 +606,9 @@ def _eval_turn_deals(
         # Unbiased root-search headline correction (zero greedy-headline blunders!)
         if after.current_phase == ts.Phase.HEADLINE:
             aft_srch, _bname, aft_gr_s, _gname = _topk_headline_for_hand(after, pov, search, n_worlds, 30000 + t * 100 + side_tag)
-            bef_srch, bef_gr_s = _unbiased_before_deal_search(before, pov, search, t, scoring_ids)
+            bef_srch, bef_gr_s = _unbiased_before_deal_search(
+                before, pov, search, t, scoring_ids, before_action=before_action, before_flat=before_flat
+            )
             gain_a = aft_srch - aft_gr_s
             gain_b = 0.0 if np.isnan(bef_srch) else (bef_srch - bef_gr_s)
             mb = mb_gr + gain_b
@@ -570,7 +626,8 @@ def _eval_turn_deals(
             after_hid = _hide_opp_cards(after, pov, newly_known)
             aft_own_srch, _, aft_own_gr, _ = _topk_headline_for_hand(after_hid, pov, search, n_worlds, 30000 + t * 100 + side_tag)
             bef_own_srch, bef_own_gr = _unbiased_before_deal_search(
-                before, pov, search, t, scoring_ids, hide_new_opp_known=newly_known
+                before, pov, search, t, scoring_ids, hide_new_opp_known=newly_known,
+                before_action=before_action, before_flat=before_flat,
             )
             # Variance-reduced own-hand baseline on high-N worlds with newly_known hidden
             before_ws_hid = []
@@ -772,8 +829,14 @@ def _eval_pull_events(
         # Mid-turn card events early in a turn (HL..AR3) impact the entire turn; evaluate to end of turn!
         until_turn_end = ar <= 3
 
-        # Cards being played as the committed headlines aren't random-pull victims!
-        hl_cards = {int(ma.primary_id), int(st_a.headline_us_card), int(st_a.headline_ussr_card)}
+        # Cards being played/resolved (committed headlines, active resolving/pending card) aren't random-pull victims!
+        hl_cards = {
+            int(ma.primary_id),
+            int(st_a.headline_us_card),
+            int(st_a.headline_ussr_card),
+            int(st_b.ctx().resolving_card),
+            int(st_b.ctx().pending_op_card),
+        } - {0}
 
         # Identify cards that moved from a hand (victim pull) vs deck (draw/peek)
         lost_from_my_hand = [
@@ -785,15 +848,10 @@ def _eval_pull_events(
             and int(k) not in hl_cards
         ]
 
-        # Detect whether this event is a headline card reveal by opponent (condition before_worlds on ma.primary_id!)
-        req_opp_card: Optional[int] = None
-        if (
-            st_b.current_phase == ts.Phase.HEADLINE
-            and acting_player(st_b) != pov
-            and ma.decision_type == ts.DecisionType.SELECT_CARD
-            and int(ma.primary_id) >= 1
-        ):
-            req_opp_card = int(ma.primary_id)
+        # Condition determinized worlds on any specific card the opponent chose to reveal/play
+        # (e.g. Headline reveal or Missile Envy tie handover) and ensure `ma` is legal in every world.
+        req_opp_card = _require_opp_card_for_action(st_b, pov, ma)
+        flat_ma: Optional[int] = pe.get("flat")
 
         # Detect any newly revealed opponent cards (e.g. CIA Created revealing USSR's hand!)
         opp_newly_known = _opp_known_ids(st_a, pov) - _opp_known_ids(st_b, pov)
@@ -907,14 +965,26 @@ def _eval_pull_events(
             continue
 
         # Case B: general Monte Carlo (pulling from opponent's unseen hand, Ask Not redraw, OMIT peek, 2-card Terrorism)
-        pre_ws = _determinize_worlds(st_b, pov, n_worlds, 45000 + step_idx, require_opp_card=req_opp_card)
+        pre_ws = _determinize_worlds(
+            st_b, pov, n_worlds, 45000 + step_idx,
+            require_opp_card=req_opp_card,
+            require_legal_flat=flat_ma if acting_player(st_b) != pov else None,
+        )
         bef_raw: List[Tuple[ts.GameState, int]] = []
+        valid_pre_ws: List[Tuple[ts.GameState, int]] = []
         for w, key in pre_ws:
+            if flat_ma is not None and acting_player(w) != pov:
+                mk = np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8)
+                if flat_ma < 0 or flat_ma >= len(mk) or not mk[flat_ma]:
+                    continue
             wc = w.clone()
             wc.rng_state = (key ^ 0xA5A5A5A5) & MASK64
             step_checked(wc, ma)
             wc.rng_state = key
             bef_raw.append((wc, key))
+            valid_pre_ws.append((w, key))
+        if not bef_raw:
+            continue
 
         # Share `followup_cache` between `bef_ws` and `aft_ws` so the exact same follow-up line is used
         # whenever `before` and `after` hit the same card/event (apples-to-apples, zero selection drift!).
@@ -953,11 +1023,11 @@ def _eval_pull_events(
             else:
                 bef_ws.append((w, key))
 
-        # Reuse the exact same SplitMix64 rollout keys (`pre_ws[i][1]`) on `aft_ws` so `before` and `after`
+        # Reuse the exact same SplitMix64 rollout keys (`valid_pre_ws[i][1]`) on `aft_ws` so `before` and `after`
         # share future dice and card-deal streams (dramatically cutting Monte Carlo variance!).
-        aft_raw = _determinize_worlds(st_a, pov, n_worlds, 45000 + step_idx)
+        aft_raw = _determinize_worlds(st_a, pov, len(valid_pre_ws), 45000 + step_idx)
         aft_ws_pairs: List[Tuple[ts.GameState, int]] = []
-        for (w, _k_aft), (_wb, key) in zip(aft_raw, pre_ws):
+        for (w, _k_aft), (_wb, key) in zip(aft_raw, valid_pre_ws):
             w.rng_state = key
             aft_ws_pairs.append((_apply_followup_if_legal(w, aft_follow, key), key))
 
@@ -971,9 +1041,9 @@ def _eval_pull_events(
         # If this pull newly revealed opponent's hand (e.g. CIA Created!), split pure pull vs reveal news!
         if len(opp_newly_known) >= 2:
             st_a_hid = _hide_opp_cards(st_a, pov, opp_newly_known)
-            aft_hid_raw = _determinize_worlds(st_a_hid, pov, n_worlds, 45000 + step_idx)
+            aft_hid_raw = _determinize_worlds(st_a_hid, pov, len(valid_pre_ws), 45000 + step_idx)
             aft_hid_pairs = []
-            for (w, _k_aft), (_wb, key) in zip(aft_hid_raw, pre_ws):
+            for (w, _k_aft), (_wb, key) in zip(aft_hid_raw, valid_pre_ws):
                 w.rng_state = key
                 aft_hid_pairs.append((_apply_followup_if_legal(w, aft_follow, key), key))
             va_h = float(np.nanmean(eval_states_pov(aft_hid_pairs, pov, search, int(st_a.turn), int(st_a.action_round), st_a.phasing_player, st_a.current_phase, until_turn_end=until_turn_end)))
@@ -1305,6 +1375,8 @@ def collect_chance_events(
     for rec in steps:
         step_idx = int(rec["step_index"])
         st_before = st.clone()
+        before_turn = int(st_before.turn)
+        is_space6_discard = int(st_before.ctx().resolving_card) == EAGLE_BEAR_LANDED_DISCARD
         before_rng = int(st.rng_state)
         before_locs = ts.state_to_dict(st)["card_locations"]
         unk_us_b = _unknown_ids(st_before, ts.CardLocation.HAND_US_UNKNOWN)
@@ -1315,7 +1387,20 @@ def collect_chance_events(
         ma = _step_micro_action(st_before, flat, rec)
         ts.Engine.step_flat(st, flat)
         was_pull = int(st.rng_state) != before_rng
-        if was_pull:
+        if is_space6_discard:
+            # Eagle/Bear Has Landed (Space Box 6) end-of-turn discard immediately runs finish_end_turn -> start_turn,
+            # dealing the next turn's cards inside step_flat. Record that transition as a turn deal, not a mid-turn pull.
+            if not ts.Engine.is_terminal(st) and int(st.turn) == before_turn + 1:
+                turn_deals.append(
+                    dict(
+                        turn=int(st.turn),
+                        before=st_before,
+                        after=st.clone(),
+                        before_action=ma,
+                        before_flat=flat,
+                    )
+                )
+        elif was_pull:
             pull_events.append(
                 dict(
                     step=step_idx,
@@ -1324,6 +1409,7 @@ def collect_chance_events(
                     player=str(rec["player"]),
                     st_before=st_before,
                     ma=ma,
+                    flat=flat,
                     st_after=st.clone(),
                     before_locs=before_locs,
                     after_locs=ts.state_to_dict(st)["card_locations"],
