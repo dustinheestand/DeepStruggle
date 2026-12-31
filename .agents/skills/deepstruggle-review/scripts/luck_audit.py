@@ -59,9 +59,9 @@ from tools.lib.player_agent import load_agent
 from turn_search import DEFAULT_PLAY, HORIZON, MASK64, TurnSearch, _advance, _guarded, _mover_value, splitmix
 
 DEFAULT_LUCK_WORLDS = 256
-BEFORE_SEARCH_HANDS = 48
-BEFORE_SEARCH_SELECT = 16
-BEFORE_SEARCH_EVAL = 16
+BEFORE_SEARCH_HANDS = 36
+BEFORE_SEARCH_SELECT = 32
+BEFORE_SEARCH_EVAL = 24
 HEADLINE_TOPK = 4
 EAGLE_BEAR_LANDED_DISCARD = 250  # ts::card_ids::EAGLE_BEAR_LANDED_DISCARD
 
@@ -326,6 +326,24 @@ def eval_states_pov(
 
 # ---- 1. turn-deal luck with unbiased root search & reshuffle split -----------------------------
 
+def _select_best_headline_idx(vals_2d: np.ndarray) -> int:
+    """Pick the best headline candidate index from `(n_cands, n_select)` paired rollouts (row 0 = greedy).
+
+    Requires the best alternative to beat greedy by > 1 paired SE so noisy ties don't trigger false
+    switches; used identically by both `_topk_headline_for_hand` and `_unbiased_before_deal_search`.
+    """
+    means = np.nanmean(vals_2d, axis=1)
+    best_i = int(np.argmax(means))
+    if best_i == 0:
+        return 0
+    diff = vals_2d[best_i] - vals_2d[0]
+    valid = diff[~np.isnan(diff)]
+    if len(valid) == 0:
+        return 0
+    se = float(np.std(valid) / np.sqrt(len(valid)))
+    return best_i if float(np.mean(valid)) > se else 0
+
+
 def _topk_headline_for_hand(
     s_hand: ts.GameState,
     pov: ts.Player,
@@ -333,10 +351,20 @@ def _topk_headline_for_hand(
     n_worlds: int,
     seed: int,
     k_cands: int = HEADLINE_TOPK,
+    n_select: int = BEFORE_SEARCH_SELECT,
+    hide_opp_after_det: Optional[Set[int]] = None,
 ) -> Tuple[float, str, float, str]:
-    """Compare top-k headline choices for `pov` on `n_worlds` shared determinized opponent worlds.
-    Returns `(best_win, best_name, greedy_win, greedy_name)`."""
+    """Split-sample top-k headline search for `pov` matching `_unbiased_before_deal_search`.
+
+    Selects among top-k headlines on `n_select` determinized opponent worlds (with the shared 1-SE
+    guard), then values best vs greedy on fresh independent worlds (zero winner's curse). When
+    `hide_opp_after_det` is set (reshuffle split), opponent hands are determinized BEFORE stripping
+    the `KNOWN` tags so pre-reshuffle opponent cards are never illegally shuffled into the discard pile.
+    Returns `(best_win, best_name, greedy_win, greedy_name)`.
+    """
     s_probe = s_hand.clone()
+    if hide_opp_after_det:
+        s_probe = _hide_opp_cards(s_probe, pov, hide_opp_after_det)
     opp_first = acting_player(s_probe) != pov
     if opp_first:
         obs0 = observe(s_probe, acting_player(s_probe), search.features)[None, :]
@@ -344,45 +372,68 @@ def _topk_headline_for_hand(
         lg0, _ = search.root._net(np.ascontiguousarray(obs0, dtype=np.float32), np.ascontiguousarray(mk0))
         ts.Engine.step_flat(s_probe, _guarded(s_probe, lg0[0], mk0[0]))
     if ts.Engine.is_terminal(s_probe) or acting_player(s_probe) != pov:
-        ws = _determinize_worlds(s_hand, pov, n_worlds, seed)
-        v = float(np.nanmean(eval_states_pov(ws, pov, search, int(s_hand.turn), 0, s_hand.phasing_player, s_hand.current_phase)))
-        return v, "", v, ""
+        return 0.0, "", 0.0, ""
     obs_p = observe(s_probe, pov, search.features)[None, :]
     mk_p = np.asarray(ActionEncoder.get_legal_mask(s_probe), dtype=np.uint8)[None, :]
     lg_p, _ = search.root._net(np.ascontiguousarray(obs_p, dtype=np.float32), np.ascontiguousarray(mk_p))
     legal = [int(a) for a in np.flatnonzero(mk_p[0])]
     cands = sorted(legal, key=lambda a: -float(lg_p[0, a]))[:k_cands]
     greedy_a = cands[0]
+    greedy_name = ActionEncoder.get_action_name(s_probe, greedy_a)
+    if len(cands) <= 1:
+        return 0.0, greedy_name, 0.0, greedy_name
 
-    worlds = _determinize_worlds(s_hand, pov, n_worlds, seed)
-    if opp_first:
-        obs_o = np.stack([observe(w, acting_player(w), search.features) for w, _ in worlds])
-        mk_o = np.stack([np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8) for w, _ in worlds])
+    n_sel = min(n_select, max(8, n_worlds // 2))
+    n_eval = max(BEFORE_SEARCH_EVAL, n_worlds - n_sel)
+    worlds_raw = _determinize_worlds(s_hand, pov, n_sel + n_eval, seed)
+    if hide_opp_after_det:
+        worlds = [(_hide_opp_cards(w, pov, hide_opp_after_det), key) for w, key in worlds_raw]
+    else:
+        worlds = worlds_raw
+
+    def _step_opp(ws: List[Tuple[ts.GameState, int]]) -> List[Tuple[ts.GameState, int]]:
+        if not opp_first:
+            return ws
+        obs_o = np.stack([observe(w, acting_player(w), search.features) for w, _ in ws])
+        mk_o = np.stack([np.asarray(ActionEncoder.get_legal_mask(w), dtype=np.uint8) for w, _ in ws])
         lg_o, _ = search.root._net(np.ascontiguousarray(obs_o, dtype=np.float32), np.ascontiguousarray(mk_o))
-        worlds_at_pov: List[Tuple[ts.GameState, int]] = []
-        for (w, key), lg, mk in zip(worlds, lg_o, mk_o):
+        out_w: List[Tuple[ts.GameState, int]] = []
+        for (w, key), lg, mk in zip(ws, lg_o, mk_o):
             wc = ts.keyed_key(w.clone(), key)
             ts.Engine.step_flat(wc, _guarded(wc, lg, mk))
             wc.rng_state = key
-            worlds_at_pov.append((wc, key))
-    else:
-        worlds_at_pov = worlds
+            out_w.append((wc, key))
+        return out_w
 
-    all_w: List[Tuple[ts.GameState, int]] = []
+    sel_ws = _step_opp(worlds[:n_sel])
+    s1_w: List[Tuple[ts.GameState, int]] = []
     for a in cands:
-        for w, key in worlds_at_pov:
+        for w, key in sel_ws:
             wc = ts.keyed_key(w.clone(), key)
             ts.Engine.step_flat(wc, a)
             wc.rng_state = key
-            all_w.append((wc, key))
-    vals = eval_states_pov(all_w, pov, search, int(s_hand.turn), 0, s_hand.phasing_player, s_hand.current_phase)
-    means = vals.reshape(len(cands), n_worlds).mean(axis=1)
-    best_i = int(np.argmax(means))
+            s1_w.append((wc, key))
+    s1_vals = eval_states_pov(s1_w, pov, search, int(s_hand.turn), 0, s_hand.phasing_player, s_hand.current_phase)
+    best_i = _select_best_headline_idx(s1_vals.reshape(len(cands), n_sel))
+    if best_i == 0:
+        return 0.0, greedy_name, 0.0, greedy_name
+
+    # Stage 2: evaluate ONLY chosen best vs greedy on fresh independent worlds (zero winner's curse!)
+    eval_ws = _step_opp(worlds[n_sel:])
+    s2_w: List[Tuple[ts.GameState, int]] = []
+    for a in (cands[best_i], greedy_a):
+        for w, key in eval_ws:
+            wc = ts.keyed_key(w.clone(), key)
+            ts.Engine.step_flat(wc, a)
+            wc.rng_state = key
+            s2_w.append((wc, key))
+    s2_vals = eval_states_pov(s2_w, pov, search, int(s_hand.turn), 0, s_hand.phasing_player, s_hand.current_phase)
+    s2_means = s2_vals.reshape(2, n_eval).mean(axis=1)
     return (
-        float(means[best_i]),
+        float(s2_means[0]),
         ActionEncoder.get_action_name(s_probe, cands[best_i]),
-        float(means[0]),
-        ActionEncoder.get_action_name(s_probe, greedy_a),
+        float(s2_means[1]),
+        greedy_name,
     )
 
 
@@ -402,9 +453,10 @@ def _unbiased_before_deal_search(
 ) -> Tuple[float, float]:
     """Unbiased split-sample top-k headline search over `n_hands` random deals for Turn `turn`.
 
-    For each random deal: select best of top-k headlines on `n_select` opp worlds, then value BOTH
-    that chosen headline and the greedy headline on `n_eval` FRESH opp worlds (zero winner's curse).
-    Returns `(search_mean, greedy_mean)`.
+    Uses the exact same `n_select` and 1-SE selection guard as `_topk_headline_for_hand` so
+    `E[gain_a - gain_b] == 0`. When `hide_new_opp_known` is set, opponent hands are determinized
+    BEFORE hiding newly-known reshuffle tags (preserving legal pre-reshuffle opponent hands).
+    Returns `(mean_gain, 0.0)` so `search_mean - greedy_mean` is the unbiased expected search gain.
     """
     side_tag = 1 if pov == ts.Player.USSR else 2
     pre_known = _opp_known_ids(before_st, pov)
@@ -417,6 +469,7 @@ def _unbiased_before_deal_search(
         require_legal_flat=before_flat if (before_action is not None and acting_player(before_st) != pov) else None,
     )
     dealt_hands: List[ts.GameState] = []
+    hand_hide_sets: List[Set[int]] = []
     for k, (w, _key) in enumerate(pre_worlds):
         w.rng_state = (710000 + turn * 10000 + k * 37 + side_tag) & MASK64
         if before_action is not None:
@@ -425,11 +478,9 @@ def _unbiased_before_deal_search(
             ts.Engine.auto_advance_step(w, 1)
         if ts.Engine.is_terminal(w) or int(w.turn) != turn or w.current_phase != ts.Phase.HEADLINE:
             continue
-        if hide_new_opp_known is not None:
-            newly_known = _opp_known_ids(w, pov) - pre_known
-            if newly_known:
-                w = _hide_opp_cards(w, pov, newly_known)
+        nk = (_opp_known_ids(w, pov) - pre_known) if hide_new_opp_known is not None else set()
         dealt_hands.append(w)
+        hand_hide_sets.append(nk)
     if not dealt_hands:
         return float("nan"), float("nan")
 
@@ -439,7 +490,8 @@ def _unbiased_before_deal_search(
     eval_ws: List[List[Tuple[ts.GameState, int]]] = []
 
     for h_idx, sh in enumerate(dealt_hands):
-        s_probe = sh.clone()
+        nk = hand_hide_sets[h_idx]
+        s_probe = _hide_opp_cards(sh, pov, nk) if nk else sh.clone()
         if acting_player(s_probe) != pov:
             obs0 = observe(s_probe, acting_player(s_probe), search.features)[None, :]
             mk0 = np.asarray(ActionEncoder.get_legal_mask(s_probe), dtype=np.uint8)[None, :]
@@ -450,7 +502,8 @@ def _unbiased_before_deal_search(
         lg_p, _ = search.root._net(np.ascontiguousarray(obs_p, dtype=np.float32), np.ascontiguousarray(mk_p))
         cands = sorted([int(a) for a in np.flatnonzero(mk_p[0])], key=lambda a: -float(lg_p[0, a]))[:k_cands]
         cands_per_hand.append(cands)
-        ws = _determinize_worlds(sh, pov, n_select + n_eval, 500000 + turn * 10000 + h_idx * 100 + side_tag)
+        ws_raw = _determinize_worlds(sh, pov, n_select + n_eval, 500000 + turn * 10000 + h_idx * 100 + side_tag)
+        ws = [(_hide_opp_cards(w, pov, nk), key) for w, key in ws_raw] if nk else ws_raw
         select_ws.append(ws[:n_select])
         eval_ws.append(ws[n_select:])
 
@@ -475,7 +528,6 @@ def _unbiased_before_deal_search(
         return res
 
     select_ws = step_opp_batch(select_ws)
-    eval_ws = step_opp_batch(eval_ws)
 
     s1_jobs: List[Tuple[ts.GameState, int]] = []
     s1_slices: List[Tuple[int, int]] = []
@@ -490,17 +542,25 @@ def _unbiased_before_deal_search(
         s1_slices.append((start, len(cands)))
     s1_vals = eval_states_pov(s1_jobs, pov, search, turn, 0, dealt_hands[0].phasing_player, dealt_hands[0].current_phase)
 
+    switched_hands: List[int] = []
     best_actions: List[int] = []
     for h_idx, (start, nc) in enumerate(s1_slices):
-        arr = s1_vals[start : start + nc * n_select].reshape(nc, n_select).mean(axis=1)
-        best_actions.append(cands_per_hand[h_idx][int(np.argmax(arr))])
+        best_i = _select_best_headline_idx(s1_vals[start : start + nc * n_select].reshape(nc, n_select))
+        best_actions.append(cands_per_hand[h_idx][best_i])
+        if best_i != 0:
+            switched_hands.append(h_idx)
 
+    if not switched_hands:
+        return 0.0, 0.0
+
+    # Only run Stage 2 on hands where search switched away from greedy (unswitched hands contribute exact 0.0)
+    sw_eval_ws = step_opp_batch([eval_ws[h_idx] for h_idx in switched_hands])
     s2_best: List[Tuple[ts.GameState, int]] = []
     s2_greedy: List[Tuple[ts.GameState, int]] = []
-    for h_idx in range(len(dealt_hands)):
+    for h_idx, ws_h in zip(switched_hands, sw_eval_ws):
         ab = best_actions[h_idx]
         ag = cands_per_hand[h_idx][0]
-        for w, key in eval_ws[h_idx]:
+        for w, key in ws_h:
             wb = ts.keyed_key(w.clone(), key)
             ts.Engine.step_flat(wb, ab)
             wb.rng_state = key
@@ -510,9 +570,10 @@ def _unbiased_before_deal_search(
             wg.rng_state = key
             s2_greedy.append((wg, key))
 
-    v_best = float(np.nanmean(eval_states_pov(s2_best, pov, search, turn, 0, dealt_hands[0].phasing_player, dealt_hands[0].current_phase)))
-    v_greedy = float(np.nanmean(eval_states_pov(s2_greedy, pov, search, turn, 0, dealt_hands[0].phasing_player, dealt_hands[0].current_phase)))
-    return v_best, v_greedy
+    vb = eval_states_pov(s2_best, pov, search, turn, 0, dealt_hands[0].phasing_player, dealt_hands[0].current_phase)
+    vg = eval_states_pov(s2_greedy, pov, search, turn, 0, dealt_hands[0].phasing_player, dealt_hands[0].current_phase)
+    sw_gain_sum = float(np.nanmean(vb - vg)) * len(switched_hands)
+    return sw_gain_sum / len(dealt_hands), 0.0
 
 
 def _eval_turn_deals(
@@ -603,11 +664,15 @@ def _eval_turn_deals(
         mb_gr, ma_gr = float(np.nanmean(vb)), float(np.nanmean(va))
         se = float(np.sqrt(np.nanvar(vb) / max(1, len(vb)) + np.nanvar(va) / max(1, len(va))))
 
-        # Unbiased root-search headline correction (zero greedy-headline blunders!)
+        # Symmetric split-sample headline correction (zero winner's curse, E[gain_a - gain_b] == 0!)
+        n_sel = min(BEFORE_SEARCH_SELECT, max(8, n_worlds // 2))
         if after.current_phase == ts.Phase.HEADLINE:
-            aft_srch, _bname, aft_gr_s, _gname = _topk_headline_for_hand(after, pov, search, n_worlds, 30000 + t * 100 + side_tag)
+            aft_srch, _bname, aft_gr_s, _gname = _topk_headline_for_hand(
+                after, pov, search, n_worlds, 30000 + t * 100 + side_tag, n_select=n_sel
+            )
             bef_srch, bef_gr_s = _unbiased_before_deal_search(
-                before, pov, search, t, scoring_ids, before_action=before_action, before_flat=before_flat
+                before, pov, search, t, scoring_ids,
+                n_select=n_sel, before_action=before_action, before_flat=before_flat,
             )
             gain_a = aft_srch - aft_gr_s
             gain_b = 0.0 if np.isnan(bef_srch) else (bef_srch - bef_gr_s)
@@ -622,19 +687,25 @@ def _eval_turn_deals(
         own_luck = total_luck
         reveal_luck = 0.0
         if reshuffle and after.current_phase == ts.Phase.HEADLINE:
-            # Measure own-hand deal luck without assuming omniscient opponent-hand deduction at reshuffle
-            after_hid = _hide_opp_cards(after, pov, newly_known)
-            aft_own_srch, _, aft_own_gr, _ = _topk_headline_for_hand(after_hid, pov, search, n_worlds, 30000 + t * 100 + side_tag)
+            # Measure own-hand deal luck without assuming card-counting omniscience at reshuffle:
+            # determinize ONLY post-reshuffle unknown cards first, THEN strip `newly_known` tags so
+            # pre-reshuffle opponent cards stay in the opponent's hand (never illegally swapped into
+            # the post-reshuffle discard pile).
+            aft_own_srch, _, aft_own_gr, _ = _topk_headline_for_hand(
+                after, pov, search, n_worlds, 30000 + t * 100 + side_tag,
+                n_select=n_sel, hide_opp_after_det=newly_known,
+            )
             bef_own_srch, bef_own_gr = _unbiased_before_deal_search(
-                before, pov, search, t, scoring_ids, hide_new_opp_known=newly_known,
+                before, pov, search, t, scoring_ids,
+                n_select=n_sel, hide_new_opp_known=newly_known,
                 before_action=before_action, before_flat=before_flat,
             )
-            # Variance-reduced own-hand baseline on high-N worlds with newly_known hidden
+            # Variance-reduced own-hand baseline on the exact same pre/post worlds with newly_known hidden
             before_ws_hid = []
             for w, key in before_ws:
                 nk = _opp_known_ids(w, pov) - pre_known
                 before_ws_hid.append((_hide_opp_cards(w, pov, nk) if nk else w, key))
-            after_ws_hid = _determinize_worlds(after_hid, pov, n_worlds, 30000 + t * 100 + side_tag)
+            after_ws_hid = [(_hide_opp_cards(w, pov, newly_known), key) for w, key in after_ws]
             vb_h = float(np.nanmean(eval_states_pov(before_ws_hid, pov, search, t, 0, after.phasing_player, after.current_phase)))
             va_h = float(np.nanmean(eval_states_pov(after_ws_hid, pov, search, t, 0, after.phasing_player, after.current_phase)))
             own_mb = vb_h + (0.0 if np.isnan(bef_own_srch) else (bef_own_srch - bef_own_gr))
@@ -815,7 +886,7 @@ def _eval_pull_events(
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     search_cache: Dict[Tuple[ts.Player, int, str], TurnSearch] = {}
-    my_prefix = f"HAND_{side}"
+    my_prefix = f"HAND_{side}_"
     for pe in pull_events:
         step_idx = int(pe["step"])
         t = int(pe["turn"])
@@ -856,25 +927,29 @@ def _eval_pull_events(
         # Detect any newly revealed opponent cards (e.g. CIA Created revealing USSR's hand!)
         opp_newly_known = _opp_known_ids(st_a, pov) - _opp_known_ids(st_b, pov)
 
-        # Build human-readable description from public information only (zero hardcoded card IDs!)
-        event_card_id = (
-            int(st_b.ctx().resolving_card)
-            or int(st_a.ctx().resolving_card)
-            or int(st_b.ctx().pending_op_card)
-        )
+        # Build human-readable description from public information only:
+        # prefer the card that initiated the pull (`st_b` resolving/pending or headline card) over
+        # `st_a.ctx().resolving_card` (which may already be a *triggered* card like Special Relationship
+        # after Five Year Plan, or a Cuban Missile Crisis cancel prompt after Terrorism).
+        rc_b = int(st_b.ctx().resolving_card)
+        if rc_b in (49, 85) and ma.decision_type == ts.DecisionType.SELECT_CARD and 1 <= int(ma.primary_id) <= 110:
+            # Missile Envy / Star Wars selecting a card whose random-pull event immediately fired
+            event_card_id = int(ma.primary_id)
+        else:
+            event_card_id = rc_b or int(st_b.ctx().pending_op_card)
         if not event_card_id and st_b.current_phase == ts.Phase.HEADLINE:
-            # Headline pull (e.g. Five Year Plan, Terrorism): pick the headline card owned by the
-            # opposing side of whoever lost a card from hand!
+            # Headline pull (e.g. Five Year Plan, Grain Sales, Terrorism): pick the headline card owned by
+            # the opposing side of whoever lost a card from hand!
             lost_ussr = any(
-                before_locs[k].startswith("HAND_USSR")
-                and not after_locs[k].startswith("HAND_USSR")
+                before_locs[k].startswith("HAND_USSR_")
+                and not after_locs[k].startswith("HAND_USSR_")
                 and after_locs[k] != "HEADLINE_COMMITTED"
                 and int(k) != int(st_a.headline_ussr_card)
                 for k in before_locs
             )
             lost_us = any(
-                before_locs[k].startswith("HAND_US")
-                and not after_locs[k].startswith("HAND_US")
+                before_locs[k].startswith("HAND_US_")
+                and not after_locs[k].startswith("HAND_US_")
                 and after_locs[k] != "HEADLINE_COMMITTED"
                 and int(k) != int(st_a.headline_us_card)
                 for k in before_locs
@@ -883,11 +958,15 @@ def _eval_pull_events(
                 event_card_id = int(st_a.headline_us_card)
             elif lost_us and int(st_a.headline_ussr_card) > 0:
                 event_card_id = int(st_a.headline_ussr_card)
+            elif int(st_a.ctx().resolving_card) in (int(st_a.headline_us_card), int(st_a.headline_ussr_card)) and int(st_a.ctx().resolving_card) > 0:
+                event_card_id = int(st_a.ctx().resolving_card)
             else:
                 for hl_id in (int(st_a.headline_us_card), int(st_a.headline_ussr_card), int(st_b.headline_us_card), int(st_b.headline_ussr_card)):
                     if hl_id > 0 and after_locs.get(str(hl_id)) in ("DISCARD_PILE", "REMOVED_FROM_GAME"):
                         event_card_id = hl_id
                         break
+        if not event_card_id:
+            event_card_id = int(st_a.ctx().resolving_card)
         event_name = cards[event_card_id]["name"] if event_card_id in cards else "Random card event"
 
         # Case A: `pov` lost exactly 1 card from `pov`'s own hand -> enumerate all exact equally likely outcomes!
