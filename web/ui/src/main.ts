@@ -12,7 +12,9 @@ import { MapView } from "./map_view";
 import { TracksView } from "./tracks_view";
 import { CardsView } from "./cards_view";
 import { ActionHud } from "./action_hud";
-import { cmcActionConsequence, cmcConfirmText } from "./game/cmc";
+import { openConfirmDialog } from "./confirm_modal";
+import { cmcActionConsequence, cmcConfirmSpec } from "./game/cmc";
+import { noradActionConsequence, noradConfirmSpec } from "./game/norad";
 import { ReplayControls, ReplayStep } from "./replay_controls";
 import { DebugPanel } from "./debug_panel";
 import { decorateChoices, policyChipHtml, renderTracePanel, renderValueRibbon } from "./trace_view";
@@ -1494,20 +1496,37 @@ export class TSApp {
       this.renderOnlineBar();
       return;
     }
+    const execute = () => {
+      if (this.isReplayMode || !this.session) return;
+      this.noteSettings();
+      // Online, the engine always rolls: the dice come from the room's seed on both pages.
+      const forcedDie = this.online ? 0 : action.secondary_id ?? 0;
+      const why = this.session.apply(action, forcedDie, this.moveHow("human"));
+      if (why) {
+        this.refused(why);
+        return;
+      }
+      this.afterOwnMove(forcedDie);
+      this.refresh();
+    };
     if (this.online && this.state) {
       const cmcConseq = cmcActionConsequence(this.state, action);
-      if (cmcConseq && !window.confirm(cmcConfirmText(cmcConseq))) return;
+      const spec = cmcConseq
+        ? cmcConfirmSpec(cmcConseq)
+        : noradActionConsequence(this.state, action)
+          ? noradConfirmSpec()
+          : null;
+      if (spec) {
+        const expectedSteps = this.session.steps.length;
+        void openConfirmDialog(spec).then(ok => {
+          if (!ok || !this.session || this.session.steps.length !== expectedSteps) return;
+          if (this.hiddenSideToMove()) return;
+          execute();
+        });
+        return;
+      }
     }
-    this.noteSettings();
-    // Online, the engine always rolls: the dice come from the room's seed on both pages.
-    const forcedDie = this.online ? 0 : action.secondary_id ?? 0;
-    const why = this.session.apply(action, forcedDie, this.moveHow("human"));
-    if (why) {
-      this.refused(why);
-      return;
-    }
-    this.afterOwnMove(forcedDie);
-    this.refresh();
+    execute();
   }
 
   /**

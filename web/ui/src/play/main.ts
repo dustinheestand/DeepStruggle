@@ -24,7 +24,9 @@ import { WasmEngine } from "../engine/wasm_engine";
 import { GameSession } from "../game/session";
 import { GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
-import { cmcActionConsequence, cmcConfirmText, cmcPayoffDecision } from "../game/cmc";
+import { ConfirmModalSpec, confirmModalHtml } from "../confirm_modal";
+import { cmcActionConsequence, cmcConfirmSpec, cmcPayoffDecision } from "../game/cmc";
+import { noradConfirmSpec, noradStepTriggered } from "../game/norad";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
@@ -243,7 +245,8 @@ class PlayApp {
   private baseTitle = document.title;
   /** Kind of sheet currently open: "outcome" extends in place on further live moves, "gameover"
    *  refreshes in place on review/send updates, "form" is never clobbered. */
-  private sheetKind: "outcome" | "gameover" | "form" | "other" | null = null;
+  private sheetKind: "outcome" | "gameover" | "confirm" | "form" | "other" | null = null;
+  private confirmResolver: ((ok: boolean) => void) | null = null;
   /** Step range currently shown in an open outcome modal (1-based, inclusive). */
   private outcomeRange: { from: number; to: number } | null = null;
   /** Step range shown as the deciding play in an open game-over modal (1-based, inclusive). */
@@ -505,7 +508,15 @@ class PlayApp {
     const g = loadGames().find(x => x.room === room);
     if (!g) return;
     if (!over) {
-      if (!window.confirm(t("app:play.confirmAbandon"))) return;
+      const ok = await this.confirmModal({
+        tone: "danger",
+        eyebrow: t("app:play.confirm.abandonEyebrow"),
+        title: t("app:play.confirm.abandonTitle"),
+        body: t("app:play.confirm.abandonBody"),
+        okLabel: t("app:play.abandon"),
+        cancelLabel: t("app:play.confirm.keepGame"),
+      });
+      if (!ok) return;
       try {
         await abandonRoom(PLAY_ENDPOINT, room, new URL(g.url).searchParams.get("seat") || "");
       } catch (e) {
@@ -1057,7 +1068,7 @@ class PlayApp {
    * the next hand) or a mistapped coup is caught before anything is revealed.
    */
   private act(action: MicroAction) {
-    if (!this.canMove() || !this.full) return;
+    if (!this.canMove() || !this.full || this.confirmResolver) return;
     const a: MicroAction = { ...action, secondary_id: action.secondary_id ?? 0 };
     if (this.simHeadline() && this.me) {
       const why = validateSimultaneousHeadline(this.engine, this.full, this.me, a);
@@ -1074,8 +1085,9 @@ class PlayApp {
     }
     const how = { source: "human" as const, analysis: false };
     const side = this.viewSide;
-    const before = redactState(this.full, side).card_locations;
-    const cmcConseq = cmcActionConsequence(this.full, a);
+    const beforeState = this.full;
+    const before = redactState(beforeState, side).card_locations;
+    const cmcConseq = cmcActionConsequence(beforeState, a);
     const why = this.session.apply(a, 0, how);
     if (why) {
       this.toast(why);
@@ -1085,35 +1097,63 @@ class PlayApp {
       const tag = this.session.tags[this.session.tags.length - 1];
       const shows = revealed(before, redactState(this.session.state(), side).card_locations);
       const facts = this.stepFacts();
-      return { facts, rolled: !!tag?.rolled, random: !!tag?.rolled || shows || facts.some(l => l.mark === "✂") };
+      const randomDiscard = facts.some(l => l.mark === "✂");
+      return { facts, rolled: !!tag?.rolled, randomDiscard, random: !!tag?.rolled || shows || randomDiscard };
     };
-    let outcome = chance();
-    const needsConfirm = !!cmcConseq || (!!this.online && outcome.random);
+    const outcome = chance();
+    const noradWarn = !cmcConseq && noradStepTriggered(beforeState, this.session.state(), outcome.randomDiscard);
+    const needsConfirm = !!cmcConseq || noradWarn || (!!this.online && outcome.random);
+    const finish = (res: ReturnType<typeof chance>) => {
+      this.update();
+      if (!this.over && (res.rolled || (res.random && res.facts.length))) {
+        const step = this.session.steps.length;
+        this.showOutcomeRange(step, step, t("app:play.outcomeTitle"), false, side);
+      }
+    };
     if (needsConfirm) {
       this.session.undo(false);   // nothing of it was drawn
-      const prompt = cmcConseq
-        ? cmcConfirmText(cmcConseq)
-        : t("app:play.confirmReveal", {
-            what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
-            step: this.stepWords(a),
-          });
-      if (!window.confirm(prompt)) {
-        this.update(false);
-        return;
-      }
-      const again = this.session.apply(a, 0, how);
-      if (again) {
-        this.toast(again);
-        return;
-      }
-      if (this.online && outcome.random) this.committed = this.session.steps.length;
-      outcome = chance();
+      const expectedSteps = this.session.steps.length;
+      const stepLabel = this.stepWords(a);
+      const spec: ConfirmModalSpec = cmcConseq
+        ? cmcConfirmSpec(cmcConseq)
+        : noradWarn
+          ? noradConfirmSpec(
+              this.online && outcome.random
+                ? {
+                    note: t("app:play.confirmRevealNote", {
+                      what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
+                      step: stepLabel,
+                    }),
+                    okLabel: outcome.rolled
+                      ? t("app:play.confirm.rollAndContinue")
+                      : t("app:play.confirm.revealAndContinue"),
+                  }
+                : undefined,
+            )
+          : {
+              tone: "reveal",
+              eyebrow: outcome.rolled ? t("app:play.confirm.dieEyebrow") : t("app:play.confirm.cardsEyebrow"),
+              title: stepLabel,
+              body: outcome.rolled ? t("app:play.confirm.dieBody") : t("app:play.confirm.cardsBody"),
+              okLabel: outcome.rolled ? t("app:play.confirm.rollDie") : t("app:play.confirm.revealCards"),
+              cancelLabel: t("app:play.confirm.cancel"),
+            };
+      void this.confirmModal(spec).then(ok => {
+        if (!ok || !this.canMove() || this.over || this.session.steps.length !== expectedSteps) {
+          this.update(false);
+          return;
+        }
+        const again = this.session.apply(a, 0, how);
+        if (again) {
+          this.toast(again);
+          return;
+        }
+        if (this.online && outcome.random) this.committed = this.session.steps.length;
+        finish(chance());
+      });
+      return;
     }
-    this.update();
-    if (!this.over && (outcome.rolled || (outcome.random && outcome.facts.length))) {
-      const step = this.session.steps.length;
-      this.showOutcomeRange(step, step, t("app:play.outcomeTitle"), false, side);
-    }
+    finish(outcome);
   }
 
   /** What the step just taken did that was not up to the player, as its player may read it: the
@@ -1130,7 +1170,7 @@ class PlayApp {
     if (!this.me || !this.shown || !this.session.start) return;
     if (info.by === this.me && !info.resolvedHeadline) return;
     if (document.visibilityState !== "visible") return;
-    if (this.sheetKind === "form") return;
+    if (this.sheetKind === "form" || this.sheetKind === "confirm") return;
     if (this.over) {
       if (this.sheetKind === "gameover" || !this.isGameOverDismissed()) {
         this.showGameOverModal({ from: info.from, to: info.to });
@@ -1214,7 +1254,7 @@ class PlayApp {
     if (this.wasOver) return;
     this.wasOver = true;
     if (this.pending() === 0 && this.isGameOverDismissed()) return;
-    if (this.sheetKind === "form") return;
+    if (this.sheetKind === "form" || this.sheetKind === "confirm") return;
     this.showGameOverModal();
   }
 
@@ -1391,6 +1431,15 @@ class PlayApp {
     }
     if (a.decision_type === L.decision_types.SELECT_CARD && CARD.has(a.primary_id)) {
       return cardName(a.primary_id, CARD.get(a.primary_id)!.name);
+    }
+    if (a.decision_type === L.decision_types.SELECT_PLAY_MODE) {
+      if (a.primary_id === L.resolutions.SPACE) return t("app:play.spaceRace");
+      const cid = ctx.pending_op_card;
+      if (cid && CARD.has(cid)) return cardName(cid, CARD.get(cid)!.name);
+    }
+    if (a.decision_type === L.decision_types.CHOOSE_BRANCH) {
+      const cid = ctx.resolving_card || ctx.pending_op_card;
+      if (cid && CARD.has(cid)) return cardName(cid, CARD.get(cid)!.name);
     }
     return t("app:play.thisStep");
   }
@@ -2765,14 +2814,42 @@ class PlayApp {
     });
   }
 
-  private sheet(html: string, kind: "outcome" | "gameover" | "form" | "other" = "other") {
+  private settleConfirm(ok: boolean) {
+    const done = this.confirmResolver;
+    this.confirmResolver = null;
+    done?.(ok);
+  }
+
+  /** Styled in-game confirmation modal inside `#play-sheet`; resolves false on Cancel / ✕ / backdrop / Escape. */
+  private confirmModal(spec: ConfirmModalSpec): Promise<boolean> {
+    this.settleConfirm(false);
+    return new Promise<boolean>(resolve => {
+      this.confirmResolver = resolve;
+      this.sheet(confirmModalHtml(spec), "confirm");
+      const body = document.getElementById("play-sheet-body")!;
+      body.querySelector("[data-confirm-ok]")?.addEventListener("click", () => {
+        const done = this.confirmResolver;
+        this.confirmResolver = null;
+        this.closeSheet();
+        done?.(true);
+      });
+      body.querySelector("[data-confirm-cancel]")?.addEventListener("click", () => this.closeSheet());
+      if (spec.tone === "danger") {
+        body.querySelector<HTMLButtonElement>("[data-confirm-cancel]")?.focus();
+      }
+    });
+  }
+
+  private sheet(html: string, kind: "outcome" | "gameover" | "confirm" | "form" | "other" = "other") {
+    if (kind !== "confirm") this.settleConfirm(false);
     this.sheetKind = kind;
     if (kind !== "outcome") this.outcomeRange = null;
     if (kind !== "gameover") this.gameOverRange = null;
     document.getElementById("play-sheet-body")!.innerHTML = html;
     const sheet = document.getElementById("play-sheet")!;
-    sheet.classList.toggle("play-sheet-outcome", kind === "outcome" || kind === "gameover");
+    sheet.classList.toggle("play-sheet-outcome", kind === "outcome" || kind === "gameover" || kind === "confirm");
     sheet.classList.toggle("play-sheet-gameover", kind === "gameover");
+    sheet.classList.toggle("play-sheet-confirm", kind === "confirm");
     sheet.classList.remove("hidden");
   }
 
@@ -2789,7 +2866,8 @@ class PlayApp {
     this.gameOverRange = null;
     const sheet = document.getElementById("play-sheet")!;
     sheet.classList.add("hidden");
-    sheet.classList.remove("play-sheet-outcome", "play-sheet-gameover");
+    sheet.classList.remove("play-sheet-outcome", "play-sheet-gameover", "play-sheet-confirm");
+    this.settleConfirm(false);
   }
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;

@@ -15,6 +15,7 @@ import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { engineLayout } from "../engine/layout";
 import { num } from "../html";
 import { countryName, t } from "../i18n";
+import { ConfirmModalSpec } from "../confirm_modal";
 import { CountryNode, GameState, MicroAction } from "../types";
 
 const cardIdByName = (name: string): number =>
@@ -173,11 +174,18 @@ export function cmcActionConsequence(state: GameState, action: MicroAction): Cmc
   return null;
 }
 
-/** Plain-text confirmation warning before a coup that causes thermonuclear war and loses the game. */
-export function cmcConfirmText(c: CmcActionConsequence): string {
+/** In-game confirmation modal spec before a coup that causes thermonuclear war and loses the game. */
+export function cmcConfirmSpec(c: CmcActionConsequence): ConfirmModalSpec {
   const target = countryName(c.targetId, c.targetName);
-  if (c.kind === "cmcThermonuclear") {
-    return t("hud:cmc.confirmThermonuclear", { target });
-  }
-  return t("hud:cmc.confirmDefconThermonuclear", { target, defcon: c.defcon });
+  const body = c.kind === "cmcThermonuclear"
+    ? t("hud:cmc.confirmCmcBody", { target })
+    : t("hud:cmc.confirmDefconBody", { target, defcon: c.defcon });
+  return {
+    tone: "danger",
+    eyebrow: t("hud:cmc.confirmEyebrow"),
+    title: t("hud:cmc.confirmTitle"),
+    body,
+    okLabel: t("app:play.confirm.coupAndLose"),
+    cancelLabel: t("app:play.confirm.cancel"),
+  };
 }

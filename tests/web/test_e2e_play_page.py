@@ -1317,81 +1317,87 @@ def test_cuban_missile_crisis_prompts_coup_warnings_and_online_confirm(play_phon
     coup_banner = play_phone.locator("#decision-body .cmc-alert-danger").inner_text()
     assert "thermonuclear war and you will lose the game" in coup_banner, coup_banner
 
-    # Tapping Ethiopia pops the thermonuclear war warning; dismissing leaves the game alive and WG untouched.
-    seen_dialogs: List[str] = []
-    accept_next = [False]
+    # Tapping Ethiopia opens the in-game danger confirmation modal (no native browser dialog);
+    # cancelling leaves the game alive and WG untouched.
+    native_dialogs: List[str] = []
 
     def _on_dialog(dialog: Any) -> None:
-        seen_dialogs.append(dialog.message)
-        if accept_next[0]:
-            dialog.accept()
-        else:
-            dialog.dismiss()
+        native_dialogs.append(dialog.message)
+        dialog.dismiss()
 
     play_phone.on("dialog", _on_dialog)
-    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
-    assert len(seen_dialogs) == 1, seen_dialogs
-    assert "Ethiopia" in seen_dialogs[0] and "will cause thermonuclear war and you will lose the game" in seen_dialogs[0], seen_dialogs[0]
-    assert not play_phone.evaluate("() => window.__play.full.is_terminal")
-    assert play_phone.evaluate("() => window.__play.full.countries['West Germany'].us_influence") == 5
+    try:
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+        modal_text = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "Ethiopia" in modal_text and "will cause thermonuclear war and you will lose the game" in modal_text, modal_text
+        play_phone.click("#play-sheet [data-confirm-cancel]")
+        assert not play_phone.locator("#play-sheet").is_visible()
+        assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+        assert play_phone.evaluate("() => window.__play.full.countries['West Germany'].us_influence") == 5
 
-    # Accepting the warning immediately loses the game (no magic auto-removal from West Germany!).
-    accept_next[0] = True
-    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
-    assert len(seen_dialogs) == 2
-    res = play_phone.evaluate("""() => ({
-      terminal: window.__play.full.is_terminal,
-      vp: window.__play.full.victory_points,
-      flags: window.__play.full.flags,
-      wg: window.__play.full.countries['West Germany'].us_influence,
-    })""")
-    assert res["terminal"] and res["vp"] == -20, res
-    assert "CMC_SUICIDE_LOSS" in res["flags"] and "CMC_ACTIVE_USSR" in res["flags"], res
-    assert res["wg"] == 5, res
+        # Accepting the warning immediately loses the game (no magic auto-removal from West Germany!).
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm [data-confirm-ok]")
+        play_phone.click("#play-sheet [data-confirm-ok]")
+        res = play_phone.evaluate("""() => ({
+          terminal: window.__play.full.is_terminal,
+          vp: window.__play.full.victory_points,
+          flags: window.__play.full.flags,
+          wg: window.__play.full.countries['West Germany'].us_influence,
+        })""")
+        assert res["terminal"] and res["vp"] == -20, res
+        assert "CMC_SUICIDE_LOSS" in res["flags"] and "CMC_ACTIVE_USSR" in res["flags"], res
+        assert res["wg"] == 5, res
 
-    # 3. Even with BOTH West Germany (5/1) and Turkey (2/0) >= 2, couping under CMC warns & loses immediately.
-    play_phone.click("#play-sheet [data-close-sheet]")
-    _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=2, pre_round_prompt=False))
-    play_card(duck_and_cover)
-    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
-    play_phone.click("#decision-body button[data-primary='3']")
-    play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
-    accept_next[0] = True
-    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
-    assert len(seen_dialogs) == 3
-    assert "will cause thermonuclear war and you will lose the game" in seen_dialogs[2], seen_dialogs[2]
-    res2 = play_phone.evaluate("""() => ({
-      terminal: window.__play.full.is_terminal,
-      wg: window.__play.full.countries['West Germany'].us_influence,
-      tk: window.__play.full.countries['Turkey'].us_influence,
-    })""")
-    assert res2 == {"terminal": True, "wg": 5, "tk": 2}, res2
+        # 3. Even with BOTH West Germany (5/1) and Turkey (2/0) >= 2, couping under CMC warns & loses immediately.
+        play_phone.click("#play-sheet [data-close-sheet]")
+        _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=2, pre_round_prompt=False))
+        play_card(duck_and_cover)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+        modal_text2 = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "will cause thermonuclear war and you will lose the game" in modal_text2, modal_text2
+        play_phone.click("#play-sheet [data-confirm-ok]")
+        res2 = play_phone.evaluate("""() => ({
+          terminal: window.__play.full.is_terminal,
+          wg: window.__play.full.countries['West Germany'].us_influence,
+          tk: window.__play.full.countries['Turkey'].us_influence,
+        })""")
+        assert res2 == {"terminal": True, "wg": 5, "tk": 2}, res2
 
-    # 4. Canceling CMC explicitly via the pre-round prompt allows couping Ethiopia with no thermonuclear warning.
-    play_phone.click("#play-sheet [data-close-sheet]")
-    _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=1, pre_round_prompt=True))
-    play_phone.click(f"#decision-body .btn-cmc-payoff[data-primary='{west_germany}']")
-    assert play_phone.evaluate("() => window.__play.full.countries['West Germany'].us_influence") == 3
-    assert "CMC_ACTIVE_USSR" not in play_phone.evaluate("() => window.__play.full.flags")
-    play_card(duck_and_cover)
-    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
-    assert play_phone.locator("#decision-body .cmc-inline-warn").count() == 0
-    play_phone.click("#decision-body button[data-primary='3']")
-    play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{algeria}']")
+        # 4. Canceling CMC explicitly via the pre-round prompt allows couping Ethiopia with no thermonuclear warning.
+        play_phone.click("#play-sheet [data-close-sheet]")
+        _load(play_phone, cmc_state(wg_us=5, wg_ussr=1, tk_us=1, pre_round_prompt=True))
+        play_phone.click(f"#decision-body .btn-cmc-payoff[data-primary='{west_germany}']")
+        assert play_phone.evaluate("() => window.__play.full.countries['West Germany'].us_influence") == 3
+        assert "CMC_ACTIVE_USSR" not in play_phone.evaluate("() => window.__play.full.flags")
+        play_card(duck_and_cover)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        assert play_phone.locator("#decision-body .cmc-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{algeria}']")
 
-    # 5. Without CMC at DEFCON 2, battleground Algeria gets a DEFCON 1 badge and thermonuclear confirm warning.
-    alg_text = play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{algeria}']").inner_text()
-    assert "DEFCON 1" in alg_text, alg_text
-    eth_text = play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']").inner_text()
-    assert "DEFCON 1" not in eth_text, eth_text
-    accept_next[0] = False
-    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{algeria}']")
-    assert len(seen_dialogs) == 4
-    assert "DEFCON is 2" in seen_dialogs[3] and "will cause thermonuclear war and you will lose the game" in seen_dialogs[3], seen_dialogs[3]
-    assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+        # 5. Without CMC at DEFCON 2, battleground Algeria gets a DEFCON 1 badge and thermonuclear confirm modal.
+        alg_text = play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{algeria}']").inner_text()
+        assert "DEFCON 1" in alg_text, alg_text
+        eth_text = play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{ethiopia}']").inner_text()
+        assert "DEFCON 1" not in eth_text, eth_text
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{algeria}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+        alg_modal = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "DEFCON is 2" in alg_modal and "will cause thermonuclear war and you will lose the game" in alg_modal, alg_modal
+        play_phone.keyboard.press("Escape")
+        assert not play_phone.locator("#play-sheet").is_visible()
+        assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+        assert not native_dialogs, native_dialogs
+    finally:
+        play_phone.remove_listener("dialog", _on_dialog)
 
     # 6. USSR under CMC_ACTIVE_US with Cuba 3/0 -> optional pre-round prompt names Cuba 3 -> 1 (loses control).
-    play_phone.remove_listener("dialog", _on_dialog)
     s_ussr = _us_action_round(7)
     save_u = s_ussr.to_save_dict()
     save_u["defcon"] = 2
@@ -1605,6 +1611,204 @@ def test_norad_waiting_status_hud_and_history_clarity(play_phone: Any) -> None:
     hist_entry.locator(".entry-head").click()
     expanded = hist_entry.locator(".entry-lines").inner_text()
     assert "NORAD (#106) — US" in expanded and "Pakistan Influence: US: 1 -> 2 (+1)" in expanded, expanded
+
+
+def test_norad_trigger_warnings_and_confirm_dialogs(play_phone: Any) -> None:
+    """When NORAD is armed (Action Round + NORAD_ACTIVE + US controls Canada), players are warned
+    inline and via confirmation before any move that triggers NORAD:
+    - Battleground coups at DEFCON 3 show mode warnings, coup banner, '+1 US NORAD' BG pills,
+      and a confirm dialog (merged into one dialog with the online die-roll confirm);
+    - Non-battleground coups, US coups with Nuclear Subs, and positions without US Canada control
+      show no NORAD warnings;
+    - Direct DEFCON -> 2 Events (e.g. Duck and Cover) and DEFCON -> 2 branches (How I Learned)
+      show inline warnings and confirmation dialogs too."""
+    duck_and_cover, red_scare, how_i_learned = 4, 31, 46
+    canada, iran, lebanon, mexico, guatemala = 0, 25, 21, 64, 65
+
+    def make_state(
+        player: ts.Player = ts.Player.USSR,
+        defcon: int = 3,
+        canada_us: int = 4,
+        extra_flags: int = 0,
+        cards: tuple[int, ...] = (red_scare, duck_and_cover, how_i_learned),
+    ) -> ts.GameState:
+        s = _us_action_round(7)
+        save = s.to_save_dict()
+        save["turn"] = 5
+        save["action_round"] = 1
+        save["defcon"] = defcon
+        save["persistent_effects"] = (
+            int(save["persistent_effects"]) | ts.EffectBits.NORAD_ACTIVE | extra_flags
+        )
+        save["phasing_player"] = int(player)
+        save["ctx_stack"][0]["decision_player"] = int(player)
+        save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+        save["ctx_stack"][0]["resolving_card"] = 0
+        hand = int(ts.hand_of(player))
+        for cid in range(1, 111):
+            if save["card_locations"][cid] == hand:
+                save["card_locations"][cid] = int(ts.CardLocation.DISCARD_PILE)
+        for cid in cards:
+            save["card_locations"][cid] = hand
+        save["us_influence"][canada] = canada_us
+        save["ussr_influence"][canada] = 0
+        save["us_influence"][iran] = 2
+        save["ussr_influence"][iran] = 0
+        save["us_influence"][lebanon] = 1
+        save["ussr_influence"][lebanon] = 0
+        save["us_influence"][mexico] = 0
+        save["ussr_influence"][mexico] = 2
+        save["us_influence"][guatemala] = 0
+        save["ussr_influence"][guatemala] = 1
+        return ts.state_from_save_dict(save)
+
+    native_dialogs: List[str] = []
+
+    def _on_dialog(dialog: Any) -> None:
+        native_dialogs.append(dialog.message)
+        dialog.dismiss()
+
+    def play_card(cid: int) -> None:
+        play_phone.click(f"#play-decision-cards [data-card='{cid}']")
+        play_phone.wait_for_selector(f"#play-sheet [data-play='{cid}']")
+        play_phone.click(f"#play-sheet [data-play='{cid}']")
+
+    play_phone.on("dialog", _on_dialog)
+    try:
+        # 1. USSR at DEFCON 3 with Red Scare -> OPS_COUP warns inline; BG Iran gets banner + pill + in-game modal.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=3))
+        play_card(red_scare)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        assert play_phone.locator("#decision-body button[data-primary='3'] .norad-inline-warn").count() == 1
+        assert play_phone.locator("#decision-body button[data-primary='2'] .norad-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        assert "NORAD is active (DEFCON 3)" in play_phone.locator("#decision-body .norad-alert").inner_text()
+        assert "+1 US NORAD" in play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{iran}']").inner_text()
+        assert "+1 US NORAD" not in play_phone.locator(f"#decision-body button.btn-target-card[data-primary='{lebanon}']").inner_text()
+
+        # Cancelling the BG coup modal keeps DEFCON at 3; non-BG Lebanon opens outcome modal directly (no confirm).
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-norad")
+        norad_text = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "NORAD will trigger" in norad_text, norad_text
+        play_phone.click("#play-sheet [data-confirm-cancel]")
+        assert not play_phone.locator("#play-sheet").is_visible()
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 3
+
+        # Non-battleground Lebanon triggers no NORAD confirm at all in practice mode.
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{lebanon}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-outcome")
+        assert play_phone.locator("#play-sheet.play-sheet-confirm").count() == 0
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 3
+        play_phone.click("#play-sheet [data-close-sheet]")
+
+        # Accepting the BG coup modal proceeds and opens NORAD for US.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=3))
+        play_card(red_scare)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-norad")
+        play_phone.click("#play-sheet [data-confirm-ok]")
+        res = play_phone.evaluate("() => ({ defcon: window.__play.full.defcon, rc: window.__play.full.decision_context.resolving_card })")
+        assert res == {"defcon": 2, "rc": 106}, res
+        play_phone.click("#play-sheet [data-close-sheet]")
+
+        # 2. Online USSR BG coup merges NORAD + die-roll into ONE styled modal; non-BG uses styled reveal modal.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=3))
+        play_phone.evaluate("""() => {
+          const app = window.__play;
+          app.practice = false;
+          app.online = {
+            side: "USSR", seed: 7, status: "online",
+            online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+            abandoned: null, headline: null, push() {},
+          };
+          app.update(false);
+        }""")
+        play_card(red_scare)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-norad")
+        online_norad = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "NORAD will trigger" in online_norad and "rolls a die" in online_norad, online_norad
+        assert play_phone.locator("#play-sheet .confirm-subnote").count() == 1
+        play_phone.click("#play-sheet [data-confirm-cancel]")
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 3
+
+        # Online non-BG Lebanon coup uses the styled amber die-roll modal (not browser window.confirm!).
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{lebanon}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+        reveal_text = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        assert "Coup: Lebanon" in reveal_text and "rolls a die" in reveal_text, reveal_text
+        assert play_phone.locator("#play-sheet [data-confirm-ok]").inner_text().strip() == "Roll die"
+        play_phone.click("#play-sheet [data-confirm-cancel]")
+        assert not play_phone.locator("#play-sheet").is_visible()
+        play_phone.evaluate("() => { window.__play.practice = true; window.__play.online = null; }")
+
+        # 3. Direct DEFCON -> 2 Event (USSR holds US card Duck and Cover): EVENT & Ops warn, Space does not.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=3))
+        play_card(duck_and_cover)
+        play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+        assert play_phone.locator("#decision-body button[data-primary='0'] .norad-inline-warn").count() == 1
+        assert play_phone.locator("#decision-body button[data-primary='2'] .norad-inline-warn").count() == 1
+        assert play_phone.locator("#decision-body button[data-primary='1'] .norad-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='0']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-norad")
+        assert "NORAD will trigger" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        play_phone.click("#play-sheet [data-confirm-cancel]")
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 3
+
+        # 4. How I Learned to Stop Worrying at DEFCON 4: only DEFCON 2 branch warns & opens modal.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=4))
+        play_card(how_i_learned)
+        play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+        play_phone.click("#decision-body button[data-primary='0']")
+        play_phone.wait_for_selector("#decision-body button[data-primary='2']")
+        assert play_phone.locator("#decision-body button[data-primary='2'] .norad-inline-warn").count() == 1
+        assert play_phone.locator("#decision-body button[data-primary='3'] .norad-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='2']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-norad")
+        assert "NORAD will trigger" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+        play_phone.keyboard.press("Escape")
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 4
+
+        # 5. US with Nuclear Subs at DEFCON 3 -> BG coup does not drop DEFCON, so no NORAD warning.
+        _load(play_phone, make_state(player=ts.Player.US, defcon=3, extra_flags=ts.EffectBits.NUCLEAR_SUBS_ACTIVE))
+        play_card(red_scare)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        assert play_phone.locator("#decision-body button[data-primary='3'] .norad-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{mexico}']")
+        assert play_phone.locator("#decision-body .norad-alert").count() == 0
+        assert play_phone.locator("#decision-body .norad-pill").count() == 0
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{mexico}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-outcome")
+        assert play_phone.locator("#play-sheet.play-sheet-confirm").count() == 0
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 3
+        play_phone.click("#play-sheet [data-close-sheet]")
+
+        # 6. Without US control of Canada -> no NORAD warnings even at DEFCON 3.
+        _load(play_phone, make_state(player=ts.Player.USSR, defcon=3, canada_us=2))
+        play_card(red_scare)
+        play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+        assert play_phone.locator("#decision-body button[data-primary='3'] .norad-inline-warn").count() == 0
+        play_phone.click("#decision-body button[data-primary='3']")
+        play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        assert play_phone.locator("#decision-body .norad-alert").count() == 0
+        assert play_phone.locator("#decision-body .norad-pill").count() == 0
+        play_phone.click(f"#decision-body button.btn-target-card[data-primary='{iran}']")
+        play_phone.wait_for_selector("#play-sheet.play-sheet-outcome")
+        assert play_phone.locator("#play-sheet.play-sheet-confirm").count() == 0
+        assert play_phone.evaluate("() => window.__play.full.defcon") == 2
+        assert not native_dialogs, native_dialogs
+    finally:
+        play_phone.remove_listener("dialog", _on_dialog)
+
 
 
 

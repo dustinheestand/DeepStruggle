@@ -18,12 +18,11 @@ import { LogLine, cardArg, cardsIn, numParam, param } from "../game/log";
 import { rollWhen } from "../game/rolls";
 import { Message, message, renderEnglish } from "../i18n";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
+import { NORAD_CARD_ID } from "../game/norad";
 import { SpaceBoxMetadata } from "../tracks_view";
 
 export type Side = "US" | "USSR";
-
-/** NORAD's card id, looked up by name from the rules table. */
-export const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
+export { NORAD_CARD_ID };
 
 /** The six regions in scoring-slot order (Region: Europe 0 .. South America 5); 6 is Southeast Asia. */
 export const REGIONS: ReadonlyArray<{ slot: number; name: string }> = [

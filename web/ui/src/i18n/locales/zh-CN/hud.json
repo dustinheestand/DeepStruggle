@@ -162,11 +162,24 @@
     "modeLose": "☠ 古巴导弹危机生效中——政变将引发热核战争并导致你输掉游戏！",
     "coupBannerLose": "☠ <strong>古巴导弹危机生效中：</strong>对任意国家发动政变都将引发<strong>热核战争并导致你输掉游戏！</strong>如需政变，请先取消古巴导弹危机。",
     "confirmThermonuclear": "⚠ 警告：古巴导弹危机正在生效！\n\n对{{target}}发动政变将引发热核战争，你将输掉游戏。\n\n确定继续吗？",
-    "confirmDefconThermonuclear": "⚠ 警告：核危机等级为 {{defcon}}，且{{target}}是战场国！\n\n对{{target}}发动政变将引发热核战争，你将输掉游戏。\n\n确定继续吗？"
+    "confirmDefconThermonuclear": "⚠ 警告：核危机等级为 {{defcon}}，且{{target}}是战场国！\n\n对{{target}}发动政变将引发热核战争，你将输掉游戏。\n\n确定继续吗？",
+    "confirmEyebrow": "☠ 热核战争",
+    "confirmTitle": "你将输掉游戏",
+    "confirmCmcBody": "古巴导弹危机正在生效。对{{target}}发动政变将引发热核战争，你将直接输掉游戏。",
+    "confirmDefconBody": "核危机等级为 {{defcon}}，且{{target}}是战场国。对{{target}}发动政变将引发热核战争，你将直接输掉游戏。"
   },
   "norad": {
     "badge": "北美防空司令部",
     "title": "北美防空司令部触发（核危机 → 2）",
-    "prompt": "<strong>{{player}}：</strong>本行动轮内核危机降至 2 级且美国控制加拿大。请在任意已有美国影响力的国家添加 <strong>1 点美国影响力</strong>："
+    "prompt": "<strong>{{player}}：</strong>本行动轮内核危机降至 2 级且美国控制加拿大。请在任意已有美国影响力的国家添加 <strong>1 点美国影响力</strong>：",
+    "warnCoupMode": "⚠ 北美防空司令部生效中（核危机 3 级）：政变战场国将触发北美防空司令部（美国 +1 影响力）。",
+    "warnEventMode": "⚠ 北美防空司令部生效中：此事件将使核危机降至 2 级并触发北美防空司令部（美国 +1 影响力）。",
+    "warnOppEventMode": "⚠ 北美防空司令部生效中：行动点数之后仍将触发对手事件，使核危机降至 2 级并触发北美防空司令部（美国 +1 影响力）。",
+    "warnBranch": "⚠ 北美防空司令部生效中：此选择将使核危机降至 2 级并触发北美防空司令部（美国 +1 影响力）。",
+    "coupBanner": "⚠ <strong>北美防空司令部生效中（核危机 3 级）：</strong>对任意战场国发动政变都将使核危机降至 2 级，并<strong>触发北美防空司令部（美国免费 +1 影响力）</strong>。",
+    "triggerPill": "+1 美国北美防空",
+    "confirmEyebrow": "北美防空司令部 · 核危机 → 2",
+    "confirmTitle": "将触发北美防空司令部",
+    "confirmBody": "此行动将使核危机降至 2 级，本行动轮结束时美国可在任意已有美国影响力的国家免费放置 +1 影响力。"
   }
 }

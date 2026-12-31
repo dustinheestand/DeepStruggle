@@ -12,9 +12,7 @@ import { GameState, MicroAction } from "../types";
 import { redactState } from "./view";
 import { groupLog } from "./log_view";
 import { renderEnglish } from "../i18n";
-import { CARDS_METADATA } from "../metadata";
-
-const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
+import { NORAD_CARD_ID } from "./norad";
 
 export function sessionSteps(s: GameSession): WireStep[] {
   return s.steps.map(x => [x.action.decision_type, x.action.primary_id, x.action.secondary_id ?? 0, x.action.flags ?? 0]);

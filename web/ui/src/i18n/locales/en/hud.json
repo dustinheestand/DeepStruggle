@@ -163,11 +163,24 @@
     "modeLose": "☠ Cuban Missile Crisis is active — couping will cause thermonuclear war and you will lose the game!",
     "coupBannerLose": "☠ <strong>Cuban Missile Crisis is active:</strong> Couping any country will cause <strong>thermonuclear war and you will lose the game!</strong> Cancel Cuban Missile Crisis first before couping.",
     "confirmThermonuclear": "⚠ Warning: Cuban Missile Crisis is active!\n\nCouping {{target}} will cause thermonuclear war and you will lose the game.\n\nGo ahead?",
-    "confirmDefconThermonuclear": "⚠ Warning: DEFCON is {{defcon}} and {{target}} is a Battleground!\n\nCouping {{target}} will cause thermonuclear war and you will lose the game.\n\nGo ahead?"
+    "confirmDefconThermonuclear": "⚠ Warning: DEFCON is {{defcon}} and {{target}} is a Battleground!\n\nCouping {{target}} will cause thermonuclear war and you will lose the game.\n\nGo ahead?",
+    "confirmEyebrow": "☠ Thermonuclear War",
+    "confirmTitle": "You will lose the game",
+    "confirmCmcBody": "Cuban Missile Crisis is active. Couping {{target}} will cause thermonuclear war and you will lose the game.",
+    "confirmDefconBody": "DEFCON is {{defcon}} and {{target}} is a Battleground. Couping {{target}} will cause thermonuclear war and you will lose the game."
   },
   "norad": {
     "badge": "NORAD",
     "title": "NORAD Triggered (DEFCON → 2)",
-    "prompt": "<strong>{{player}}:</strong> DEFCON moved to 2 this Action Round while the US controls Canada. Add <strong>1 US Influence</strong> to any country that already contains US Influence:"
+    "prompt": "<strong>{{player}}:</strong> DEFCON moved to 2 this Action Round while the US controls Canada. Add <strong>1 US Influence</strong> to any country that already contains US Influence:",
+    "warnCoupMode": "⚠ NORAD active (DEFCON 3): couping a Battleground triggers NORAD (+1 US Influence).",
+    "warnEventMode": "⚠ NORAD active: this Event lowers DEFCON to 2 and triggers NORAD (+1 US Influence).",
+    "warnOppEventMode": "⚠ NORAD active: the opponent's Event still fires after Ops, lowering DEFCON to 2 and triggering NORAD (+1 US Influence).",
+    "warnBranch": "⚠ NORAD active: lowers DEFCON to 2 and triggers NORAD (+1 US Influence).",
+    "coupBanner": "⚠ <strong>NORAD is active (DEFCON 3):</strong> Couping any Battleground country will lower DEFCON to 2 and <strong>trigger NORAD (+1 free US Influence)</strong>.",
+    "triggerPill": "+1 US NORAD",
+    "confirmEyebrow": "NORAD · DEFCON → 2",
+    "confirmTitle": "NORAD will trigger",
+    "confirmBody": "This move lowers DEFCON to 2, letting the US place +1 free Influence in a country with US Influence at the end of the Action Round."
   }
 }

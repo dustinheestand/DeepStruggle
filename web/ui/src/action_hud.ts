@@ -2,6 +2,7 @@ import { GameState, MicroAction } from "./types";
 import { CARDS_METADATA } from "./metadata";
 import { branchMeta } from "./game/branches";
 import { cmcPayoffDecision, cmcPayoffOption, cmcStatus, defconCoupLoses, isCoupTargetDecision } from "./game/cmc";
+import { NORAD_CARD_ID, NoradPlayModeWarn, noradBranchTriggers, noradCoupTriggers, noradPlayModeWarn } from "./game/norad";
 import { ActionLayout, engineLayout, namesByValue } from "./engine/layout";
 import { escapeHtml, num } from "./html";
 import { cardSpan } from "./game/log";
@@ -9,7 +10,6 @@ import { cardDescription, cardName, countryName, regionName, render, sideName, t
 import { enumLabel } from "./i18n/enums";
 
 const CARD_META = new Map(CARDS_METADATA.map(c => [c.id, c]));
-const NORAD_CARD_ID = CARDS_METADATA.find(c => c.name === "NORAD")?.id ?? 106;
 
 /** Where a card an event offers sits, in words ("Drawn", "Discard pile", "US hand", ...). */
 function whereLabel(loc: string | undefined): string {
@@ -142,6 +142,20 @@ function cmcCoupModeWarnHtml(): string {
 /** Top banner on a coup-target decision whenever Cuban Missile Crisis stands against the decider. */
 function cmcCoupBannerHtml(): string {
   return `<div class="cmc-alert cmc-alert-danger">${t("hud:cmc.coupBannerLose")}</div>`;
+}
+
+/** Inline warning placed inside a play-mode / op-mode / branch button when it would trigger NORAD. */
+function noradInlineWarnHtml(kind: NoradPlayModeWarn | "branch"): string {
+  const key = kind === "event" ? "hud:norad.warnEventMode"
+    : kind === "oppEvent" ? "hud:norad.warnOppEventMode"
+    : kind === "branch" ? "hud:norad.warnBranch"
+    : "hud:norad.warnCoupMode";
+  return `<div class="norad-inline-warn">${t(key)}</div>`;
+}
+
+/** Top banner on a coup-target decision when DEFCON 3 + NORAD active + US controls Canada. */
+function noradCoupBannerHtml(): string {
+  return `<div class="norad-alert">${t("hud:norad.coupBanner")}</div>`;
 }
 
 export class ActionHud {
@@ -282,11 +296,13 @@ export class ActionHud {
           class: "btn-warning",
         };
         const cmcWarn = modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml() : "";
+        const noradKind = !cmcWarn ? noradPlayModeWarn(state, playerRaw, modeName, pendingId) : null;
+        const noradWarn = noradKind ? noradInlineWarnHtml(noradKind) : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${cfg.title}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
-            ${cmcWarn}
+            ${cmcWarn}${noradWarn}
           </button>
         `;
       });
@@ -333,11 +349,13 @@ export class ActionHud {
         const opName = opNames[m] ?? "";
         const cfg = opModeLabel(opName) ?? { text: t("hud:opMode.unknown", { mode: m }), desc: "", class: "btn-secondary" };
         const cmcWarn = opName === "COUP" && cmc ? cmcCoupModeWarnHtml() : "";
+        const noradWarn = !cmcWarn && opName === "COUP" && noradCoupTriggers(state, playerRaw)
+          ? noradInlineWarnHtml("coup") : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold;">${cfg.text}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
-            ${cmcWarn}
+            ${cmcWarn}${noradWarn}
           </button>
         `;
       });
@@ -409,8 +427,9 @@ export class ActionHud {
       const remaining = num(ctx.remaining_steps);
       const isCoupTarget = isCoupTargetDecision(state);
       const coupCmc = isCoupTarget ? cmcStatus(state, playerRaw) : null;
-      const coupBanner = coupCmc ? cmcCoupBannerHtml() : "";
       const bgDefconLoses = isCoupTarget && !coupCmc && defconCoupLoses(state, playerRaw);
+      const bgNoradTriggers = isCoupTarget && !coupCmc && !bgDefconLoses && noradCoupTriggers(state, playerRaw);
+      const coupBanner = coupCmc ? cmcCoupBannerHtml() : bgNoradTriggers ? noradCoupBannerHtml() : "";
 
       if (phaseName === "SETUP") {
         const region = regionName(playerRaw === "USSR" ? "Eastern Europe" : "Western Europe");
@@ -449,7 +468,8 @@ export class ActionHud {
           const isBg = !!country?.battleground;
           const usInf = num(country?.us_influence ?? 0);
           const ussrInf = num(country?.ussr_influence ?? 0);
-          const defconTag = bgDefconLoses && isBg ? `<span class="cmc-loses-control">${t("hud:cmc.defconLossPill")}</span>` : "";
+          const defconTag = bgDefconLoses && isBg ? `<span class="cmc-loses-control">${t("hud:cmc.defconLossPill")}</span>`
+            : bgNoradTriggers && isBg ? `<span class="norad-pill">${t("hud:norad.triggerPill")}</span>` : "";
           targetsHtml += `
             <button class="btn btn-secondary btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${this.selectedDieRoll}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.12);">
               <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -495,11 +515,13 @@ export class ActionHud {
         const engineLabel = actionLabels[b.toString()];
         const branchTitle = escapeHtml(meta ? render(meta.title) : engineLabel ? `${engineLabel} ${b}` : t("hud:optionNumber", { n: b }));
         const branchDesc = escapeHtml(meta ? render(meta.desc) : "");
+        const branchNoradWarn = noradBranchTriggers(state, resolvingCardId, b) ? noradInlineWarnHtml("branch") : "";
 
         buttonsHtml += `
           <button class="btn btn-secondary btn-block btn-hud-action btn-choice-card" data-primary="${b}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${branchTitle}</div>
             ${branchDesc ? `<div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${branchDesc}</div>` : ""}
+            ${branchNoradWarn}
           </button>
         `;
       });

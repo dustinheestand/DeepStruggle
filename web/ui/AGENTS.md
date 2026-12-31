@@ -32,6 +32,7 @@ web/ui/
 │   │                           # names.ts (flat action names), position.ts (link tokens),
 │   │                           # branches.ts (what an event's branch choice means: HUD and log),
 │   │                           # cmc.ts (Cuban Missile Crisis payoff state, coup warnings, confirmations),
+│   │                           # norad.ts (NORAD trigger detection, inline warnings, and confirmations),
 │   │                           # view.ts (the US / USSR player views: what the other side hides),
 │   │                           # last_turn.ts (what the other side's latest turn did to the map),
 │   │                           # rolls.ts (the latest action round's dice, from the steps),
@@ -48,6 +49,7 @@ web/ui/
 │   │                           # summary.ts (region counts, each play's upshot and notable lines;
 │   │                           # no DOM), region_map.ts (a region's map layout; no DOM), play.css
 │   ├── result_dialog.ts        # Game over: the result, online outcome view, or solo stats submission
+│   ├── confirm_modal.ts        # Styled in-game confirmation modals (die roll, reveal, NORAD, thermonuclear war, abandon)
 │   ├── build_info.ts           # the commit the page was built from, the stats endpoint
 │   ├── analysis/               # model.ts (ONNX sources + onnxruntime-web), hf_catalog.ts (the
 │   │                           # Hugging Face repo's catalogue, default model and default search, no
@@ -259,7 +261,8 @@ web/ui/
      Revolution with US Influence in one of its eight countries. The session sets
      `legal_actions.can_confirm_done` from the flat mask, and the panel then offers "✓ Done — no
      eligible target left" (`tests/web/test_e2e_muslim_revolution.py`).
-   - **NORAD waiting clarity, HUD prompt, and same-player event splitting (`action_hud.ts`, `play/summary.ts`, `play/main.ts`, `game/log_view.ts`, `game/online_session.ts`)**:
+   - **NORAD pre-action warnings, waiting clarity, HUD prompt, and same-player event splitting (`game/norad.ts`, `action_hud.ts`, `play/summary.ts`, `play/main.ts`, `main.ts`, `game/log_view.ts`, `game/online_session.ts`)**:
+     - Whenever NORAD is armed (`ACTION_ROUND` + `NORAD_ACTIVE` + US controls Canada), `ActionHud` warns inline (`.norad-inline-warn`, `.norad-alert`, and `+1 US NORAD` `.norad-pill` tags on Battleground coup targets at DEFCON 3 outside US Nuclear Subs, on DEFCON → 2 Event/opponent-Event play modes, and on DEFCON → 2 branches in Olympic Games / Summit / How I Learned to Stop Worrying), and clicking any move that triggers NORAD opens a styled in-game confirmation modal (`confirm_modal.ts`: `#play-sheet.play-sheet-confirm` on `play.html`, `#game-confirm-dialog` on `index.html`, replacing browser `window.confirm`) before executing (`play/main.ts` verifies via dry-run `noradStepTriggered` — merging with the online die-roll/card-reveal confirmation into one modal and skipping random discards like Five Year Plan so no RNG draw leaks — while `main.ts` checks `noradActionConsequence` online). All pre-move confirmations (die roll / card reveal, NORAD trigger, thermonuclear war, and abandon game) use the same toned in-game `.confirm-modal` (`reveal` amber, `norad` blue, `danger` red).
      - While an opponent (or either side) resolves a public `resolving_card` (such as NORAD `#106`), `#play-status` (on `play.html` and the games list), `#online-status` (on `index.html`), and `ActionHud`'s waiting panel include the resolving Event name (e.g. `US to move — NORAD`), and `play.html` adds a blue `.norad-waiting` callout on the Board tab plus an `.outcome-norad` pill in the live outcome modal while US's NORAD placement is pending.
      - For US's own NORAD `POINT_NODE` decision, `ActionHud` sets the badge to *NORAD*, renders a blue `.norad-alert` prompt explaining that DEFCON moved to 2 while US controls Canada (`showDieSelector = false`), and `play.html` tags legal countries `+1 NORAD`.
      - `summary.ts` (`startsNewRun`, shared by `buildParts` and `outcomeForSteps`) splits an Action Round or Headline whenever either the acting player OR the resolving Event changes (keeping a card's `play`/`mode` prelude attached to its own Event), so same-player Ops Coup + NORAD or own Event (e.g. Duck and Cover) + NORAD render as two distinct labeled parts across History, *Since your last move*, and the outcome modal — with NORAD parts highlighted (`.entry-part-norad`) and tagged `DEFCON → 2` (`.norad-trigger-tag`). `log_view.ts` checks `resolving === playedCard` before suppressing `▸ <Card> (#id) — <Side>`, and `online_session.ts nextTurnNote` appends `+ NORAD` when NORAD triggers inside the phasing player's Action Round.
@@ -267,7 +270,7 @@ web/ui/
      - Human seats play `obs_features::STRICT_CMC` (`PERSON_RULES`), so couping while Cuban Missile Crisis stands against you never auto-removes influence and instead immediately loses the game (`CMC_SUICIDE_LOSS`).
      - On a `POINT_NODE` payoff decision (`resolving_card === 40`, the start-of-round optional cancel offer), the badge reads *CUBAN MISSILE CRISIS* and a `.cmc-alert` banner explains that any coup causes thermonuclear war unless CMC is canceled first, with the primary *Keep Cuban Missile Crisis active — play Action Round* button first and danger-styled *Cancel CMC: remove 2 … Influence from …* buttons below showing exact `from → to` and a `loses control` badge when applicable (region cards in `play.html` tag eligible countries `-2 CMC`).
      - Whenever `CMC_ACTIVE_US` or `CMC_ACTIVE_USSR` stands against the deciding side, the Coup buttons in `SELECT_PLAY_MODE` and `SELECT_OP_MODE` carry a red `.cmc-inline-warn.cmc-inline-danger` callout and coup-target `POINT_NODE` screens (regular Ops, Junta, Tear Down this Wall, Che, Ortega) show a top `.cmc-alert-danger` banner warning that couping will cause thermonuclear war and lose the game; without CMC at DEFCON ≤ 2 (outside US Nuclear Subs), battleground coup target buttons carry a `☠ DEFCON 1` pill.
-     - Clicking any coup target that causes thermonuclear war (under CMC, or a battleground at DEFCON ≤ 2 without Nuclear Subs) pops a `window.confirm` warning (*"will cause thermonuclear war and you will lose the game"*) before executing (`play.html` online and practice; workbench `index.html` online).
+     - Clicking any coup target that causes thermonuclear war (under CMC, or a battleground at DEFCON ≤ 2 without Nuclear Subs) opens a red in-game confirmation modal (*"will cause thermonuclear war and you will lose the game"*, `confirm_modal.ts`) before executing (`play.html` online and practice; workbench `index.html` online).
    - `tests/web/test_e2e_card_choices.py` plays all of these from the US hand.
 5. **Deluxe Space Race Track & Modal Inspector (`tracks_view.ts`)**:
    - Renders the 9-step ladder (0..8) in the top status bar with US and USSR marker tokens and turn attempt counters (`Attempts: used/max`).

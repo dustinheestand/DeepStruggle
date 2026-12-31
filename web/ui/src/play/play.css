@@ -463,6 +463,31 @@ body.play-starting .play-decision { display: none; }
   background: rgba(69, 10, 10, 0.6);
   color: #fee2e2;
 }
+.norad-inline-warn {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: rgba(30, 58, 138, 0.45);
+  border-left: 3px solid #60a5fa;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #dbeafe;
+  white-space: normal;
+}
+.norad-pill {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(37, 99, 235, 0.35);
+  border: 1px solid rgba(96, 165, 250, 0.75);
+  color: #bfdbfe;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  vertical-align: 1px;
+}
 .btn-cmc-payoff {
   background: rgba(185, 28, 28, 0.24);
   border: 1px solid rgba(239, 68, 68, 0.68);
@@ -1201,4 +1226,78 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .roll-row { animation: none; }
+}
+
+/* ---- in-game confirmation modal (confirm_modal.ts inside #play-sheet) ---- */
+.play-sheet.play-sheet-confirm .play-sheet-panel {
+  max-width: 400px;
+  padding: 16px;
+}
+.confirm-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.confirm-hero {
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  padding: 12px 30px 12px 14px;
+  background: var(--bg);
+}
+.confirm-reveal .confirm-hero {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.16) 0%, var(--bg) 100%);
+}
+.confirm-norad .confirm-hero {
+  border-color: rgba(96, 165, 250, 0.6);
+  background: linear-gradient(180deg, rgba(37, 99, 235, 0.24) 0%, var(--bg) 100%);
+}
+.confirm-danger .confirm-hero {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: linear-gradient(180deg, rgba(185, 28, 28, 0.28) 0%, var(--bg) 100%);
+}
+.confirm-eyebrow {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+.confirm-reveal .confirm-eyebrow { color: #fbbf24; }
+.confirm-norad .confirm-eyebrow { color: #93c5fd; }
+.confirm-danger .confirm-eyebrow { color: #fca5a5; }
+.confirm-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: var(--text);
+}
+.confirm-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+.confirm-subnote {
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+.confirm-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 2px;
+}
+.confirm-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  text-align: center;
 }
