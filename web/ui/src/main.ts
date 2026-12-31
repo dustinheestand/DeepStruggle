@@ -42,7 +42,6 @@ import { BUILD_COMMIT, BUILD_DIRTY, PLAY_ENDPOINT } from "./build_info";
 import { OnlineGame, createRoomAsking, requestReview, reviewUrl, roomSocketUrl, seatLink, webSocketConnect } from "./game/online";
 import { MAX_PLAYER_NOTE, Seat, SeatNote, otherSeat } from "./game/online_protocol";
 import { loadLocalNote, localNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote, syncTextareaValue } from "./game/notes";
-import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "./ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -153,7 +152,6 @@ export class TSApp {
   private notesCollapsed = false;
 
   constructor() {
-    initUiPrefs();
     this.parseQueryParams();
 
     const tracksContainer = document.getElementById("global-tracks")!;
@@ -217,7 +215,6 @@ export class TSApp {
     };
     this.setupSearchChoice();
     this.setupNotesPanel();
-    this.setupBgBadgeToggle();
     this.setupGlobalControls();
     this.setupBottomResizer();
     this.setupFileDrop();
@@ -1972,28 +1969,6 @@ export class TSApp {
       this.renderNotesUi(false);
     });
     this.renderNotesUi(true);
-  }
-
-  private syncBgBadgeButton() {
-    const btn = document.getElementById("btn-bg-labels");
-    if (!btn) return;
-    const on = getShowBgBadge();
-    btn.classList.toggle("on", on);
-    btn.setAttribute("aria-pressed", String(on));
-  }
-
-  private setupBgBadgeToggle() {
-    this.syncBgBadgeButton();
-    document.getElementById("btn-bg-labels")?.addEventListener("click", () => {
-      setShowBgBadge(!getShowBgBadge());
-    });
-    onShowBgBadgeChange(() => {
-      this.syncBgBadgeButton();
-      if (this.shown) {
-        this.mapView.render(this.shown);
-        this.redecorate();
-      }
-    });
   }
 
   private setupBottomResizer() {

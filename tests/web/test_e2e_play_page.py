@@ -694,13 +694,9 @@ def test_notes_cursor_stays_put_across_relay_echoes_on_play_page(play_phone: Any
     assert result["reopenedValue"] == "\nLeading blank line"
 
 
-def test_battlegrounds_are_larger_and_bg_badge_is_optional_on_play_page(play_phone: Any) -> None:
+def test_battlegrounds_are_larger_and_starred_on_play_page(play_phone: Any) -> None:
     """Battlegrounds are physically larger purple starred cards on play.html's region maps (with
-    zero card overlaps across all six regions), and explicit BG badges are off by default until
-    enabled via the toggle or start-screen Display setting (keeping Bulgaria 'BG' distinct)."""
-    # Off by default.
-    assert "show-bg-labels" not in (play_phone.locator("body").get_attribute("class") or "").split()
-
+    zero card overlaps across all six regions) and in Grid view, keeping Bulgaria distinct."""
     for region in ("Europe", "Asia", "Middle East", "Africa", "Central America", "South America"):
         play_phone.tap(f".tile[data-region='{region}'] .tile-name")
         play_phone.wait_for_selector(".rmap .mcard")
@@ -727,32 +723,22 @@ def test_battlegrounds_are_larger_and_bg_badge_is_optional_on_play_page(play_pho
         assert all(c["w"] > non_bgs[0]["w"] and c["h"] > non_bgs[0]["h"] for c in bgs), (region, bgs[0], non_bgs[0])
         play_phone.tap("[data-back]")
 
-    # Inspect Europe specifically: BG pills hidden by default, star visible, Bulgaria stays non-BG.
+    # Inspect Europe specifically: battlegrounds carry ★, Bulgaria stays non-BG, and no BG badge toggle exists.
     play_phone.tap(".tile[data-region='Europe'] .tile-name")
     assert play_phone.locator(".mcard-bg .mc-bg-star").first.is_visible()
-    assert not play_phone.locator(".mcard-bg .mc-bg-bar").first.is_visible()
+    assert play_phone.locator("[data-toggle-bg-badge]").count() == 0
     bulgaria = play_phone.locator(".mcard[title$='Bulgaria']")
     assert bulgaria.count() == 1 and "mcard-bg" not in (bulgaria.get_attribute("class") or "").split()
 
-    # Toggle explicit BG badges ON in region view: BG pills appear on battlegrounds (not Bulgaria)
-    # and persist in localStorage + Grid view + Start screen checkbox.
-    play_phone.tap("[data-toggle-bg-badge]")
-    assert "show-bg-labels" in (play_phone.locator("body").get_attribute("class") or "").split()
-    assert play_phone.locator(".mcard-bg .mc-bg-bar .bg-pill").first.is_visible()
-    assert play_phone.locator(".mcard-bg .mc-bg-bar .bg-pill").first.inner_text() == "★ BG"
-    assert bulgaria.locator(".bg-pill").count() == 0
-
-    # Grid view shows ★ and BG pill on battlegrounds only.
+    # Grid view shows ★ on battlegrounds only.
     play_phone.tap("[data-region-view='grid']")
-    assert play_phone.locator(".ccard-bg .bg-pill").first.is_visible()
-    assert play_phone.locator(".ccard:not(.ccard-bg) .bg-pill").count() == 0
+    assert play_phone.locator(".ccard-bg .bg-star").first.is_visible()
+    assert play_phone.locator(".ccard:not(.ccard-bg) .bg-star").count() == 0
 
-    # Start screen checkbox reflects the persisted preference and can turn it back off.
+    # Start screen settings has no BG badge option.
     play_phone.tap(".play-games")
-    play_phone.wait_for_selector("[data-pref-bg-badge]")
-    assert play_phone.locator("[data-pref-bg-badge]").is_checked()
-    play_phone.locator("[data-pref-bg-badge]").uncheck()
-    assert "show-bg-labels" not in (play_phone.locator("body").get_attribute("class") or "").split()
+    play_phone.wait_for_selector("[data-start='practice']")
+    assert play_phone.locator("[data-pref-bg-badge]").count() == 0
 
 
 def test_game_over_outcome_modal_on_play_page(play_phone: Any) -> None:

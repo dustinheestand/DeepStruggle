@@ -5,7 +5,6 @@ import { CARDS_METADATA, MAP_METADATA } from "./metadata";
 import { engineLayout, namesByValue, titleCase } from "./engine/layout";
 import { escapeHtml } from "./html";
 import { cardDescription, cardName, countryName, onLanguageChange, regionName, render, sideName, t } from "./i18n";
-import { getShowBgBadge } from "./ui_prefs";
 
 /** A scoring card's badge and summary: the engine's scoring (RegionScore) with names and colours. */
 export interface RegionScoreAudit {
@@ -129,7 +128,6 @@ const BG_MARKER_W = 12.6;
 const BG_MARKER_H = 12.6;
 const BG_MARKER_GAP = 0.8;
 const BG_MARKER_PAD = 1.4;
-const BG_PILL_W = 9.4;
 /** More countries than this changing at once is a jump (a new game, a link), not a move. */
 const MAX_FLASHED = 12;
 /** The view's width bounds in map units: 8x in, half out. */
@@ -710,7 +708,6 @@ export class MapView {
     }
 
     const changed = this.influenceChanges(state);
-    const showBgBadge = getShowBgBadge();
     countries.forEach(c => {
       const stateC = state.countries ? state.countries[c.name] : null;
       const usInf = stateC ? stateC.us_influence : 0;
@@ -796,27 +793,10 @@ export class MapView {
         fill: isBg ? "#FFFFFF" : "#0F172A", "font-size": isBg ? 5.4 : 4.6, "font-weight": 900,
       }));
 
-      // Battleground marker: a gold ★ beside the name by default, or an explicit purple ★BG pill
-      // beside the stability box when the per-device BG badge preference is enabled.
+      // Battleground marker: a gold ★ beside the name.
       let nameX = left + 1.6;
-      let nameRight = stabX - 0.8;
-      if (isBg && showBgBadge) {
-        const pillX = stabX - BG_PILL_W - 0.8;
-        const pillH = bandH - 2.0;
-        const pillY = top + 1.3;
-        const pill = svgEl("g", { class: "svg-bg-pill" });
-        pill.appendChild(svgEl("rect", {
-          x: pillX, y: pillY, width: BG_PILL_W, height: pillH, rx: 1.1,
-          fill: "#9333EA", stroke: "#F3E8FF", "stroke-width": 0.55,
-        }));
-        pill.appendChild(svgText("★BG", {
-          x: pillX + BG_PILL_W / 2, y: pillY + pillH / 2 + 1.45, "text-anchor": "middle",
-          fill: "#FFFFFF", "font-size": 4.0, "font-weight": 900,
-        }));
-        g.appendChild(pill);
-        nameX = left + 3.6;
-        nameRight = pillX - 0.6;
-      } else if (isBg) {
+      const nameRight = stabX - 0.8;
+      if (isBg) {
         g.appendChild(svgText("★", {
           class: "svg-bg-star", x: left + 3.4, y: top + bandH / 2 + 1.85,
           fill: "#FDE047", "font-size": 4.9, "font-weight": 900,

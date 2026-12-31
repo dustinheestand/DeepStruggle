@@ -235,9 +235,9 @@ def test_the_space_perks_are_named_as_their_boxes(browser: Any, site: str) -> No
     page.close()
 
 
-def test_battlegrounds_are_larger_framed_and_have_optional_bg_badge(browser: Any, site: str, mid_game_token: str) -> None:
+def test_battlegrounds_are_larger_framed_and_starred(browser: Any, site: str, mid_game_token: str) -> None:
     """Battlegrounds on the SVG map are larger than non-battlegrounds, keep a purple outer frame
-    even when US/USSR controlled, show ★ by default, and toggle explicit ★BG pills via #btn-bg-labels."""
+    even when US/USSR controlled, and show ★ (with no BG badge toggle)."""
     page = _open(browser, site, f"pos={mid_game_token}")
     bg_box = page.evaluate("""() => {
       const box = name => {
@@ -247,26 +247,12 @@ def test_battlegrounds_are_larger_framed_and_have_optional_bg_badge(browser: Any
       return { bg: box('West Germany'), nonBg: box('Austria') };
     }""")
     assert bg_box["bg"]["w"] > bg_box["nonBg"]["w"] and bg_box["bg"]["h"] > bg_box["nonBg"]["h"], bg_box
-    # Controlled battlegrounds still carry the purple outer frame and ★ by default, with no BG pill.
+    # Controlled battlegrounds still carry the purple outer frame and ★, with no BG pill toggle.
     assert page.locator(".svg-country-node[data-name='West Germany'] rect.bg-outer-frame").count() == 1
     assert page.locator(".svg-country-node[data-name='East Germany'] rect.bg-outer-frame").count() == 1
     assert page.locator(".svg-country-node[data-name='Austria'] rect.bg-outer-frame").count() == 0
     assert page.locator(".svg-country-node[data-name='West Germany'] .svg-bg-star").count() == 1
-    assert page.locator(".svg-country-node .svg-bg-pill").count() == 0
-
-    # Toggling #btn-bg-labels enables explicit ★BG pills on every battleground and persists in localStorage.
-    btn = page.locator("#btn-bg-labels")
-    assert btn.get_attribute("aria-pressed") == "false"
-    btn.click()
-    assert btn.get_attribute("aria-pressed") == "true"
-    assert page.locator(".svg-country-node.battleground .svg-bg-pill").count() == 29
-    assert page.locator(".svg-country-node:not(.battleground) .svg-bg-pill").count() == 0
-    assert page.evaluate("localStorage.getItem('ts.ui.bgBadge')") == "1"
-
-    # Toggle back off cleans up.
-    btn.click()
-    assert btn.get_attribute("aria-pressed") == "false"
-    assert page.locator(".svg-country-node .svg-bg-pill").count() == 0
+    assert page.locator("#btn-bg-labels").count() == 0
     page.close()
 
 

@@ -1196,42 +1196,12 @@ body.player-view .view-select {
   pointer-events: none;
   filter: drop-shadow(0 0 2.2px rgba(168, 85, 247, 0.85));
 }
-.svg-country-node .svg-bg-star,
-.svg-country-node .svg-bg-pill {
+.svg-country-node .svg-bg-star {
   pointer-events: none;
-}
-
-/* Map BG label toggle button (shared preference ts.ui.bgBadge). */
-.btn-bg-toggle {
-  font-size: 10px !important;
-  font-weight: 800;
-  letter-spacing: 0.3px;
-}
-.btn-bg-toggle.on {
-  background: #7C3AED !important;
-  border-color: #E9D5FF !important;
-  color: #FFFFFF !important;
 }
 
 /* Shared battleground accents in HUD target list. */
 .bg-star { color: #FDE047; margin-right: 1px; }
-.bg-pill {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  margin-left: 5px;
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.05em;
-  line-height: 1;
-  color: #FFFFFF;
-  background: #9333EA;
-  border: 1px solid #E9D5FF;
-  border-radius: 3px;
-  padding: 1px 4px;
-  vertical-align: 1px;
-}
-body.show-bg-labels .bg-pill { display: inline-flex; }
 .btn-target-bg {
   border-left: 3px solid #A855F7 !important;
   background: linear-gradient(90deg, rgba(124, 58, 237, 0.22) 0%, var(--bg-card) 100%) !important;

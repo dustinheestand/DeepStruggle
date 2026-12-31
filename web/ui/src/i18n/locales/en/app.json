@@ -378,8 +378,6 @@
   },
   "prefs": {
     "displayTitle": "Display & experimental views",
-    "bgBadgeTitle": "Show BG badges",
-    "bgBadgeDesc": "Show an explicit BG label on battleground countries on maps and lists",
     "radarTitle": "Global tactical map",
     "radarDesc": "Label-free world map on Board with hold-and-drag magnifying loupe, scan lenses, and expandable full-numbers view",
     "bgStripsTitle": "Battleground strips",

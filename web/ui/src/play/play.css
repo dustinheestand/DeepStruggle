@@ -868,32 +868,15 @@ body.play-starting .play-decision { display: none; }
 .pref-desc { font-size: 12px; }
 .pref-check { width: 20px; height: 20px; flex: none; accent-color: #a855f7; }
 
-/* ---- shared battleground accents (star always; explicit BG pill controlled by show-bg-labels) ---- */
+/* ---- shared battleground accents ---- */
 .bg-star { color: #fde047; font-size: 12px; line-height: 1; flex: none; }
-.bg-pill {
-  display: none;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  font-size: 9px;
-  font-weight: 900;
-  letter-spacing: 0.05em;
-  line-height: 1;
-  color: #ffffff;
-  background: #9333ea;
-  border: 1px solid #e9d5ff;
-  border-radius: 4px;
-  padding: 1px 4px;
-}
-body.show-bg-labels .bg-pill { display: inline-flex; }
 .btn-target-bg {
   border-left: 3px solid #a855f7 !important;
   background: linear-gradient(90deg, rgba(124, 58, 237, 0.22) 0%, var(--panel-2) 100%) !important;
 }
-.btn-target-bg .bg-pill { margin-left: 5px; vertical-align: 1px; }
 
 /* One region's countries as cards: battlegrounds stand out with larger type/boxes, rich purple
-   framing and a star (plus an explicit BG pill when enabled). */
+   framing and a star. */
 .ccards { display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 7px; margin-top: 8px; align-items: stretch; }
 .ccard {
   font: inherit;
@@ -964,23 +947,6 @@ div.ccard[data-info] { cursor: pointer; }
 /* ---- a region as a map (region_map.ts) ---- */
 .region-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .region-controls { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
-.btn-bg-toggle {
-  font: inherit;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: var(--text-dim);
-  background: none;
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 3px 8px;
-  cursor: pointer;
-}
-.btn-bg-toggle.on {
-  background: #7c3aed;
-  border-color: #d8b4fe;
-  color: #ffffff;
-}
 .view-toggle { display: inline-flex; border: 1px solid var(--border-color); border-radius: 8px; overflow: hidden; vertical-align: middle; }
 .view-toggle button { font: inherit; font-size: 12px; background: none; color: var(--text-dim); border: 0; padding: 3px 10px; }
 .view-toggle button.on { background: var(--panel-2); color: var(--text); }
@@ -1004,7 +970,7 @@ div.ccard[data-info] { cursor: pointer; }
   justify-content: space-between;
 }
 /* A battleground: physically larger card (58x42), rich purple framing + glow, star, and bold
-   purple stability badge (plus an optional explicit BG top pill when show-bg-labels is active). */
+   purple stability badge. */
 .mcard-bg {
   background: linear-gradient(180deg, #3c2675 0%, #241847 100%);
   border: 2px solid #a855f7;
@@ -1016,13 +982,6 @@ div.ccard[data-info] { cursor: pointer; }
 .mcard-bg .mc-stab { background: #7c3aed; color: #ffffff; border-color: #d8b4fe; font-weight: 800; }
 .mcard-bg .mc-row .inf { height: 18px; font-size: 12px; }
 .mc-bg-star { color: #fde047; font-size: 10px; line-height: 1; flex: none; }
-.mc-bg-bar { display: none; align-items: center; justify-content: flex-start; line-height: 1; }
-.mc-bg-bar .bg-pill { font-size: 7.5px; padding: 1px 4px; border-radius: 3px; }
-body.show-bg-labels .mcard-bg { padding: 1px 3px 2px; }
-body.show-bg-labels .mcard-bg .mc-bg-bar { display: flex; }
-body.show-bg-labels .mcard-bg .mc-bg-star { display: none; }
-body.show-bg-labels .mcard-bg .mc-name { font-size: 11px; }
-body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
 .mcard-legal { border: 2px solid var(--accent); padding: 1px 2px; }
 .mcard-legal.mcard-bg { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.6), 0 0 10px rgba(168, 85, 247, 0.65); }
 .mc-head { display: flex; align-items: center; gap: 2px; }

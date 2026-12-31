@@ -44,7 +44,6 @@
     "zoomIn": "Zoom In",
     "zoomOut": "Zoom Out",
     "resetView": "Reset View",
-    "bgBadgeTitle": "Toggle explicit BG labels on battleground countries",
     "regionJump": "Zoom to a region",
     "regionShort": {
       "europe": "Eu",

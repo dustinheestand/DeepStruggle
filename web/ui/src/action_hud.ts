@@ -469,7 +469,7 @@ export class ActionHud {
         payHtml += `
           <button class="btn btn-cmc-payoff btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${mandatory ? this.selectedDieRoll : 0}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px;">
             <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap;">
-              <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${title}${isBg ? '<span class="bg-pill">BG</span>' : ''}</span>
+              <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${title}</span>
               ${effectHtml ? `<span style="font-size: 11px; opacity: 0.95; white-space: nowrap;">${effectHtml}</span>` : ""}
             </div>
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; opacity: 0.85; margin-top: 3px;">
@@ -550,7 +550,7 @@ export class ActionHud {
           targetsHtml += `
             <button class="btn btn-secondary btn-block btn-hud-action btn-target-card${isBg ? " btn-target-bg" : ""}" data-primary="${cid}" data-secondary="${this.selectedDieRoll}" style="margin-bottom: 6px; text-align: left; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.12);">
               <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}${isBg ? '<span class="bg-pill">BG</span>' : ''}${defconTag}</span>
+                <span style="font-weight: bold; font-size: 13px;">${isBg ? '<span class="bg-star" aria-hidden="true">★</span> ' : ''}${t("hud:target.name", { name: cName, stab: cStab })}${defconTag}</span>
                 <span style="font-size: 11px; opacity: 0.85;">${this.influenceHtml ? this.influenceHtml(usInf, ussrInf) : t("hud:target.influence", { us: usInf, ussr: ussrInf })}</span>
               </div>
             </button>

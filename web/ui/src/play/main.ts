@@ -39,8 +39,8 @@ import {
 import { MAX_PLAYER_NOTE, ReviewMeta, RoomSnapshot, Seat, SeatNote, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
 import { loadLocalNote, practiceNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote, syncTextareaValue } from "../game/notes";
 import {
-  PlayPrefKey, getPlayPref, getPlayPrefs, getShowBgBadge, initUiPrefs, onPlayPrefsChange,
-  onShowBgBadgeChange, setAllBoardAids, setPlayPref, setShowBgBadge,
+  PlayPrefKey, getPlayPref, getPlayPrefs, initUiPrefs, onPlayPrefsChange,
+  setAllBoardAids, setPlayPref,
 } from "../ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
@@ -294,7 +294,6 @@ class PlayApp {
 
   async boot() {
     initUiPrefs();
-    onShowBgBadgeChange(() => this.syncBgBadgeToggles());
     onPlayPrefsChange(() => this.onPrefsChanged());
     const p = new URLSearchParams(location.search);
     this.room = p.get("room") || "";
@@ -379,7 +378,6 @@ class PlayApp {
       ${row("bgStrips", t("app:prefs.bgStripsTitle"), t("app:prefs.bgStripsDesc"))}
       ${row("alarms", t("app:prefs.alarmsTitle"), t("app:prefs.alarmsDesc"))}
       ${row("pins", t("app:prefs.pinsTitle"), t("app:prefs.pinsDesc"))}
-      ${row("bgBadge", t("app:prefs.bgBadgeTitle"), t("app:prefs.bgBadgeDesc"), " data-pref-bg-badge")}
     </div>
     <div class="pref-quick-row">
       <button type="button" class="btn btn-secondary btn-pref-quick" data-prefs-all="1">${t("app:play.settingsEnableAll")}</button>
@@ -401,7 +399,6 @@ class PlayApp {
       const k = el.dataset.playPref as PlayPrefKey;
       if (k in prefs) el.checked = prefs[k];
     });
-    this.syncBgBadgeToggles();
     if (this.shown) {
       this.renderMain();
       if (this.fullBoard?.open) this.fullBoard.render();
@@ -2230,15 +2227,6 @@ class PlayApp {
     }
   }
 
-  private syncBgBadgeToggles() {
-    const on = getShowBgBadge();
-    document.querySelectorAll<HTMLInputElement>("[data-pref-bg-badge]").forEach(el => { el.checked = on; });
-    document.querySelectorAll<HTMLButtonElement>("[data-toggle-bg-badge]").forEach(el => {
-      el.classList.toggle("on", on);
-      el.setAttribute("aria-pressed", String(on));
-    });
-  }
-
   private noradWaitingHtml(): string {
     if (!this.shown || this.canMove() || this.over) return "";
     if (this.shown.decision_context.resolving_card !== NORAD_CARD_ID) return "";
@@ -2679,10 +2667,9 @@ class PlayApp {
     const name = escapeHtml(countryName(id, SHORT_NAMES[meta.name] ?? meta.name));
     const tag = o.legal ? "button" : "div";
     const bgStar = meta.battleground ? `<span class="bg-star" aria-hidden="true">★</span>` : "";
-    const bgPill = meta.battleground ? `<span class="bg-pill">BG</span>` : "";
     const ctxPill = o.ctxTag ? `<span class="ctx-tag ctx-tag-${o.ctxTag.tone}">${escapeHtml(o.ctxTag.text)}</span>` : "";
     return `<${tag} class="ccard ${o.legal ? "ccard-legal" : ""} ctl-${sideCls(ctl) || "none"} ${meta.battleground ? "ccard-bg" : ""}" data-info="${id}"${o.legal ? ` data-target="${id}"` : ""}>
-      <div class="ccard-head">${bgStar}<span class="ccard-name">${name}</span>${bgPill}${ctxPill}${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
+      <div class="ccard-head">${bgStar}<span class="ccard-name">${name}</span>${ctxPill}${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
       <div class="ccard-row"><span class="stab">${meta.stability}</span>
         <span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></div>
     </${tag}>`;
@@ -2754,9 +2741,7 @@ class PlayApp {
       : s.decision_context.resolving_card ? t("app:play.choose") : "+1";
     const changed = new Map((s.last_turn?.countries || []).map(x => [x.id, x]));
     const byId = countriesById(s);
-    const bgOn = getShowBgBadge();
     const controls = `<span class="region-controls">
-      <button type="button" class="btn-bg-toggle ${bgOn ? "on" : ""}" data-toggle-bg-badge aria-pressed="${bgOn}" title="${escapeHtml(t("app:prefs.bgBadgeDesc"))}">BG</button>
       <span class="view-toggle" role="group">
         <button class="${this.regionView === "grid" ? "on" : ""}" data-region-view="grid">${t("app:play.viewGrid")}</button>
         <button class="${this.regionView === "map" ? "on" : ""}" data-region-view="map">${t("app:play.viewMap")}</button>
@@ -2827,13 +2812,11 @@ class PlayApp {
       const legal = targets.has(p.id);
       const tag = legal ? "button" : "div";
       const full = escapeHtml(countryName(p.id, meta.name));
-      const bgBar = meta.battleground ? `<span class="mc-bg-bar"><span class="bg-pill">★ BG</span></span>` : "";
       const bgStar = meta.battleground ? `<span class="mc-bg-star" aria-hidden="true">★</span>` : "";
       const ctx = ctxTags.get(p.id);
       const ctxBadge = ctx ? `<span class="mc-ctx-tag ctx-tag-${ctx.tone}">${escapeHtml(ctx.text)}</span>` : "";
       return `<${tag} class="mcard ${legal ? "mcard-legal" : ""} ${meta.battleground ? "mcard-bg" : ""}${ctx ? ` mcard-ctx-${ctx.tone}` : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px" title="${legal ? `${escapeHtml(verb)}: ` : ""}${full}" data-info="${p.id}"${legal ? ` data-target="${p.id}"` : ""}>
         ${ctxBadge}
-        ${bgBar}
         <span class="mc-head">${bgStar}<span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(p.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
         <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
       </${tag}>`;
@@ -3415,10 +3398,6 @@ class PlayApp {
         setPlayPref(el.dataset.playPref as PlayPrefKey, el.checked);
         return;
       }
-      if (el instanceof HTMLInputElement && el.matches("[data-pref-bg-badge]")) {
-        setShowBgBadge(el.checked);
-        return;
-      }
       if (el instanceof HTMLSelectElement && el.matches("[data-replay-turn-select]")) {
         this.setReplayStep(Number(el.value));
       }
@@ -3564,10 +3543,6 @@ class PlayApp {
         this.editNoteLocally("");
         this.flushNoteToRelay();
         input?.focus();
-        return;
-      }
-      if (el.closest("[data-toggle-bg-badge]")) {
-        setShowBgBadge(!getShowBgBadge());
         return;
       }
       if (el.closest("[data-notify]")) return this.openNotificationsSheet();
