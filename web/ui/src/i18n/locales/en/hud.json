@@ -182,5 +182,69 @@
     "confirmEyebrow": "NORAD · DEFCON → 2",
     "confirmTitle": "NORAD will trigger",
     "confirmBody": "This move lowers DEFCON to 2, letting the US place +1 free Influence in a country with US Influence at the end of the Action Round."
+  },
+  "trap": {
+    "quagmireBadge": "QUAGMIRE",
+    "bearTrapBadge": "BEAR TRAP",
+    "quagmireName": "Quagmire",
+    "bearTrapName": "Bear Trap",
+    "title": "⚠ Trapped in {{trap}}",
+    "discardPrompt": "<strong>{{player}}:</strong> Select a <strong>2+ Ops</strong> card to <strong>discard</strong> and roll <strong>1–4</strong> to escape (it will <em>not</em> be played for Ops or its Event).",
+    "scoringOnlyPrompt": "<strong>{{player}}:</strong> No eligible 2+ Ops discard — play a required Scoring Card or pass."
+  },
+  "missileEnvy": {
+    "title": "⚠ Missile Envy Forced Play",
+    "prompt": "<strong>{{player}}:</strong> You must play <em>Missile Envy</em> for Operations on this Action Round."
+  },
+  "warn": {
+    "wwbyBannerTitle": "⚠ “We Will Bury You” Pending",
+    "wwbyBanner": "USSR will score <strong>+3 VP</strong> on this Action Round unless the US plays <em>UN Intervention</em> as its Event.",
+    "heldScoringBannerTitle": "☠ Scoring Card Must Be Played",
+    "heldScoringBanner": "You hold <strong>{{scoring}}</strong> scoring card(s) with <strong>{{rounds}}</strong> Action Round(s) left this turn — holding a scoring card at turn end loses the game!",
+    "defconEventMode": "☠ DEFCON is {{defcon}} — this Event drops DEFCON to 1, causing thermonuclear war and an immediate loss!",
+    "defconOppEventMode": "☠ DEFCON is {{defcon}} — the opponent's Event still fires after Ops and drops DEFCON to 1, causing thermonuclear war and an immediate loss!",
+    "defconBranch": "☠ Sets DEFCON to 1 — causes thermonuclear war and you will lose the game!",
+    "flowerPowerMode": "⚠ Flower Power active: USSR scores +2 VP when the US plays a War card.",
+    "yuriMode": "⚠ Yuri and Samantha active: USSR scores +1 VP on every US coup attempt this turn.",
+    "yuriBanner": "⚠ <strong>Yuri and Samantha is active:</strong> USSR will score <strong>+1 VP</strong> when you attempt this coup.",
+    "yuriShort": "Yuri and Samantha also gives USSR +1 VP.",
+    "u2Mode": "⚠ U-2 Incident active: playing UN Intervention as an Event gives USSR +1 VP.",
+    "wwbyMode": "⚠ “We Will Bury You” pending: not playing UN Intervention as an Event gives USSR +3 VP.",
+    "defconEventLoss": "{{step}} drops DEFCON to 1, causing thermonuclear war and an immediate loss.",
+    "europeLossEyebrow": "☠ Europe Control",
+    "europeLossBody": "{{opponent}} currently Controls Europe — scoring Europe now immediately wins the game for {{opponent}}.",
+    "heldScoringEyebrow": "☠ Held Scoring Card",
+    "heldScoringBody": "You do not have enough Action Rounds left to play your remaining Scoring Card(s) — holding a Scoring Card at turn end loses the game immediately.",
+    "wwbyEyebrow": "“We Will Bury You” · USSR +3 VP",
+    "wwbyTitle": "USSR will score +3 VP",
+    "wwbyBody": "You can still cancel this by playing UN Intervention as its Event this Action Round. Taking this move instead immediately awards USSR +3 VP.",
+    "flowerPowerEyebrow": "Flower Power · USSR +2 VP",
+    "flowerPowerTitle": "Flower Power gives USSR +2 VP",
+    "flowerPowerBody": "Flower Power is active. Playing {{card}} (a War card) immediately awards USSR +2 VP.",
+    "yuriEyebrow": "Yuri and Samantha · USSR +1 VP",
+    "yuriTitle": "Yuri and Samantha gives USSR +1 VP",
+    "yuriBody": "Yuri and Samantha is active this turn. Attempting {{step}} immediately awards USSR +1 VP.",
+    "u2Eyebrow": "U-2 Incident · USSR +1 VP",
+    "u2Title": "U-2 Incident gives USSR +1 VP",
+    "u2Body": "U-2 Incident is active this turn. Playing UN Intervention as its Event immediately awards USSR +1 VP."
+  },
+  "blocked": {
+    "campDavid": "Event prevented by Camp David Accords.",
+    "ironLady": "Event prevented by The Iron Lady.",
+    "awacs": "Event prevented by AWACS Sale to Saudis.",
+    "northSeaOil": "Event prevented by North Sea Oil.",
+    "tearDown": "Event prevented by Tear Down this Wall.",
+    "evilEmpire": "Event prevented by “An Evil Empire”.",
+    "nato": "Event unavailable until Marshall Plan or Warsaw Pact Formed is played.",
+    "solidarity": "Event unavailable until John Paul II Elected Pope is played.",
+    "wargames": "Event unavailable unless DEFCON is 2."
+  },
+  "modifiers": {
+    "salt": "SALT Negotiations: −1 to all coup rolls",
+    "deathSquadsPlus": "Death Squads: +1 to CA/SA coup rolls",
+    "deathSquadsMinus": "Death Squads: −1 to CA/SA coup rolls",
+    "nuclearSubs": "Nuclear Subs: US BG coups don't lower DEFCON",
+    "iranContra": "Iran-Contra Scandal: −1 to US realignment rolls",
+    "vietnamRevolts": "Vietnam Revolts: +1 Op if all Ops are spent in SE Asia (spending outside SE Asia forfeits the extra Op)"
   }
 }

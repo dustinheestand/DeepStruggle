@@ -14,11 +14,15 @@ import { ActionLogItem, GameState, RecentRoll, RegionScores } from "../types";
 import { WasmEngine } from "../engine/wasm_engine";
 import { ReplayStep } from "../replay_controls";
 import { LogEntry, groupLog } from "../game/log_view";
-import { LogLine, cardArg, cardsIn, numParam, param } from "../game/log";
+import { LogLine, cardArg, cardsIn, numParam, param, sideArg } from "../game/log";
 import { rollWhen } from "../game/rolls";
 import { Message, message, renderEnglish } from "../i18n";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { NORAD_CARD_ID } from "../game/norad";
+import {
+  ARAB_ISRAELI_WAR_ID, FLOWER_POWER_ID, U2_INCIDENT_ID, UN_INTERVENTION_ID, WE_WILL_BURY_YOU_ID,
+  YURI_AND_SAMANTHA_ID, isWarCard,
+} from "../game/warnings";
 import { SpaceBoxMetadata } from "../tracks_view";
 
 export type Side = "US" | "USSR";
@@ -114,6 +118,8 @@ export interface HistoryPart {
   label?: Message;
   /** Card id of the Event resolved in this part (e.g. NORAD = 106), if any. */
   resolving?: number;
+  /** Attributed nonlocal VP riders that fired during this part (Flower Power, Yuri, We Will Bury You, U-2). */
+  riders?: Message[];
   upshot: Upshot;
   /** Notable lines (dice, random discards, Missile Envy exchange, card choices/moves) from these steps. */
   facts: LogLine[];
@@ -260,6 +266,84 @@ interface RawRun {
   after: GameState;
 }
 
+/**
+ * Attributed nonlocal VP riders that fired during `run` (Flower Power, Yuri and Samantha,
+ * "We Will Bury You", U-2 Incident), so History and outcome modals explain silent VP shifts.
+ */
+function partRiders(
+  engine: WasmEngine,
+  e: LogEntry,
+  playedCard: number,
+  run: RawRun,
+  stateAfter: (n: number) => GameState,
+): Message[] {
+  const riders: Message[] = [];
+  const seen = new Set<string>();
+  const pushRider = (key: string, cardId: number, vp: number) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    riders.push(message("log:rider.vp", {
+      card: cardArg(cardId, engine.cardName(cardId)),
+      side: sideArg("USSR"),
+      vp,
+    }));
+  };
+  const beforeFlags = run.before.flags || [];
+  const afterFlags = run.after.flags || [];
+  const runVp = run.items.reduce((sum, it) => sum + (it.vp_delta ?? 0), 0);
+
+  // 1. "We Will Bury You" pending cleared and awarded USSR +3 VP.
+  if (
+    beforeFlags.includes("WE_WILL_BURY_YOU_PENDING") &&
+    !afterFlags.includes("WE_WILL_BURY_YOU_PENDING") &&
+    runVp <= -3 &&
+    !(playedCard === UN_INTERVENTION_ID && run.items.some(it => it.kind === "mode" && it.mode?.key === "log:mode.event"))
+  ) {
+    pushRider("wwby", WE_WILL_BURY_YOU_ID, 3);
+  }
+
+  // 2. Flower Power (+2 VP USSR) when US plays a War card (for Ops or Event, not Space, not blocked AIW).
+  if (
+    beforeFlags.includes("FLOWER_POWER_ACTIVE") &&
+    e.player === "US" &&
+    e.phase === "ACTION_ROUND" &&
+    isWarCard(playedCard) &&
+    !(playedCard === ARAB_ISRAELI_WAR_ID && beforeFlags.includes("CAMP_DAVID_PLAYED")) &&
+    !run.items.some(it => it.kind === "mode" && it.mode?.key === "log:mode.space") &&
+    run.actor === "US"
+  ) {
+    const fpFired = run.items.some(it => {
+      const s = it.step_index ?? 0;
+      if (s <= 0) return false;
+      const b = stateAfter(s - 1), a = stateAfter(s);
+      const dVp = (a.victory_points ?? 0) - (b.victory_points ?? 0);
+      if (it.kind === "mode" && it.mode && it.mode.key !== "log:mode.space" && dVp <= -2) return true;
+      if ((it.details ?? []).some(d => d.msg.key === "log:roll.war" || d.msg.key === "log:roll.warTargeting")) return true;
+      return false;
+    });
+    if (fpFired) pushRider("fp", FLOWER_POWER_ID, 2);
+  }
+
+  // 3. Yuri and Samantha (+1 VP USSR) on a US coup roll.
+  if (beforeFlags.includes("YURI_AND_SAMANTHA_ACTIVE") && run.actor === "US") {
+    const usCoup = run.items.some(it =>
+      (it.details ?? []).some(d => d.msg.key === "log:roll.coup" || d.msg.key === "log:roll.coupWithCard"),
+    );
+    if (usCoup) pushRider("yuri", YURI_AND_SAMANTHA_ID, 1);
+  }
+
+  // 4. U-2 Incident (+1 VP USSR) when UN Intervention Event resolves.
+  if (
+    beforeFlags.includes("U2_INCIDENT_ACTIVE") &&
+    (run.resolving === UN_INTERVENTION_ID || (playedCard === UN_INTERVENTION_ID && run.items.some(it => it.kind === "mode" && it.mode?.key === "log:mode.event"))) &&
+    runVp < 0
+  ) {
+    pushRider("u2", U2_INCIDENT_ID, 1);
+  }
+
+  return riders;
+}
+
 function buildParts(
   engine: WasmEngine,
   prev: GameState,
@@ -358,10 +442,12 @@ function buildParts(
   const parts: HistoryPart[] = kept.map(({ run, partUpshot, facts, notes }) => {
     const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard, multiPart);
     const resolving = run.resolving || run.autoEventCard;
+    const riders = partRiders(engine, e, playedCard, run, stateAfter);
     return {
       player: run.actor,
       ...(label ? { label } : {}),
       ...(resolving ? { resolving } : {}),
+      ...(riders.length ? { riders } : {}),
       upshot: partUpshot,
       facts,
       notes,
@@ -465,6 +551,8 @@ export interface OutcomePart {
   label?: Message;
   /** Card id of the Event resolved in this part (e.g. NORAD = 106), if any. */
   resolving?: number;
+  /** Attributed nonlocal VP riders that fired during this part (Flower Power, Yuri, We Will Bury You, U-2). */
+  riders?: Message[];
   /** Visual dice rolled during these steps, in order. */
   rolls: RecentRoll[];
   upshot: Upshot;
@@ -700,10 +788,12 @@ export function outcomeForSteps(
     const parts: OutcomePart[] = kept.map(({ run, runRolls, partUpshot, facts, notes }) => {
       const label = partLabel(engine, e, anchor, run.actor, run.items, run.autoEventCard, multiPart);
       const resolving = run.resolving || run.autoEventCard;
+      const riders = partRiders(engine, e, playedCard, run, stateAfter);
       return {
         player: run.actor,
         ...(label ? { label } : {}),
         ...(resolving ? { resolving } : {}),
+        ...(riders.length ? { riders } : {}),
         rolls: runRolls,
         upshot: partUpshot,
         facts,

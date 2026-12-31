@@ -1377,7 +1377,9 @@ def test_cuban_missile_crisis_prompts_coup_warnings_and_online_confirm(play_phon
         assert "CMC_ACTIVE_USSR" not in play_phone.evaluate("() => window.__play.full.flags")
         play_card(duck_and_cover)
         play_phone.wait_for_selector("#decision-body button[data-primary='3']")
-        assert play_phone.locator("#decision-body .cmc-inline-warn").count() == 0
+        assert play_phone.locator("#decision-body button[data-primary='3'] .cmc-inline-warn").count() == 0
+        # Resolve Event on Duck and Cover at DEFCON 2 still carries its own DEFCON-1 suicide warning.
+        assert play_phone.locator("#decision-body button[data-primary='0'] .cmc-inline-danger").count() == 1
         play_phone.click("#decision-body button[data-primary='3']")
         play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{algeria}']")
 
@@ -1808,6 +1810,212 @@ def test_norad_trigger_warnings_and_confirm_dialogs(play_phone: Any) -> None:
         assert not native_dialogs, native_dialogs
     finally:
         play_phone.remove_listener("dialog", _on_dialog)
+
+
+def test_nonlocal_effect_warnings_traps_modifiers_and_riders(play_phone: Any) -> None:
+    """Comprehensive E2E check for nonlocal surprises:
+    - Quagmire trap HUD badge/prompt & card-sheet discard wording;
+    - Missile Envy forced-play banner;
+    - Held Scoring Card banner + danger modal;
+    - DEFCON-2 suicide Event inline warnings + danger modal;
+    - Europe Scoring under opponent Europe Control danger modal;
+    - We Will Bury You pending banner + avoidable-loss modal + History rider;
+    - Flower Power card-sheet/mode warning + modal + History rider;
+    - Yuri & Samantha + SALT + Death Squads modifiers + modal + History rider;
+    - U-2 Incident warning + modal, blocked-event explanation (OPEC/North Sea Oil),
+      Iran-Contra realignment chip, and Vietnam Revolts conditional Ops chip (skipping China Card)."""
+    asia_scoring, europe_scoring, duck_and_cover, china_card = 1, 2, 4, 6
+    red_scare, un_intervention, brush_war, missile_envy, opec = 31, 32, 36, 49, 61
+    iran, italy, mexico = 25, 10, 64
+
+    def make_state(
+        player: ts.Player = ts.Player.US,
+        turn: int = 5,
+        ar: int = 1,
+        defcon: int = 4,
+        flags: int = 0,
+        cards: tuple[int, ...] = (red_scare, brush_war),
+        forced_card_id: int = 0,
+    ) -> ts.GameState:
+        s = _us_action_round(7)
+        save = s.to_save_dict()
+        save["turn"] = turn
+        save["action_round"] = ar
+        save["defcon"] = defcon
+        save["persistent_effects"] = flags
+        save["phasing_player"] = int(player)
+        save["ctx_stack"][0]["decision_player"] = int(player)
+        save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+        save["ctx_stack"][0]["resolving_card"] = 0
+        if forced_card_id:
+            save["forced_card_player"] = int(player)
+            save["forced_card_id"] = forced_card_id
+        else:
+            save["forced_card_player"] = 0
+            save["forced_card_id"] = 0
+        hand = int(ts.hand_of(player))
+        for cid in range(1, 111):
+            if save["card_locations"][cid] == hand:
+                save["card_locations"][cid] = int(ts.CardLocation.DISCARD_PILE)
+        for cid in cards:
+            save["card_locations"][cid] = hand
+        save["us_influence"][italy] = 2
+        save["ussr_influence"][italy] = 0
+        save["us_influence"][iran] = 2
+        save["ussr_influence"][iran] = 0
+        save["us_influence"][mexico] = 0
+        save["ussr_influence"][mexico] = 2
+        return ts.state_from_save_dict(save)
+
+    def play_card(cid: int) -> None:
+        play_phone.click(f"#play-decision-cards [data-card='{cid}']")
+        play_phone.wait_for_selector(f"#play-sheet [data-play='{cid}']")
+        play_phone.click(f"#play-sheet [data-play='{cid}']")
+
+    # 1. Quagmire trap: badge says QUAGMIRE, prompt explains discard+roll, card sheet button says Discard.
+    _load(play_phone, make_state(player=ts.Player.US, flags=ts.EffectBits.QUAGMIRE_ACTIVE, cards=(red_scare, brush_war)))
+    assert play_phone.inner_text("#decision-type-badge").strip() == "QUAGMIRE"
+    assert "Trapped in Quagmire" in play_phone.locator("#decision-body .trap-alert").inner_text()
+    play_phone.click(f"#play-decision-cards [data-card='{red_scare}']")
+    play_phone.wait_for_selector(f"#play-sheet [data-play='{red_scare}']")
+    assert "Discard Red Scare/Purge & roll escape" in play_phone.locator(f"#play-sheet [data-play='{red_scare}']").inner_text()
+    assert "Trapped in Quagmire" in play_phone.locator("#play-sheet .card-sheet-warn").inner_text()
+    play_phone.click("#play-sheet-close")
+
+    # 2. Missile Envy forced play banner.
+    _load(play_phone, make_state(player=ts.Player.USSR, cards=(missile_envy, red_scare), forced_card_id=missile_envy))
+    assert "Missile Envy Forced Play" in play_phone.locator("#decision-body .cmc-alert-warn").inner_text()
+
+    # 3. Held Scoring Card banner + danger confirmation modal on last AR of Turn 1.
+    _load(play_phone, make_state(player=ts.Player.US, turn=1, ar=6, cards=(asia_scoring, red_scare)))
+    assert "Scoring Card Must Be Played" in play_phone.locator("#decision-body .cmc-alert-danger").inner_text()
+    play_phone.click(f"#play-decision-cards [data-card='{red_scare}']")
+    play_phone.wait_for_selector("#play-sheet .card-sheet-warn-danger")
+    play_phone.click(f"#play-sheet [data-play='{red_scare}']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+    assert "HELD SCORING CARD" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+    assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+
+    # 4. DEFCON-2 suicide Event (USSR holds US Duck and Cover): Event & Ops warn red, Space does not, Event opens danger modal.
+    _load(play_phone, make_state(player=ts.Player.USSR, defcon=2, cards=(duck_and_cover, red_scare)))
+    play_card(duck_and_cover)
+    play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+    assert play_phone.locator("#decision-body button[data-primary='0'] .cmc-inline-danger").count() == 1
+    assert play_phone.locator("#decision-body button[data-primary='2'] .cmc-inline-danger").count() == 1
+    assert play_phone.locator("#decision-body button[data-primary='1'] .cmc-inline-danger").count() == 0
+    play_phone.click("#decision-body button[data-primary='0']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+    assert "drops DEFCON to 1" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+    assert play_phone.evaluate("() => window.__play.full.defcon") == 2
+
+    # 5. Europe Scoring under USSR Europe Control -> danger confirmation modal.
+    eu_state = make_state(player=ts.Player.US, cards=(europe_scoring, red_scare))
+    eu_save = eu_state.to_save_dict()
+    # Give USSR control of all 5 Europe battlegrounds (W.Germany=7, France=8, Italy=10, E.Germany=14, Poland=15) + extras.
+    for cid in range(0, 21):
+        eu_save["us_influence"][cid] = 0
+    for cid in (7, 8, 10, 14, 15, 16, 17, 18):
+        eu_save["ussr_influence"][cid] = 6
+    _load(play_phone, ts.state_from_save_dict(eu_save))
+    play_card(europe_scoring)
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+    assert "EUROPE CONTROL" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+    assert not play_phone.evaluate("() => window.__play.full.is_terminal")
+
+    # 6. We Will Bury You pending + UN Intervention in hand -> banner, modal when choosing other card, and History rider.
+    _load(play_phone, make_state(player=ts.Player.US, flags=ts.EffectBits.WE_WILL_BURY_YOU_PENDING, cards=(un_intervention, red_scare)))
+    assert "We Will Bury You" in play_phone.locator("#decision-body .cmc-alert-warn").inner_text()
+    play_card(red_scare)
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+    assert "USSR will score +3 VP" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-ok]")
+    play_phone.wait_for_selector("#decision-body button[data-primary='1']")
+    play_phone.click("#decision-body button[data-primary='1']")  # Space Race to finish round cleanly
+    play_phone.click("#play-sheet [data-close-sheet]")
+    play_phone.click("button.play-tab[data-tab='history']")
+    assert "We Will Bury You" in play_phone.locator(".entry .entry-rider").first.inner_text()
+    play_phone.click("button.play-tab[data-tab='board']")
+
+    # 7. Flower Power on US Brush War -> card-sheet note, Event/Ops warn (not Space), modal, and History rider.
+    _load(play_phone, make_state(player=ts.Player.US, flags=ts.EffectBits.FLOWER_POWER_ACTIVE, cards=(brush_war, red_scare)))
+    play_phone.click(f"#play-decision-cards [data-card='{brush_war}']")
+    play_phone.wait_for_selector("#play-sheet .card-sheet-warn")
+    assert "Flower Power" in play_phone.locator("#play-sheet .card-sheet-warn").inner_text()
+    play_phone.click(f"#play-sheet [data-play='{brush_war}']")
+    play_phone.wait_for_selector("#decision-body button[data-primary='2']")
+    assert play_phone.locator("#decision-body button[data-primary='2'] .cmc-inline-warn").count() == 1
+    assert play_phone.locator("#decision-body button[data-primary='1'] .cmc-inline-warn").count() == 0
+    play_phone.click("#decision-body button[data-primary='2']")  # OPS_INFLUENCE
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+    assert "Flower Power gives USSR +2 VP" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-ok]")
+    play_phone.click("button.play-tab[data-tab='history']")
+    assert "Flower Power: USSR +2 VP" in play_phone.locator(".entry .entry-rider").first.inner_text()
+    play_phone.click("button.play-tab[data-tab='board']")
+
+    # 8. Yuri & Samantha + SALT + Death Squads on US coup -> modifiers, Yuri banner, modal, and History rider.
+    yuri_flags = ts.EffectBits.YURI_AND_SAMANTHA_ACTIVE | ts.EffectBits.SALT_ACTIVE | ts.EffectBits.DEATH_SQUADS_US
+    _load(play_phone, make_state(player=ts.Player.US, defcon=4, flags=yuri_flags, cards=(red_scare, brush_war)))
+    play_card(red_scare)
+    play_phone.wait_for_selector("#decision-body button[data-primary='3']")
+    assert play_phone.locator("#decision-body button[data-primary='3'] .cmc-inline-warn").count() == 1
+    play_phone.click("#decision-body button[data-primary='3']")
+    play_phone.wait_for_selector(f"#decision-body button.btn-target-card[data-primary='{mexico}']")
+    mods_text = play_phone.locator("#decision-body .hud-modifiers").inner_text()
+    assert "SALT Negotiations" in mods_text and "Death Squads: +1" in mods_text, mods_text
+    assert "Yuri and Samantha" in play_phone.locator("#decision-body .cmc-alert-warn").inner_text()
+    play_phone.click(f"#decision-body button.btn-target-card[data-primary='{mexico}']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+    assert "Yuri and Samantha gives USSR +1 VP" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-ok]")
+    play_phone.click("#play-sheet [data-close-sheet]")
+    play_phone.click("button.play-tab[data-tab='history']")
+    assert "Yuri and Samantha: USSR +1 VP" in play_phone.locator(".entry .entry-rider").first.inner_text()
+    play_phone.click("button.play-tab[data-tab='board']")
+
+    # 9. U-2 Incident on UN Intervention + Blocked Event reason (OPEC under North Sea Oil) + Iran-Contra chip.
+    _load(play_phone, make_state(
+        player=ts.Player.US,
+        flags=ts.EffectBits.U2_INCIDENT_ACTIVE | ts.EffectBits.IRAN_CONTRA_ACTIVE,
+        cards=(un_intervention, duck_and_cover, opec),
+    ))
+    # Give US an opponent card (OPEC) so UN Intervention Event is legal.
+    play_card(un_intervention)
+    play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+    assert "U-2 Incident" in play_phone.locator("#decision-body button[data-primary='0'] .cmc-inline-warn").inner_text()
+    assert "Iran-Contra Scandal" in play_phone.locator("#decision-body .hud-modifiers").inner_text()
+    play_phone.click("#decision-body button[data-primary='0']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+    assert "U-2 Incident gives USSR +1 VP" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+
+    # OPEC blocked by North Sea Oil explains why Event is omitted.
+    _load(play_phone, make_state(player=ts.Player.USSR, flags=ts.EffectBits.NORTH_SEA_OIL_PLAYED, cards=(opec, red_scare)))
+    play_card(opec)
+    play_phone.wait_for_selector("#decision-body .hud-blocked-note")
+    assert "Event prevented by North Sea Oil." in play_phone.locator("#decision-body .hud-blocked-note").inner_text()
+
+    # 10. Vietnam Revolts conditional +1 SE Asia chip shown on regular USSR card, skipped on The China Card.
+    vn_state = make_state(player=ts.Player.USSR, flags=ts.EffectBits.VIETNAM_REVOLTS_ACTIVE, cards=(red_scare, brush_war))
+    vn_save = vn_state.to_save_dict()
+    vn_save["china_card_holder"] = int(ts.Player.USSR)
+    vn_save["china_card_playable"] = 1
+    _load(play_phone, ts.state_from_save_dict(vn_save))
+    play_card(red_scare)
+    play_phone.wait_for_selector("#decision-body button[data-primary='2']")
+    play_phone.click("#decision-body button[data-primary='2']")
+    play_phone.wait_for_selector("#decision-body .hud-modifiers")
+    assert "Vietnam Revolts" in play_phone.locator("#decision-body .hud-modifiers").inner_text()
+
+    _load(play_phone, ts.state_from_save_dict(vn_save))
+    play_card(china_card)
+    play_phone.wait_for_selector("#decision-body button[data-primary='2']")
+    play_phone.click("#decision-body button[data-primary='2']")
+    assert play_phone.locator("#decision-body .hud-modifiers").count() == 0
+
 
 
 

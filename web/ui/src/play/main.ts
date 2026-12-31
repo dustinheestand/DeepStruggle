@@ -25,8 +25,10 @@ import { GameSession } from "../game/session";
 import { GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
 import { ConfirmModalSpec, confirmModalHtml } from "../confirm_modal";
-import { cmcActionConsequence, cmcConfirmSpec, cmcPayoffDecision } from "../game/cmc";
-import { noradConfirmSpec, noradStepTriggered } from "../game/norad";
+import { cmcPayoffDecision } from "../game/cmc";
+import {
+  activeTrap, flowerPowerApplies, isTrapDiscardChoice, stepConfirmSpec, wouldLoseToHeldScoring,
+} from "../game/warnings";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
 import {
@@ -50,7 +52,7 @@ import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
 import { describeRoll } from "../roll_tray";
 import { ABBR, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
-import { cardDescription, cardName, countryName, initLanguage, regionName, sideName, t } from "../i18n";
+import { cardDescription, cardName, countryName, initLanguage, Message, regionName, sideName, t } from "../i18n";
 import { endingLabel } from "../i18n/enums";
 import {
   Count, HistoryEntry, HistoryPart, NORAD_CARD_ID, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS,
@@ -1087,7 +1089,6 @@ class PlayApp {
     const side = this.viewSide;
     const beforeState = this.full;
     const before = redactState(beforeState, side).card_locations;
-    const cmcConseq = cmcActionConsequence(beforeState, a);
     const why = this.session.apply(a, 0, how);
     if (why) {
       this.toast(why);
@@ -1101,8 +1102,18 @@ class PlayApp {
       return { facts, rolled: !!tag?.rolled, randomDiscard, random: !!tag?.rolled || shows || randomDiscard };
     };
     const outcome = chance();
-    const noradWarn = !cmcConseq && noradStepTriggered(beforeState, this.session.state(), outcome.randomDiscard);
-    const needsConfirm = !!cmcConseq || noradWarn || (!!this.online && outcome.random);
+    const afterState = this.session.state();
+    const stepLabel = this.stepWords(a);
+    const spec = stepConfirmSpec({
+      before: beforeState,
+      after: afterState,
+      action: a,
+      stepLabel,
+      online: !!this.online,
+      rolled: outcome.rolled,
+      random: outcome.random,
+      hadRandomDiscard: outcome.randomDiscard,
+    });
     const finish = (res: ReturnType<typeof chance>) => {
       this.update();
       if (!this.over && (res.rolled || (res.random && res.facts.length))) {
@@ -1110,34 +1121,9 @@ class PlayApp {
         this.showOutcomeRange(step, step, t("app:play.outcomeTitle"), false, side);
       }
     };
-    if (needsConfirm) {
+    if (spec) {
       this.session.undo(false);   // nothing of it was drawn
       const expectedSteps = this.session.steps.length;
-      const stepLabel = this.stepWords(a);
-      const spec: ConfirmModalSpec = cmcConseq
-        ? cmcConfirmSpec(cmcConseq)
-        : noradWarn
-          ? noradConfirmSpec(
-              this.online && outcome.random
-                ? {
-                    note: t("app:play.confirmRevealNote", {
-                      what: outcome.rolled ? t("app:play.revealsDie") : t("app:play.revealsCards"),
-                      step: stepLabel,
-                    }),
-                    okLabel: outcome.rolled
-                      ? t("app:play.confirm.rollAndContinue")
-                      : t("app:play.confirm.revealAndContinue"),
-                  }
-                : undefined,
-            )
-          : {
-              tone: "reveal",
-              eyebrow: outcome.rolled ? t("app:play.confirm.dieEyebrow") : t("app:play.confirm.cardsEyebrow"),
-              title: stepLabel,
-              body: outcome.rolled ? t("app:play.confirm.dieBody") : t("app:play.confirm.cardsBody"),
-              okLabel: outcome.rolled ? t("app:play.confirm.rollDie") : t("app:play.confirm.revealCards"),
-              cancelLabel: t("app:play.confirm.cancel"),
-            };
       void this.confirmModal(spec).then(ok => {
         if (!ok || !this.canMove() || this.over || this.session.steps.length !== expectedSteps) {
           this.update(false);
@@ -1376,6 +1362,11 @@ class PlayApp {
     return lines.length ? `<div class="outcome-notes">${lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : "";
   }
 
+  private ridersHtml(riders?: Message[]): string {
+    if (!riders?.length) return "";
+    return `<div class="entry-riders">${riders.map(m => `<span class="entry-rider">${messageHtml(m)}</span>`).join("")}</div>`;
+  }
+
   private outcomePartHtml(p: OutcomePart): string {
     const sCls = sideCls(p.player);
     const isNorad = p.resolving === NORAD_CARD_ID;
@@ -1390,6 +1381,7 @@ class PlayApp {
       ${head}
       ${this.outcomeRollsHtml(p.rolls)}
       ${this.upshotHtml(p.upshot)}
+      ${this.ridersHtml(p.riders)}
       ${this.factsListHtml(p.facts)}
       ${this.outcomeNotesHtml(p.notes)}
     </div>`;
@@ -1410,6 +1402,7 @@ class PlayApp {
         + this.outcomeNotesHtml(item.notes)
       : this.outcomeRollsHtml(item.rolls)
         + this.upshotHtml(item.upshot)
+        + this.ridersHtml(item.parts.flatMap(p => p.riders || []))
         + this.factsListHtml([...item.parts.flatMap(p => p.facts), ...item.extraFacts])
         + this.outcomeNotesHtml([...item.parts.flatMap(p => p.notes), ...item.notes]);
     return `<div class="entry outcome-item ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"}">
@@ -1430,7 +1423,13 @@ class PlayApp {
       return verb ? `${verb}: ${name}` : name;
     }
     if (a.decision_type === L.decision_types.SELECT_CARD && CARD.has(a.primary_id)) {
-      return cardName(a.primary_id, CARD.get(a.primary_id)!.name);
+      const name = cardName(a.primary_id, CARD.get(a.primary_id)!.name);
+      const trap = activeTrap(this.full!, ctx.decision_player);
+      if (trap && isTrapDiscardChoice(this.full!, ctx.decision_player, a.primary_id)) {
+        const trapLabel = trap === "quagmire" ? t("hud:trap.quagmireName") : t("hud:trap.bearTrapName");
+        return t("app:play.discardStep", { card: name, trap: trapLabel });
+      }
+      return name;
     }
     if (a.decision_type === L.decision_types.SELECT_PLAY_MODE) {
       if (a.primary_id === L.resolutions.SPACE) return t("app:play.spaceRace");
@@ -2252,12 +2251,28 @@ class PlayApp {
       ...(c.side === "neutral" ? [] : [sideName(c.side.toUpperCase())]),
       ...(c.one_time ? [t("cards:removeAfterEvent")] : []),
     ];
+    const decider = s.decision_context.decision_player;
+    const trap = playable ? activeTrap(s, decider) : null;
+    const trapDiscard = playable && !!trap && isTrapDiscardChoice(s, decider, id);
+    const trapLabel = trap === "quagmire" ? t("hud:trap.quagmireName") : t("hud:trap.bearTrapName");
+    const warns: string[] = [];
+    if (playable && wouldLoseToHeldScoring(s, decider, id)) {
+      warns.push(`<div class="card-sheet-warn card-sheet-warn-danger">${t("app:play.heldScoringCardNote")}</div>`);
+    } else if (trapDiscard) {
+      warns.push(`<div class="card-sheet-warn">${t("app:play.trapCardNote", { trap: escapeHtml(trapLabel) })}</div>`);
+    } else if (playable && flowerPowerApplies(s, decider, id)) {
+      warns.push(`<div class="card-sheet-warn">${t("app:play.flowerPowerCardNote")}</div>`);
+    }
+    const playBtnText = trapDiscard
+      ? t("app:play.discardForTrap", { card: escapeHtml(cardName(id, c.name)) })
+      : t("app:play.playCard", { card: escapeHtml(cardName(id, c.name)) });
     this.sheet(`<div class="card-sheet card-${c.side}">
       <div class="card-sheet-head"><span class="card-ops">${c.ops}</span>
         <span class="card-sheet-name">${escapeHtml(cardName(id, c.name))}${star}</span>
         <span class="play-dim">${escapeHtml(metaParts.join(" · "))}</span></div>
       <p class="card-text">${escapeHtml(cardDescription(id, c.description))}</p>
-      ${playable ? `<button class="btn btn-primary btn-big" data-play="${id}">${t("app:play.playCard", { card: escapeHtml(cardName(id, c.name)) })}</button>` : ""}
+      ${warns.join("")}
+      ${playable ? `<button class="btn btn-primary btn-big" data-play="${id}">${playBtnText}</button>` : ""}
     </div>`);
     document.querySelector<HTMLButtonElement>("[data-play]")?.addEventListener("click", () => {
       this.closeSheet();
@@ -2309,6 +2324,7 @@ class PlayApp {
     return `<div class="entry-part ${sCls ? `entry-part-${sCls}` : "entry-part-system"}${isNorad ? " entry-part-norad" : ""} ${pending ? "entry-part-pending" : ""}" data-part-player="${escapeHtml(p.player)}"${p.resolving ? ` data-part-resolving="${p.resolving}"` : ""}>
       ${head}
       ${this.upshotHtml(p.upshot)}
+      ${this.ridersHtml(p.riders)}
       ${extra}
     </div>`;
   }
@@ -2328,6 +2344,7 @@ class PlayApp {
         + (open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>`
           : this.factsListHtml(h.extraFacts))
       : `${this.upshotHtml(h.upshot)}
+         ${this.ridersHtml(h.parts.flatMap(p => p.riders || []))}
          ${open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : this.factsHtml(e)}`;
     return `<div class="entry ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"} ${entryPending ? "entry-pending" : ""}" data-entry="${i}">
       <div class="entry-head"><span class="entry-when">${when}</span>

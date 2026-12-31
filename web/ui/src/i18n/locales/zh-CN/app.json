@@ -64,6 +64,7 @@
       "rollAndContinue": "掷骰并继续",
       "revealAndContinue": "翻牌并继续",
       "coupAndLose": "政变并认负",
+      "loseAnyway": "执意打出并认负",
       "keepGame": "保留对局",
       "dieEyebrow": "🎲 需要掷骰",
       "cardsEyebrow": "🃏 会揭示卡牌",
@@ -76,6 +77,11 @@
     "noradAddShort": "+1 北美防空",
     "noradTriggerTag": "核危机 → 2",
     "noradWaiting": "{{card}} 已触发（核危机 → 2）——等待{{side}}放置 1 点影响力。",
-    "noradPendingBadge": "北美防空司令部触发——{{side}}放置 +1"
+    "noradPendingBadge": "北美防空司令部触发——{{side}}放置 +1",
+    "discardForTrap": "弃置{{card}}并掷脱困骰（1–4）",
+    "trapCardNote": "正陷于{{trap}}：弃置此牌将掷 1–4 尝试脱困（不会执行行动点数或事件）。",
+    "flowerPowerCardNote": "⚠ 鲜花力量生效中：打出此战争牌将使苏联获得 +2 胜利点数（太空竞赛除外）。",
+    "heldScoringCardNote": "☠ 本回合结束前必须打出计分牌——打出此牌将导致你输掉游戏！",
+    "discardStep": "弃置{{card}}（{{trap}}）"
   }
 }

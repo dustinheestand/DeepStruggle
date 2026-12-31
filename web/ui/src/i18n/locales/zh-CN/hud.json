@@ -181,5 +181,69 @@
     "confirmEyebrow": "北美防空司令部 · 核危机 → 2",
     "confirmTitle": "将触发北美防空司令部",
     "confirmBody": "此行动将使核危机降至 2 级，本行动轮结束时美国可在任意已有美国影响力的国家免费放置 +1 影响力。"
+  },
+  "trap": {
+    "quagmireBadge": "深陷泥潭",
+    "bearTrapBadge": "捕熊陷阱",
+    "quagmireName": "深陷泥潭",
+    "bearTrapName": "捕熊陷阱",
+    "title": "⚠ 正陷于{{trap}}",
+    "discardPrompt": "<strong>{{player}}：</strong>请选择一张<strong>2 点及以上行动点数</strong>的手牌<strong>弃置</strong>并掷 <strong>1–4</strong> 尝试脱困（<em>不会</em>执行其行动点数或事件）。",
+    "scoringOnlyPrompt": "<strong>{{player}}：</strong>没有可用于脱困的 2+ 点牌——请打出必须打出的计分牌或跳过。"
+  },
+  "missileEnvy": {
+    "title": "⚠ 导弹嫉妒强制出牌",
+    "prompt": "<strong>{{player}}：</strong>本行动轮必须将<em>导弹嫉妒</em>用于行动点数。"
+  },
+  "warn": {
+    "wwbyBannerTitle": "⚠ “我们要埋葬你们”待结算",
+    "wwbyBanner": "除非美国在本行动轮以事件打出<em>联合国干预</em>，否则苏联将获得 <strong>+3 胜利点数</strong>。",
+    "heldScoringBannerTitle": "☠ 必须打出计分牌",
+    "heldScoringBanner": "你手中有 <strong>{{scoring}}</strong> 张计分牌，而本回合仅剩 <strong>{{rounds}}</strong> 个行动轮——回合结束时留持计分牌将直接输掉游戏！",
+    "defconEventMode": "☠ 当前核危机为 {{defcon}} 级——此事件将使核危机降至 1 级，引发热核战争并导致你直接输掉游戏！",
+    "defconOppEventMode": "☠ 当前核危机为 {{defcon}} 级——行动点数之后仍将触发对手事件并使核危机降至 1 级，引发热核战争并导致你直接输掉游戏！",
+    "defconBranch": "☠ 将核危机设为 1 级——会引发热核战争，你将直接输掉游戏！",
+    "flowerPowerMode": "⚠ 鲜花力量生效中：美国打出战争牌将使苏联获得 +2 胜利点数。",
+    "yuriMode": "⚠ 尤里与萨曼莎生效中：本回合美国每次尝试政变都将使苏联获得 +1 胜利点数。",
+    "yuriBanner": "⚠ <strong>尤里与萨曼莎生效中：</strong>发动此次政变将使苏联获得 <strong>+1 胜利点数</strong>。",
+    "yuriShort": "尤里与萨曼莎还会使苏联获得 +1 胜利点数。",
+    "u2Mode": "⚠ U-2 事件生效中：以事件打出联合国干预将使苏联获得 +1 胜利点数。",
+    "wwbyMode": "⚠ “我们要埋葬你们”待结算：未以事件打出联合国干预将使苏联获得 +3 胜利点数。",
+    "defconEventLoss": "{{step}}会使核危机降至 1 级，引发热核战争并导致你直接输掉游戏。",
+    "europeLossEyebrow": "☠ 欧洲控制",
+    "europeLossBody": "{{opponent}}当前控制欧洲——现在结算欧洲计分将使{{opponent}}立即获胜。",
+    "heldScoringEyebrow": "☠ 留持计分牌",
+    "heldScoringBody": "本回合剩余行动轮不足以打出手中剩余的计分牌——回合结束时留持计分牌将立即输掉游戏。",
+    "wwbyEyebrow": "“我们要埋葬你们” · 苏联 +3 胜利点数",
+    "wwbyTitle": "苏联将获得 +3 胜利点数",
+    "wwbyBody": "你仍可在本行动轮以事件打出联合国干预来避免失分。改选此行动将立即给予苏联 +3 胜利点数。",
+    "flowerPowerEyebrow": "鲜花力量 · 苏联 +2 胜利点数",
+    "flowerPowerTitle": "鲜花力量将使苏联获得 +2 胜利点数",
+    "flowerPowerBody": "鲜花力量正在生效。打出战争牌{{card}}将立即给予苏联 +2 胜利点数。",
+    "yuriEyebrow": "尤里与萨曼莎 · 苏联 +1 胜利点数",
+    "yuriTitle": "尤里与萨曼莎将使苏联获得 +1 胜利点数",
+    "yuriBody": "尤里与萨曼莎本回合正在生效。执行{{step}}将立即给予苏联 +1 胜利点数。",
+    "u2Eyebrow": "U-2 事件 · 苏联 +1 胜利点数",
+    "u2Title": "U-2 事件将使苏联获得 +1 胜利点数",
+    "u2Body": "U-2 事件本回合正在生效。以事件打出联合国干预将立即给予苏联 +1 胜利点数。"
+  },
+  "blocked": {
+    "campDavid": "事件已被戴维营协议阻止。",
+    "ironLady": "事件已被铁娘子阻止。",
+    "awacs": "事件已被向沙特出售预警机阻止。",
+    "northSeaOil": "事件已被北海油田阻止。",
+    "tearDown": "事件已被推倒这堵墙阻止。",
+    "evilEmpire": "事件已被“邪恶帝国”阻止。",
+    "nato": "须先打出马歇尔计划或华沙条约组织后才可触发此事件。",
+    "solidarity": "须先打出约翰·保罗二世当选教皇才可触发此事件。",
+    "wargames": "仅在核危机为 2 级时才可触发此事件。"
+  },
+  "modifiers": {
+    "salt": "战略武器限制谈判：所有政变掷骰 −1",
+    "deathSquadsPlus": "拉美敢死队：中美／南美政变掷骰 +1",
+    "deathSquadsMinus": "拉美敢死队：中美／南美政变掷骰 −1",
+    "nuclearSubs": "核潜艇：美国战场国政变不降低核危机",
+    "iranContra": "伊朗门丑闻：美国调整阵营掷骰 −1",
+    "vietnamRevolts": "越南起义：所有行动点数全部用于东南亚时 +1 点（若在东南亚外使用将失去该额外点数）"
   }
 }

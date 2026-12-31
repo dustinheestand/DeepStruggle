@@ -488,6 +488,58 @@ body.play-starting .play-decision { display: none; }
   letter-spacing: 0.02em;
   vertical-align: 1px;
 }
+.hud-blocked-note {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-style: italic;
+}
+.hud-modifiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.hud-mod-chip {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.38);
+  color: #e2e8f0;
+}
+.entry-riders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.entry-rider {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+.card-sheet-warn {
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin: 8px 0 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fef3c7;
+}
+.card-sheet-warn-danger {
+  background: rgba(220, 38, 38, 0.18);
+  border-color: rgba(239, 68, 68, 0.7);
+  color: #fee2e2;
+}
 .btn-cmc-payoff {
   background: rgba(185, 28, 28, 0.24);
   border: 1px solid rgba(239, 68, 68, 0.68);

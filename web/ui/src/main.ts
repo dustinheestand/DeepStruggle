@@ -13,8 +13,7 @@ import { TracksView } from "./tracks_view";
 import { CardsView } from "./cards_view";
 import { ActionHud } from "./action_hud";
 import { openConfirmDialog } from "./confirm_modal";
-import { cmcActionConsequence, cmcConfirmSpec } from "./game/cmc";
-import { noradActionConsequence, noradConfirmSpec } from "./game/norad";
+import { staticConfirmSpec } from "./game/warnings";
 import { ReplayControls, ReplayStep } from "./replay_controls";
 import { DebugPanel } from "./debug_panel";
 import { decorateChoices, policyChipHtml, renderTracePanel, renderValueRibbon } from "./trace_view";
@@ -1510,12 +1509,7 @@ export class TSApp {
       this.refresh();
     };
     if (this.online && this.state) {
-      const cmcConseq = cmcActionConsequence(this.state, action);
-      const spec = cmcConseq
-        ? cmcConfirmSpec(cmcConseq)
-        : noradActionConsequence(this.state, action)
-          ? noradConfirmSpec()
-          : null;
+      const spec = staticConfirmSpec(this.state, action);
       if (spec) {
         const expectedSteps = this.session.steps.length;
         void openConfirmDialog(spec).then(ok => {

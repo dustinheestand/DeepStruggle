@@ -3,6 +3,11 @@ import { CARDS_METADATA } from "./metadata";
 import { branchMeta } from "./game/branches";
 import { cmcPayoffDecision, cmcPayoffOption, cmcStatus, defconCoupLoses, isCoupTargetDecision } from "./game/cmc";
 import { NORAD_CARD_ID, NoradPlayModeWarn, noradBranchTriggers, noradCoupTriggers, noradPlayModeWarn } from "./game/norad";
+import {
+  PlayModeVpWarn, activeDecisionModifiers, activeTrap, blockedEventReason, branchDropsDefconTo1,
+  forcedMissileEnvy, heldScoringDanger, isScoringCard, playModeDanger, playModeVpWarns,
+  weWillBuryYouPending, yuriApplies,
+} from "./game/warnings";
 import { ActionLayout, engineLayout, namesByValue } from "./engine/layout";
 import { escapeHtml, num } from "./html";
 import { cardSpan } from "./game/log";
@@ -158,6 +163,21 @@ function noradCoupBannerHtml(): string {
   return `<div class="norad-alert">${t("hud:norad.coupBanner")}</div>`;
 }
 
+/** Inline amber warning for nonlocal VP riders (Flower Power, Yuri & Samantha, U-2, We Will Bury You). */
+function vpWarnInlineHtml(kind: PlayModeVpWarn): string {
+  const key = kind === "flowerPower" ? "hud:warn.flowerPowerMode"
+    : kind === "yuri" ? "hud:warn.yuriMode"
+    : kind === "u2" ? "hud:warn.u2Mode"
+    : "hud:warn.wwbyMode";
+  return `<div class="cmc-inline-warn">${t(key)}</div>`;
+}
+
+/** Compact modifier strip echoing active dice/Ops modifiers (SALT, Death Squads, Iran-Contra, Vietnam, Subs). */
+function modifiersStripHtml(mods: string[]): string {
+  if (!mods.length) return "";
+  return `<div class="hud-modifiers">${mods.map(m => `<span class="hud-mod-chip">${escapeHtml(m)}</span>`).join("")}</div>`;
+}
+
 export class ActionHud {
   private container: HTMLElement;
   private onAction: (action: MicroAction) => void;
@@ -202,10 +222,13 @@ export class ActionHud {
     const cmcPayoff = state.view_hidden_decision ? null : cmcPayoffDecision(state);
     const resolvingHidden = num(ctx.resolving_card || 0);
     const isNoradPoint = !state.view_hidden_decision && dType === L.decision_types.POINT_NODE && resolvingHidden === NORAD_CARD_ID;
+    const trapKind = state.view_hidden_decision ? null : activeTrap(state, playerRaw);
 
     if (badgeEl) {
       badgeEl.textContent = cmcPayoff ? t("hud:cmc.badge")
         : isNoradPoint ? t("hud:norad.badge")
+        : trapKind === "quagmire" ? t("hud:trap.quagmireBadge")
+        : trapKind === "bearTrap" ? t("hud:trap.bearTrapBadge")
         : enumLabel("decision", dTypeName);
       badgeEl.className = `badge badge-${playerRaw.toLowerCase().replace(/[^a-z]/g, "")}`;
     }
@@ -252,7 +275,37 @@ export class ActionHud {
         }
         promptText = `${oppHeadlineBanner}${t("hud:prompt.headline", { player })}`;
       } else {
-        promptText = t("hud:prompt.actionRound", { player, round: num(state.action_round) });
+        const banners: string[] = [];
+        const held = heldScoringDanger(state, playerRaw);
+        if (held) {
+          banners.push(`<div class="cmc-alert cmc-alert-danger">
+            <div class="cmc-alert-title">${t("hud:warn.heldScoringBannerTitle")}</div>
+            <div>${t("hud:warn.heldScoringBanner", { scoring: held.scoringCards, rounds: held.roundsLeft })}</div>
+          </div>`);
+        }
+        if (weWillBuryYouPending(state, playerRaw)) {
+          banners.push(`<div class="cmc-alert cmc-alert-warn">
+            <div class="cmc-alert-title">${t("hud:warn.wwbyBannerTitle")}</div>
+            <div>${t("hud:warn.wwbyBanner")}</div>
+          </div>`);
+        }
+        if (trapKind) {
+          const trapName = trapKind === "quagmire" ? t("hud:trap.quagmireName") : t("hud:trap.bearTrapName");
+          const hasDiscard = validIds.some(id => id >= 1 && id <= 110 && !isScoringCard(id));
+          banners.push(`<div class="cmc-alert cmc-alert-warn trap-alert">
+            <div class="cmc-alert-title">${t("hud:trap.title", { trap: trapName })}</div>
+            <div>${t(hasDiscard ? "hud:trap.discardPrompt" : "hud:trap.scoringOnlyPrompt", { player })}</div>
+          </div>`);
+          promptText = banners.join("");
+        } else if (forcedMissileEnvy(state, playerRaw)) {
+          banners.push(`<div class="cmc-alert cmc-alert-warn">
+            <div class="cmc-alert-title">${t("hud:missileEnvy.title")}</div>
+            <div>${t("hud:missileEnvy.prompt", { player })}</div>
+          </div>`);
+          promptText = banners.join("");
+        } else {
+          promptText = `${banners.join("")}${t("hud:prompt.actionRound", { player, round: num(state.action_round) })}`;
+        }
       }
 
       // An event's card choice lists its cards here: they are often in no hand on screen.
@@ -278,9 +331,12 @@ export class ActionHud {
       // (allow_early_stop), outside the play modes in valid_ids -- so without the button below the
       // page could only play the drawn card.
       const grainSales = num(ctx.resolving_card || 0) === card("GRAIN_SALES_TO_SOVIETS");
-      promptText = grainSales
+      const blockedReason = blockedEventReason(state, pendingId, validIds);
+      const blockedHtml = blockedReason ? `<div class="hud-blocked-note">${escapeHtml(blockedReason)}</div>` : "";
+      const modStrip = modifiersStripHtml(activeDecisionModifiers(state, playerRaw, "playMode"));
+      promptText = (grainSales
         ? t("hud:prompt.grainSales", { player, card: playedName })
-        : t("hud:prompt.choosePlay", { player, card: playedName });
+        : t("hud:prompt.choosePlay", { player, card: playedName })) + blockedHtml + modStrip;
       // The Ops are known only once granted; at Grain Sales' node the drawn card has none yet.
       const opsValue = num(ctx.pending_ops_value);
       const ops = opsValue > 0 ? t("hud:mode.ops", { ops: opsValue }) : t("hud:mode.cardsOps");
@@ -295,14 +351,18 @@ export class ActionHud {
           desc: t("hud:mode.unlabelled.desc"),
           class: "btn-warning",
         };
-        const cmcWarn = modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml() : "";
-        const noradKind = !cmcWarn ? noradPlayModeWarn(state, playerRaw, modeName, pendingId) : null;
+        const dangerKind = playModeDanger(state, playerRaw, modeName, pendingId);
+        const dangerWarn = dangerKind
+          ? `<div class="cmc-inline-warn cmc-inline-danger">${t(dangerKind === "defconEvent" ? "hud:warn.defconEventMode" : "hud:warn.defconOppEventMode", { defcon: num(state.defcon) })}</div>`
+          : modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml() : "";
+        const noradKind = !dangerWarn ? noradPlayModeWarn(state, playerRaw, modeName, pendingId) : null;
         const noradWarn = noradKind ? noradInlineWarnHtml(noradKind) : "";
+        const vpWarns = !dangerWarn ? playModeVpWarns(state, playerRaw, modeName, pendingId).map(vpWarnInlineHtml).join("") : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${cfg.title}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
-            ${cmcWarn}${noradWarn}
+            ${dangerWarn}${noradWarn}${vpWarns}
           </button>
         `;
       });
@@ -342,7 +402,8 @@ export class ActionHud {
         `;
       }
     } else if (dType === DT.SELECT_OP_MODE) {
-      promptText = t("hud:prompt.opMode", { player, ops: num(ctx.pending_ops_value) });
+      const modStrip = modifiersStripHtml(activeDecisionModifiers(state, playerRaw, "opMode"));
+      promptText = `${t("hud:prompt.opMode", { player, ops: num(ctx.pending_ops_value) })}${modStrip}`;
       const opNames = namesByValue(L.op_modes);
       const cmc = cmcStatus(state, playerRaw);
       validIds.forEach(m => {
@@ -351,11 +412,13 @@ export class ActionHud {
         const cmcWarn = opName === "COUP" && cmc ? cmcCoupModeWarnHtml() : "";
         const noradWarn = !cmcWarn && opName === "COUP" && noradCoupTriggers(state, playerRaw)
           ? noradInlineWarnHtml("coup") : "";
+        const yuriWarn = !cmcWarn && opName === "COUP" && yuriApplies(state, playerRaw)
+          ? vpWarnInlineHtml("yuri") : "";
         buttonsHtml += `
           <button class="btn ${cfg.class} btn-block btn-hud-action btn-choice-card" data-primary="${m}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold;">${cfg.text}</div>
             <div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${cfg.desc}</div>
-            ${cmcWarn}${noradWarn}
+            ${cmcWarn}${noradWarn}${yuriWarn}
           </button>
         `;
       });
@@ -429,7 +492,16 @@ export class ActionHud {
       const coupCmc = isCoupTarget ? cmcStatus(state, playerRaw) : null;
       const bgDefconLoses = isCoupTarget && !coupCmc && defconCoupLoses(state, playerRaw);
       const bgNoradTriggers = isCoupTarget && !coupCmc && !bgDefconLoses && noradCoupTriggers(state, playerRaw);
-      const coupBanner = coupCmc ? cmcCoupBannerHtml() : bgNoradTriggers ? noradCoupBannerHtml() : "";
+      const yuriBanner = isCoupTarget && !coupCmc && yuriApplies(state, playerRaw)
+        ? `<div class="cmc-alert cmc-alert-warn">${t("hud:warn.yuriBanner")}</div>` : "";
+      const coupBanner = (coupCmc ? cmcCoupBannerHtml() : bgNoradTriggers ? noradCoupBannerHtml() : "") + yuriBanner;
+      const pointMods = modifiersStripHtml(
+        activeDecisionModifiers(
+          state,
+          playerRaw,
+          isCoupTarget ? "coup" : isRealign ? "realign" : resolving === 0 && phaseName !== "SETUP" ? "influence" : "coup",
+        ).filter(() => isCoupTarget || isRealign || (resolving === 0 && phaseName !== "SETUP")),
+      );
 
       if (phaseName === "SETUP") {
         const region = regionName(playerRaw === "USSR" ? "Eastern Europe" : "Western Europe");
@@ -444,17 +516,17 @@ export class ActionHud {
         showDieSelector = false;
       } else if (resolving > 0) {
         const resCard = escapeHtml(ctx.resolving_card_name ? cardName(resolving, ctx.resolving_card_name) : t("hud:cardNumber", { id: resolving }));
-        promptText = `${coupBanner}${t("hud:prompt.resolvingEvent", { player, card: resCard, remaining })}`;
+        promptText = `${coupBanner}${t("hud:prompt.resolvingEvent", { player, card: resCard, remaining })}${isCoupTarget ? pointMods : ""}`;
         // An event's target may be rolled for (a war, a coup the event grants).
         showDieSelector = true;
       } else if (isCoup) {
-        promptText = `${coupBanner}${t("hud:prompt.coup", { player, ops: num(ctx.pending_ops_value) })}`;
+        promptText = `${coupBanner}${t("hud:prompt.coup", { player, ops: num(ctx.pending_ops_value) })}${pointMods}`;
         showDieSelector = true;
       } else if (isRealign) {
-        promptText = t("hud:prompt.realign", { player });
+        promptText = `${t("hud:prompt.realign", { player })}${pointMods}`;
         showDieSelector = true;
       } else {
-        promptText = remaining > 0 ? t("hud:prompt.targetOpsLeft", { player, remaining }) : t("hud:prompt.target", { player });
+        promptText = `${remaining > 0 ? t("hud:prompt.targetOpsLeft", { player, remaining }) : t("hud:prompt.target", { player })}${pointMods}`;
       }
 
       // The targets the engine offers (its legal mask): the board's numbers for each, no more.
@@ -515,13 +587,16 @@ export class ActionHud {
         const engineLabel = actionLabels[b.toString()];
         const branchTitle = escapeHtml(meta ? render(meta.title) : engineLabel ? `${engineLabel} ${b}` : t("hud:optionNumber", { n: b }));
         const branchDesc = escapeHtml(meta ? render(meta.desc) : "");
-        const branchNoradWarn = noradBranchTriggers(state, resolvingCardId, b) ? noradInlineWarnHtml("branch") : "";
+        const branchDangerWarn = branchDropsDefconTo1(state, resolvingCardId, b)
+          ? `<div class="cmc-inline-warn cmc-inline-danger">${t("hud:warn.defconBranch")}</div>` : "";
+        const branchNoradWarn = !branchDangerWarn && noradBranchTriggers(state, resolvingCardId, b)
+          ? noradInlineWarnHtml("branch") : "";
 
         buttonsHtml += `
           <button class="btn btn-secondary btn-block btn-hud-action btn-choice-card" data-primary="${b}" style="margin-bottom: 8px; text-align: left; padding: 8px 12px;">
             <div style="font-weight: bold; font-size: 13px;">${branchTitle}</div>
             ${branchDesc ? `<div style="font-size: 11px; opacity: 0.85; margin-top: 2px;">${branchDesc}</div>` : ""}
-            ${branchNoradWarn}
+            ${branchDangerWarn}${branchNoradWarn}
           </button>
         `;
       });

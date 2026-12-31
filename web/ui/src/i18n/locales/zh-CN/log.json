@@ -196,5 +196,8 @@
     "drawsKnown_other": "{{side}}抽取 {{count}} 张牌（{{other}}已知）：{{cards}}",
     "newEra": "将新时期的 {{n}} 张牌洗入牌堆",
     "reshuffled": "将弃牌堆中的 {{n}} 张牌重新洗入牌堆"
+  },
+  "rider": {
+    "vp": "{{card}}：{{side}} +{{vp}} 胜利点数"
   }
 }
