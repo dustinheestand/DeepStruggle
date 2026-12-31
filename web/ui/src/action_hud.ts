@@ -163,11 +163,13 @@ function noradCoupBannerHtml(): string {
   return `<div class="norad-alert">${t("hud:norad.coupBanner")}</div>`;
 }
 
-/** Inline amber warning for nonlocal VP riders (Flower Power, Yuri & Samantha, U-2, We Will Bury You). */
+/** Inline amber warning for nonlocal VP riders & down-a-card North Sea Oil Event. */
 function vpWarnInlineHtml(kind: PlayModeVpWarn): string {
   const key = kind === "flowerPower" ? "hud:warn.flowerPowerMode"
     : kind === "yuri" ? "hud:warn.yuriMode"
     : kind === "u2" ? "hud:warn.u2Mode"
+    : kind === "northSeaOilNoCard" ? "hud:warn.northSeaOilNoCardMode"
+    : kind === "northSeaOilChina" ? "hud:warn.northSeaOilChinaMode"
     : "hud:warn.wwbyMode";
   return `<div class="cmc-inline-warn">${t(key)}</div>`;
 }

@@ -27,7 +27,8 @@ import { ActionHud } from "../action_hud";
 import { ConfirmModalSpec, confirmModalHtml } from "../confirm_modal";
 import { cmcPayoffDecision } from "../game/cmc";
 import {
-  activeTrap, flowerPowerApplies, isTrapDiscardChoice, stepConfirmSpec, wouldLoseToHeldScoring,
+  NORTH_SEA_OIL_ID, activeTrap, cardParityOf, flowerPowerApplies, handSizeOf, isTrapDiscardChoice,
+  northSeaOilDownCardWarn, stepConfirmSpec, wouldLoseToHeldScoring,
 } from "../game/warnings";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
@@ -1925,6 +1926,23 @@ class PlayApp {
       : s.current_phase_name === "HEADLINE" && s.headline_stage === 0 ? ""
       : (s.phasing_player === "US" || s.phasing_player === "USSR" ? s.phasing_player : "");
     const china = s.china_card;
+    const cardTrackHtml = (() => {
+      const usP = cardParityOf(s, "US");
+      const ussrP = cardParityOf(s, "USSR");
+      if (!usP && !ussrP) return "";
+      const fmtSide = (side: Seat, p: typeof usP) => {
+        const n = p ? p.hand : handSizeOf(s, side);
+        const cls = sideCls(side);
+        if (p && p.down >= 1) {
+          const title = escapeHtml(t("app:play.cardsDownTitle", {
+            side: sideName(side), down: p.down, hand: p.hand, regular: p.regularLeft,
+          }));
+          return `<span class="trk-card-down${p.down >= 2 ? " trk-card-short" : ""}" title="${title}"><span class="${cls}">${n}</span> <span class="trk-card-delta">−${p.down}</span></span>`;
+        }
+        return `<span class="${cls}">${n}</span>`;
+      };
+      return `<span class="trk trk-cards">${t("app:play.cards")} ${fmtSide("US", usP)}/${fmtSide("USSR", ussrP)}</span>`;
+    })();
     document.getElementById("play-tracks")!.innerHTML = `
       <div class="trk-row">
         <span class="trk"><b>T${s.turn}</b> ${round}${side ? ` <span class="${sideCls(side)}">${sideName(side)}</span>` : ""}</span>
@@ -1934,6 +1952,7 @@ class PlayApp {
       <div class="trk-row trk-small">
         <span class="trk">${t("app:play.milOps")} <span class="us">${s.mil_ops.US}</span>/<span class="ussr">${s.mil_ops.USSR}</span> <span class="play-dim">${t("app:play.of", { n: s.defcon })}</span></span>
         <span class="trk">${t("app:play.space")} <span class="us">${s.space.US}</span>/<span class="ussr">${s.space.USSR}</span></span>
+        ${cardTrackHtml}
         <span class="trk">${t("app:play.china")} <span class="${sideCls(china.holder)}">${sideName(china.holder)}</span>${china.playable ? "" : ` <span class="play-dim">${t("app:play.faceDown")}</span>`}</span>
       </div>`;
   }
@@ -2898,6 +2917,11 @@ class PlayApp {
       warns.push(`<div class="card-sheet-warn">${t("app:play.trapCardNote", { trap: escapeHtml(trapLabel) })}</div>`);
     } else if (playable && flowerPowerApplies(s, decider, id)) {
       warns.push(`<div class="card-sheet-warn">${t("app:play.flowerPowerCardNote")}</div>`);
+    } else if (playable && id === NORTH_SEA_OIL_ID) {
+      const nso = northSeaOilDownCardWarn(s, decider);
+      if (nso) {
+        warns.push(`<div class="card-sheet-warn">${t(nso === "needsChina" ? "hud:warn.northSeaOilChinaMode" : "hud:warn.northSeaOilNoCardMode")}</div>`);
+      }
     }
     const playBtnText = trapDiscard
       ? t("app:play.discardForTrap", { card: escapeHtml(cardName(id, c.name)) })

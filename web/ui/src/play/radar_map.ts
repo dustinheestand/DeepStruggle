@@ -54,9 +54,11 @@ const EUROPE_DIVIDE_POINTS: ReadonlyArray<[number, number]> = [
 
 /**
  * Cartographic continent delimiter lines threading cleanly through the gaps between neighboring
- * scoring regions (CA/SA, Europe/Africa, Europe/Middle East, Africa/Middle East, Middle East/Asia).
+ * scoring regions (EU/CA, CA/SA, Europe/Africa, Europe/Middle East, Africa/Middle East, ME/Asia).
  */
 const CONTINENT_BORDER_POLYLINES: ReadonlyArray<{ id: string; pts: ReadonlyArray<[number, number]> }> = [
+  // Europe (Canada) <-> Central America (USA / Mexico / Cuba / Haiti / DR), joining eu-af cleanly
+  { id: "eu-ca", pts: [[52, 196], [255, 196], [292, 262], [318, 262]] },
   // Central America <-> South America (between Costa Rica/Panama/Haiti/DR and Ecuador/Colombia/Venezuela)
   { id: "ca-sa", pts: [[78, 408], [176, 408], [190, 396], [190, 366], [276, 366]] },
   // Europe <-> Africa across the Mediterranean (between Spain/Italy and Morocco/Algeria/Tunisia)

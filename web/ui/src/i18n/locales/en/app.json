@@ -99,6 +99,8 @@
     "milOps": "Mil Ops",
     "of": "of {{n}}",
     "space": "Space",
+    "cards": "Cards",
+    "cardsDownTitle": "{{side}} is down {{down}} card(s) ({{hand}} in hand for {{regular}} regular plays)",
     "china": "China",
     "faceDown": "(face down)",
     "wins": "{{side}} wins",

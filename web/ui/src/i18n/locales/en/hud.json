@@ -226,7 +226,14 @@
     "yuriBody": "Yuri and Samantha is active this turn. Attempting {{step}} immediately awards USSR +1 VP.",
     "u2Eyebrow": "U-2 Incident · USSR +1 VP",
     "u2Title": "U-2 Incident gives USSR +1 VP",
-    "u2Body": "U-2 Incident is active this turn. Playing UN Intervention as its Event immediately awards USSR +1 VP."
+    "u2Body": "U-2 Incident is active this turn. Playing UN Intervention as its Event immediately awards USSR +1 VP.",
+    "northSeaOilNoCardMode": "⚠ You're down a card — you won't have a card for the 8th Action Round (Event only prevents OPEC).",
+    "northSeaOilChinaMode": "⚠ You're down a card — using the 8th Action Round will require playing The China Card.",
+    "northSeaOilEyebrow": "North Sea Oil · Down a card",
+    "northSeaOilNoCardTitle": "No card left for 8th Action Round",
+    "northSeaOilChinaTitle": "8th Action Round needs The China Card",
+    "northSeaOilNoCardBody": "You are down a card ({{hand}} cards for {{regular}} regular plays), so playing North Sea Oil for its Event leaves no card to play on Action Round 8 — it will only prevent OPEC.",
+    "northSeaOilChinaBody": "You are down a card ({{hand}} cards for {{regular}} regular plays), so using Action Round 8 from North Sea Oil will require playing The China Card this turn."
   },
   "blocked": {
     "campDavid": "Event prevented by Camp David Accords.",

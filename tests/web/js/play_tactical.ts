@@ -7,6 +7,11 @@ import { redactState } from "../../../web/ui/src/game/view";
 import { startOnlineGame } from "../../../web/ui/src/game/online_session";
 import { MAP_METADATA } from "../../../web/ui/src/metadata";
 import {
+  NORTH_SEA_OIL_ID,
+  cardParityOf,
+  northSeaOilDownCardWarn,
+} from "../../../web/ui/src/game/warnings";
+import {
   ANGOLA_ID,
   CANADA_ID,
   JAPAN_ID,
@@ -78,7 +83,10 @@ function freshBoard(): GameState {
   base.discard_pile = [1, 2, 3, 37, 38, 79, 81];
   base.removed_pile = [];
   base.unavailable_cards = [];
-  base.hands = { US: [], USSR: [] };
+  // Normal Turn 4 AR2 US-phasing parity: US has 6 ARs left + 1 hold = 7 cards; USSR has 5 ARs left + 1 hold = 6 cards.
+  base.hands = { US: [10, 11, 12, 13, 14, 15, 16], USSR: [17, 18, 19, 20, 21, 22] };
+  base.decision_context.pending_op_card = 0;
+  base.decision_context.resolving_card = 0;
   return base;
 }
 
@@ -220,6 +228,35 @@ const checks: Record<string, boolean> = {};
   setInf(domS, "India", 3, 0); // US adjacent to Pakistan (which USSR holds at exact stab 2/0)
   checks.symmetricChinaCardOpportunity = chinaCardTargetsFor(redactState(domS, "US"), "US").includes(PAKISTAN_ID)
     && computeStateAlarms(redactState(domS, "US"), scoresDom, "US").some(a => a.id === "china-card-opportunity");
+
+  // 6b. Symmetric card-count deficit ("down a card") alarms & North Sea Oil Event warning.
+  const cardS = freshBoard(); // T4 AR2 US phasing: normal US=7 (6 left+1 hold), USSR=6 (5 left+1 hold)
+  checks.normalParityNoDeficit = cardParityOf(redactState(cardS, "US"), "US")?.down === 0
+    && cardParityOf(redactState(cardS, "US"), "USSR")?.down === 0
+    && northSeaOilDownCardWarn(redactState(cardS, "US"), "US") === null;
+
+  // Drop US down 1 card (6 cards for 6 regular ARs -> 0 hold card).
+  cardS.hands.US = [NORTH_SEA_OIL_ID, 11, 12, 13, 14, 15];
+  const usDown1 = redactState(cardS, "US");
+  const ussrSeesUsDown1 = redactState(cardS, "USSR");
+  checks.usDown1Parity = cardParityOf(usDown1, "US")?.down === 1
+    && cardParityOf(ussrSeesUsDown1, "US")?.down === 1;
+  checks.usDown1AlarmForUs = computeStateAlarms(usDown1, engine.regionScores(cardS), "US")
+    .some(a => a.id === "cards-down-me" && a.tone === "warn" && a.label.includes("down 1 card"));
+  checks.usDown1AlarmForUssr = computeStateAlarms(ussrSeesUsDown1, engine.regionScores(cardS), "USSR")
+    .some(a => a.id === "cards-down-opp" && a.tone === "info" && a.label.includes("US down 1 card"));
+  checks.nsoWarnsNoCard = northSeaOilDownCardWarn(usDown1, "US") === "noCard";
+
+  // With playable US China Card while down 1 card -> warns AR8 requires China Card.
+  cardS.china_card = { holder: "US", playable: true };
+  checks.nsoWarnsNeedsChina = northSeaOilDownCardWarn(redactState(cardS, "US"), "US") === "needsChina";
+
+  // Down 2 cards -> danger alarm ("1 AR short") and noCard even with China Card.
+  cardS.hands.US = [NORTH_SEA_OIL_ID, 11, 12, 13, 14];
+  const usDown2 = redactState(cardS, "US");
+  checks.usDown2DangerAlarm = computeStateAlarms(usDown2, engine.regionScores(cardS), "US")
+    .some(a => a.id === "cards-down-me" && a.tone === "danger" && a.label.includes("1 AR short"));
+  checks.nsoDown2NoCardEvenWithChina = northSeaOilDownCardWarn(usDown2, "US") === "noCard";
 }
 
 // 7. Scan Lenses: Actionable Fragile + Live Cards (fog-of-war invariant: deck vs opp hand gives identical hits!).
@@ -273,7 +310,7 @@ const checks: Record<string, boolean> = {};
   const sUssrDecol = structuredClone(sDeck);
   sUssrDecol.card_locations["30"] = "HAND_USSR_UNKNOWN";
   sUssrDecol.discard_pile = sUssrDecol.discard_pile.filter(x => x !== 30);
-  sUssrDecol.hands.USSR = [30];
+  sUssrDecol.hands.USSR = [...sUssrDecol.hands.USSR, 30];
   const fragileUssrWithDecol = computeLens("fragile", redactState(sUssrDecol, "USSR"), "USSR", new Map());
   checks.fragileAngolaUssrYesWithDecol = fragileUssrWithDecol.hits.has(ANGOLA_ID)
     && (fragileUssrWithDecol.hits.get(ANGOLA_ID)?.reasons.some(r => r.cardId === 30) ?? false);
@@ -306,7 +343,8 @@ const checks: Record<string, boolean> = {};
   checks.radarRendersAll84Countries = nodeMatches.length === 84;
   checks.radarDrawsPartialDash = radarSvg.includes('stroke-dasharray="4 2"');
   checks.radarDrawsAlarmRing = radarSvg.includes("radar-ring-alarm");
-  checks.radarHasAll5ContinentBorders = (radarSvg.match(/class="radar-continent-border"/g) || []).length === 5;
+  checks.radarHasAll6ContinentBorders = (radarSvg.match(/class="radar-continent-border"/g) || []).length === 6
+    && radarSvg.includes('data-border="eu-ca"');
   checks.radarWrapsUsJapanPacific = radarSvg.includes('class="radar-pacific"') && !radarSvg.includes('x1="85" y1="230" x2="945" y2="280"');
 
   const caPos = MAP_METADATA.countries.find(c => c.id === CANADA_ID)!.pos!;
@@ -319,7 +357,8 @@ const checks: Record<string, boolean> = {};
   checks.fullBoardAll84 = (fullLabelFree.match(/data-fb-country="/g) || []).length === 84;
   checks.fullBoardLabelFreeHasNumbersNoCodes = fullLabelFree.includes(">5<") && !fullLabelFree.includes(">WG<");
   checks.fullBoardCodesToggleAddsAbbr = fullWithCodes.includes(">WG<");
-  checks.fullBoardHasContinentBordersAndPacific = (fullLabelFree.match(/class="radar-continent-border"/g) || []).length === 5
+  checks.fullBoardHasContinentBordersAndPacific = (fullLabelFree.match(/class="radar-continent-border"/g) || []).length === 6
+    && fullLabelFree.includes('data-border="eu-ca"')
     && !fullLabelFree.includes('x1="85" y1="230" x2="945" y2="280"');
 }
 

@@ -107,8 +107,24 @@ button.chip-effect { font: inherit; font-size: 12px; color: var(--text); border:
 }
 .trk-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; }
 .trk-row + .trk-row { margin-top: 2px; }
-.trk-small { font-size: 13px; }
+.trk-small { font-size: 13px; gap: 2px 10px; }
 .trk b { font-weight: 700; }
+.trk-card-down {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.22);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  font-weight: 700;
+}
+.trk-card-down.trk-card-short {
+  background: rgba(220, 38, 38, 0.28);
+  border-color: rgba(248, 113, 113, 0.8);
+}
+.trk-card-delta { font-size: 11px; color: #fde68a; font-weight: 800; }
+.trk-card-short .trk-card-delta { color: #fecaca; }
 .defcon b { padding: 0 5px; border-radius: 4px; }
 .defcon-5 b { background: #1f6f3f; }
 .defcon-4 b { background: #3f6f1f; }

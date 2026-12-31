@@ -2110,6 +2110,78 @@ def test_experimental_settings_alarms_bg_strips_and_pins_on_play_page(play_phone
     assert "NORAD (armed)" in play_phone.locator(".effects .chip-effect[data-effect='NORAD_ACTIVE']").inner_text()
 
 
+def test_down_a_card_header_alarms_and_north_sea_oil_warning(play_phone: Any) -> None:
+    """Being down a card surfaces in the always-visible Cards header track and symmetric Attention
+    alarms for both players, and playing North Sea Oil for its Event warns inline and asks for
+    confirmation when US has no spare card for an 8th Action Round."""
+    card_ids = {c["name"]: c["id"] for c in json.loads(Path("rules/cards.json").read_text())}
+    north_sea_oil = card_ids["North Sea Oil"]
+    play_phone.click("[data-open-settings]")
+    play_phone.wait_for_selector(".settings-sheet")
+    play_phone.click(".settings-sheet input[data-play-pref='alarms']")
+    play_phone.click(".settings-sheet [data-close-sheet]")
+
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 8
+    save["action_round"] = 2
+    save["phasing_player"] = int(ts.Player.US)
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.US)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+    save["ctx_stack"][0]["resolving_card"] = 0
+    save["china_card_holder"] = int(ts.Player.USSR)
+    save["china_card_playable"] = 0
+    # Put 6 cards in US hand on T8 AR2 (6 regular ARs left -> down 1 card, 0 hold) and 6 in USSR hand (5 left -> normal).
+    us_hand = int(ts.hand_of(ts.Player.US))
+    ussr_hand = int(ts.hand_of(ts.Player.USSR))
+    discard = int(ts.CardLocation.DISCARD_PILE)
+    for cid in range(1, 111):
+        if save["card_locations"][cid] in (us_hand, int(ts.CardLocation.HAND_US_KNOWN), ussr_hand, int(ts.CardLocation.HAND_USSR_KNOWN)):
+            save["card_locations"][cid] = discard
+    for cid in (north_sea_oil, 10, 11, 12, 13, 14):
+        save["card_locations"][cid] = us_hand
+    for cid in (15, 16, 17, 18, 19, 20):
+        save["card_locations"][cid] = ussr_hand
+    st = ts.state_from_save_dict(save)
+    _load(play_phone, st)
+
+    # Always-visible Cards track highlights US down 1 (−1) without highlighting normal USSR.
+    cards_trk = play_phone.locator("#play-tracks .trk-cards")
+    assert cards_trk.is_visible()
+    assert cards_trk.locator(".trk-card-down").count() == 1
+    assert "−1" in cards_trk.locator(".trk-card-down").inner_text()
+    assert "You're down 1 card (0 hold)" in play_phone.locator(".alarms-strip").inner_text()
+
+    # Opponent (USSR) sees the symmetric alert that US is down 1 card.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.replayActive = true;
+      app.replayStep = 0;
+      app.replaySide = "USSR";
+      app.update(false);
+    }""")
+    assert "US down 1 card (0 hold)" in play_phone.locator(".alarms-strip").inner_text()
+    assert play_phone.locator("#play-tracks .trk-cards .trk-card-down").count() == 1
+    play_phone.evaluate("() => { window.__play.replayActive = false; window.__play.update(false); }")
+
+    # Tapping North Sea Oil in hand warns inside the card sheet, inside Resolve the Event, and confirms before playing.
+    play_phone.click(f"#play-decision-cards button[data-card='{north_sea_oil}']")
+    play_phone.wait_for_selector("#play-sheet .card-sheet")
+    assert "down a card" in play_phone.locator("#play-sheet .card-sheet-warn").inner_text()
+    play_phone.click(f"#play-sheet button[data-play='{north_sea_oil}']")
+    play_phone.wait_for_selector("#decision-body button[data-primary='0']")
+    assert "down a card" in play_phone.locator("#decision-body button[data-primary='0'] .cmc-inline-warn").inner_text()
+    # Ops button does not get the Event warning.
+    assert play_phone.locator("#decision-body button[data-primary='2'] .cmc-inline-warn").count() == 0
+    # Clicking Resolve the Event opens the confirmation modal; Cancel aborts cleanly.
+    play_phone.click("#decision-body button[data-primary='0']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-reveal")
+    modal_text = play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    assert "North Sea Oil" in modal_text and "8th Action Round" in modal_text, modal_text
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+    assert play_phone.locator("#decision-body button[data-primary='0']").is_visible()
+
+
 def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_phone: Any) -> None:
     """Global Tactical Radar renders all 84 label-free nodes with continent borders and Pacific
     US-Japan wrap, supports hold-and-drag Magnifying Loupe inspection, switches Scan Lenses
@@ -2162,10 +2234,11 @@ def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_ph
     # Symmetric Domination break alert for US while Asia Scoring is live.
     assert "1 from breaking USSR Dom" in play_phone.locator(".alarms-strip").inner_text()
 
-    # Radar renders all 84 countries, 5 continent borders, Pacific US-Japan wrap (no cross-map chord), zero overflow.
+    # Radar renders all 84 countries, 6 continent borders (including EU/CA), Pacific US-Japan wrap, zero overflow.
     play_phone.wait_for_selector(".radar-card svg.radar-svg")
     assert play_phone.locator(".radar-svg .rnode").count() == 84
-    assert play_phone.locator(".radar-svg .radar-continent-border").count() == 5
+    assert play_phone.locator(".radar-svg .radar-continent-border").count() == 6
+    assert play_phone.locator(".radar-svg .radar-continent-border[data-border='eu-ca']").count() == 1
     assert play_phone.locator(".radar-svg .radar-pacific").count() == 1
     assert 'x1="85" y1="230" x2="945" y2="280"' not in play_phone.locator(".radar-svg").inner_html()
     assert play_phone.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -2227,7 +2300,8 @@ def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_ph
     play_phone.click("[data-radar-expand]")
     play_phone.wait_for_selector("#play-fullboard:not(.hidden) svg.fullboard-svg")
     assert play_phone.locator("#play-fullboard .fb-node").count() == 84
-    assert play_phone.locator("#play-fullboard .radar-continent-border").count() == 5
+    assert play_phone.locator("#play-fullboard .radar-continent-border").count() == 6
+    assert play_phone.locator("#play-fullboard .radar-continent-border[data-border='eu-ca']").count() == 1
     assert play_phone.locator("#play-fullboard .radar-pacific").count() == 1
     assert "WG" not in (play_phone.locator("#play-fullboard svg.fullboard-svg").text_content() or "")
     play_phone.click("#play-fullboard [data-fb-codes]")

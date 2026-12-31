@@ -23,6 +23,7 @@ import { ReplayStep } from "../replay_controls";
 import { CountryNode, GameState, RegionScores } from "../types";
 import { ABBR } from "./region_map";
 import { REGIONS, SCORING_CARDS, Side, cardWhere, countriesById, roundsIn } from "./summary";
+import { cardParityOf } from "../game/warnings";
 
 const CARD_BY_NAME = new Map(CARDS_METADATA.map(c => [c.name, c]));
 const COUNTRY_BY_NAME = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
@@ -207,8 +208,8 @@ export function canLegallyCoup(state: GameState, byId: Map<number, CountryNode>,
   const enemy = opp(actor);
   // Must have opponent influence to coup.
   if (sideInf(node, enemy) <= 0) return false;
-  // Cuban Missile Crisis makes coups suicidal unless paid off first.
-  if ((actor === "US" && hasFlag(state, "CMC_ACTIVE_US")) || (actor === "USSR" && hasFlag(state, "CMC_ACTIVE_USSR"))) {
+  // Cuban Missile Crisis makes coups suicidal unless paid off first (CMC_ACTIVE_USSR targets US; CMC_ACTIVE_US targets USSR).
+  if ((actor === "US" && hasFlag(state, "CMC_ACTIVE_USSR")) || (actor === "USSR" && hasFlag(state, "CMC_ACTIVE_US"))) {
     return false;
   }
   const defcon = state.defcon ?? 5;
@@ -443,6 +444,42 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
         detail: `You need ${deficit} more Military Ops before turn end or lose ${deficit} VP.`,
       });
     }
+  }
+
+  // 2b. Symmetric card-count deficit ("down a card" — 0 hold card or short regular ARs).
+  const myParity = cardParityOf(shown, me);
+  if (myParity && myParity.down >= 1) {
+    const k = myParity.down;
+    const cc = myParity.hasPlayableChina ? " · +CC" : "";
+    const shortArs = k - 1;
+    alarms.push({
+      id: "cards-down-me",
+      tone: k >= 2 ? "danger" : "warn",
+      priority: k >= 2 ? 92 : 79,
+      label: k === 1
+        ? `You're down 1 card (0 hold${cc})`
+        : `You're down ${k} cards (${shortArs} AR${shortArs === 1 ? "" : "s"} short${cc})`,
+      detail: k === 1
+        ? `You have ${myParity.hand} cards for ${myParity.regularLeft} regular plays — no spare card to hold or play an 8th AR${myParity.hasPlayableChina ? " unless you play The China Card" : ""}.`
+        : `You have ${myParity.hand} cards for ${myParity.regularLeft} regular plays — you will run out of cards before turn end${myParity.hasPlayableChina ? " (The China Card covers 1 AR)" : ""}.`,
+    });
+  }
+  const oppParity = cardParityOf(shown, enemy);
+  if (oppParity && oppParity.down >= 1) {
+    const k = oppParity.down;
+    const cc = oppParity.hasPlayableChina ? " · +CC" : "";
+    const shortArs = k - 1;
+    alarms.push({
+      id: "cards-down-opp",
+      tone: "info",
+      priority: k >= 2 ? 75 : 68,
+      label: k === 1
+        ? `${enemy} down 1 card (0 hold${cc})`
+        : `${enemy} down ${k} cards (${shortArs} AR${shortArs === 1 ? "" : "s"} short${cc})`,
+      detail: k === 1
+        ? `${enemy} has ${oppParity.hand} cards for ${oppParity.regularLeft} regular plays — no spare card to hold a bad event or play an 8th AR${oppParity.hasPlayableChina ? " without The China Card" : ""}.`
+        : `${enemy} has ${oppParity.hand} cards for ${oppParity.regularLeft} regular plays — short ${shortArs} regular Action Round${shortArs === 1 ? "" : "s"}${oppParity.hasPlayableChina ? " (The China Card covers 1 AR)" : ""}.`,
+    });
   }
 
   // 3. Symmetric face-up China Card exposure (opponent's threat OR your own opportunity).

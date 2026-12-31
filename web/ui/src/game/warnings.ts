@@ -20,7 +20,7 @@ import { num } from "../html";
 import { cardName, sideName, t } from "../i18n";
 import { ConfirmModalSpec } from "../confirm_modal";
 import { GameState, MicroAction } from "../types";
-import { cmcActionConsequence, cmcConfirmSpec } from "./cmc";
+import { CMC_CARD_ID, cmcActionConsequence, cmcConfirmSpec } from "./cmc";
 import { noradActionConsequence, noradConfirmSpec, noradStepTriggered } from "./norad";
 
 const cardId = (name: string): number => CARDS_METADATA.find(c => c.name === name)?.id ?? -1;
@@ -54,6 +54,7 @@ export const WARGAMES_ID = cardId("Wargames");
 export const SOLIDARITY_ID = cardId("Solidarity");
 export const IRAN_IRAQ_WAR_ID = cardId("Iran-Iraq War");
 export const STAR_WARS_ID = cardId("Star Wars");
+export const NORTH_SEA_OIL_ID = cardId("North Sea Oil");
 export const YURI_AND_SAMANTHA_ID = cardId("Yuri and Samantha");
 export const CHINA_CARD_ID = cardId("The China Card");
 
@@ -95,6 +96,99 @@ export function roundsInTurn(s: Pick<GameState, "turn" | "flags" | "space">, sid
   const eighth = (side === "US" && (s.flags || []).includes("NORTH_SEA_OIL_ACTIVE"))
     || (s.space[side] >= 8 && s.space[other] < 8);
   return eighth ? 8 : 7;
+}
+
+/** Total public card count in `side`'s hand (known + hidden; excludes The China Card). */
+export function handSizeOf(state: GameState, side: "US" | "USSR"): number {
+  return (state.hands?.[side]?.length ?? 0) + (state.hidden_cards?.[side] ?? 0);
+}
+
+export interface CardParity {
+  /** Total cards currently in `side`'s hand (visible + hidden, excluding The China Card). */
+  hand: number;
+  /** Mandatory regular plays left this turn for `side` (Headline if not yet removed + regular ARs 1..6/7). */
+  regularLeft: number;
+  /** Projected held cards at turn end under normal 1-card/AR play (`hand - regularLeft`; 1 = normal parity). */
+  surplus: number;
+  /** Cards below normal 1-card-hold parity (`Math.max(0, 1 - surplus)`): 0 = even/up, 1 = down 1 card (0 hold), 2+ = short ARs. */
+  down: number;
+  /** Whether `side` currently holds The China Card face up & playable. */
+  hasPlayableChina: boolean;
+}
+
+/**
+ * Exact turn card-count parity for `side` during HEADLINE and ACTION_ROUND, using only public
+ * hand sizes (`handSizeOf`). Returns null during SETUP, GAME_OVER, or turn-end Space Box 6 discard.
+ */
+export function cardParityOf(state: GameState, side: "US" | "USSR"): CardParity | null {
+  if (state.is_terminal) return null;
+  const phase = state.current_phase_name || state.phase_name || "";
+  if (phase !== "HEADLINE" && phase !== "ACTION_ROUND") return null;
+  const ctx = state.decision_context;
+  const L = engineLayout();
+  const rCard = num(ctx?.resolving_card || 0);
+  if (L && rCard === L.card_ids.EAGLE_BEAR_LANDED_DISCARD) return null;
+  if (rCard === 111) return null; // fallback if layout not loaded
+
+  const baseARs = num(state.turn) <= 3 ? 6 : 7;
+  const hand = handSizeOf(state, side);
+  const hasPlayableChina = state.china_card?.holder === side && !!state.china_card?.playable;
+  let regularLeft = 0;
+
+  if (phase === "HEADLINE") {
+    const stage = num(state.headline_stage || 0);
+    // Stage 0: neither headline has left hand yet (1 HL + baseARs). Stage >= 1: both already left hands.
+    regularLeft = stage === 0 ? 1 + baseARs : baseARs;
+  } else {
+    const ar = Math.max(1, num(state.action_round || 1));
+    const phasing = state.phasing_player;
+    const pCard = num(ctx?.pending_op_card || 0);
+    if (ar > baseARs) {
+      // Optional 8th AR (North Sea Oil / Space Box 8). If the phasing side already discarded their AR8
+      // card while resolving its Event, they intentionally spent their hold card — don't flag a deficit.
+      if (side === phasing && pCard > 0 && pCard !== CHINA_CARD_ID && !(state.hands?.[side] || []).includes(pCard)) {
+        return null;
+      }
+      regularLeft = 0;
+    } else if (side === "US" && phasing === "USSR") {
+      regularLeft = baseARs - ar + 1;
+    } else if (side === "USSR" && phasing === "US") {
+      regularLeft = baseARs - ar;
+    } else if (side === phasing) {
+      if (pCard === CHINA_CARD_ID) {
+        regularLeft = baseARs - ar;
+      } else if (pCard > 0) {
+        // Card still in hand during SELECT_PLAY_MODE / Ops, or already removed during Event / Grain Sales.
+        const stillInHand = (state.hands?.[side] || []).includes(pCard);
+        regularLeft = stillInHand ? baseARs - ar + 1 : baseARs - ar;
+      } else if (rCard > 0 && rCard !== CMC_CARD_ID) {
+        // Mid-AR or end-of-AR event resolution (e.g. NORAD) after the AR card already left hand.
+        regularLeft = baseARs - ar;
+      } else {
+        regularLeft = baseARs - ar + 1;
+      }
+    } else {
+      regularLeft = Math.max(0, baseARs - ar + 1);
+    }
+  }
+
+  const surplus = hand - regularLeft;
+  const down = Math.max(0, 1 - surplus);
+  return { hand, regularLeft, surplus, down, hasPlayableChina };
+}
+
+export type NorthSeaOilWarn = "noCard" | "needsChina";
+
+/**
+ * Non-null when the US is down a card and playing North Sea Oil for its Event won't yield a spare
+ * card for Action Round 8 (or will require spending The China Card to use AR8).
+ */
+export function northSeaOilDownCardWarn(state: GameState, player: string): NorthSeaOilWarn | null {
+  if (state.is_terminal || player !== "US") return null;
+  if (hasFlag(state, "NORTH_SEA_OIL_ACTIVE")) return null;
+  const p = cardParityOf(state, "US");
+  if (!p || p.down < 1) return null;
+  return p.hasPlayableChina && p.down === 1 ? "needsChina" : "noCard";
 }
 
 // ---- Traps, forced plays & start-of-round alerts ------------------------------------------------
@@ -242,9 +336,9 @@ export function playModeDanger(
   return null;
 }
 
-export type PlayModeVpWarn = "flowerPower" | "yuri" | "u2" | "weWillBuryYou";
+export type PlayModeVpWarn = "flowerPower" | "yuri" | "u2" | "weWillBuryYou" | "northSeaOilNoCard" | "northSeaOilChina";
 
-/** Nonlocal VP-penalty warnings applicable to a `SELECT_PLAY_MODE` button. */
+/** Nonlocal VP-penalty and card-count warnings applicable to a `SELECT_PLAY_MODE` button. */
 export function playModeVpWarns(
   state: GameState,
   player: string,
@@ -267,6 +361,11 @@ export function playModeVpWarns(
     weWillBuryYouPending(state, player)
   ) {
     out.push("weWillBuryYou");
+  }
+  if (modeName === "EVENT" && pendingCardId === NORTH_SEA_OIL_ID) {
+    const nso = northSeaOilDownCardWarn(state, player);
+    if (nso === "noCard") out.push("northSeaOilNoCard");
+    else if (nso === "needsChina") out.push("northSeaOilChina");
   }
   return out;
 }
@@ -554,6 +653,30 @@ export function stepConfirmSpec(inp: StepConfirmInput): ConfirmModalSpec | null 
     };
   }
 
+  // 6e. North Sea Oil for Event (or Headline) when US is down a card (no spare card for AR8).
+  const nsoOnPlayMode = dType === L.decision_types.SELECT_PLAY_MODE && !confirmDone
+    && primary === L.resolutions.EVENT && num(ctx.pending_op_card) === NORTH_SEA_OIL_ID;
+  const nsoOnHeadline = dType === L.decision_types.SELECT_CARD && !confirmDone
+    && before.current_phase_name === "HEADLINE" && primary === NORTH_SEA_OIL_ID;
+  if (nsoOnPlayMode || nsoOnHeadline) {
+    const nso = northSeaOilDownCardWarn(before, decider);
+    const p = nso ? cardParityOf(before, "US") : null;
+    if (nso && p) {
+      return {
+        tone: "reveal",
+        eyebrow: t("hud:warn.northSeaOilEyebrow"),
+        title: t(nso === "needsChina" ? "hud:warn.northSeaOilChinaTitle" : "hud:warn.northSeaOilNoCardTitle"),
+        body: t(nso === "needsChina" ? "hud:warn.northSeaOilChinaBody" : "hud:warn.northSeaOilNoCardBody", {
+          hand: p.hand,
+          regular: p.regularLeft,
+        }),
+        ...(revealNote ? { note: revealNote } : {}),
+        okLabel: okWithReveal,
+        cancelLabel: t("app:play.confirm.cancel"),
+      };
+    }
+  }
+
   // 7. Online die roll / unseen card reveal.
   if (online && random) {
     return {
@@ -650,6 +773,28 @@ export function staticConfirmSpec(state: GameState, action: MicroAction): Confir
       okLabel: t("app:play.confirm.continue"),
       cancelLabel: t("app:play.confirm.cancel"),
     };
+  }
+
+  // North Sea Oil Event / Headline while down a card.
+  const nsoStatic = (
+    (dType === L.decision_types.SELECT_PLAY_MODE && !confirmDone && primary === L.resolutions.EVENT && num(ctx.pending_op_card) === NORTH_SEA_OIL_ID) ||
+    (dType === L.decision_types.SELECT_CARD && !confirmDone && state.current_phase_name === "HEADLINE" && primary === NORTH_SEA_OIL_ID)
+  ) ? northSeaOilDownCardWarn(state, decider) : null;
+  if (nsoStatic) {
+    const p = cardParityOf(state, "US");
+    if (p) {
+      return {
+        tone: "reveal",
+        eyebrow: t("hud:warn.northSeaOilEyebrow"),
+        title: t(nsoStatic === "needsChina" ? "hud:warn.northSeaOilChinaTitle" : "hud:warn.northSeaOilNoCardTitle"),
+        body: t(nsoStatic === "needsChina" ? "hud:warn.northSeaOilChinaBody" : "hud:warn.northSeaOilNoCardBody", {
+          hand: p.hand,
+          regular: p.regularLeft,
+        }),
+        okLabel: t("app:play.confirm.continue"),
+        cancelLabel: t("app:play.confirm.cancel"),
+      };
+    }
   }
 
   return null;
