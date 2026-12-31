@@ -2276,6 +2276,7 @@ def build_narrative_data(
         opp_side=opp_side,
         has_opp_pbp=opp_pbp is not None,
         luck=pbp.get("luck"),
+        opp_luck=opp_pbp.get("luck") if opp_pbp else None,
         games=pbp.get("games"),
         pbp_chunks=pbp["data"]["chunks"],
         final=pbp["data"]["final"],
@@ -2349,6 +2350,7 @@ h3{font-size:15px;margin:14px 0 6px}
 .mute{color:var(--mute)}.small{font-size:12.5px}.xs{font-size:11.5px}
 .r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}.z{color:var(--zero);font-weight:400}.cnt{white-space:nowrap}
 .pos{color:var(--ok);font-weight:600}.neg{color:var(--ussr);font-weight:600}
+.luck-sub{display:block;font-size:10.5px;color:var(--mute);font-weight:400;line-height:1.25}
 .nav{position:sticky;top:0;z-index:10;background:var(--nav-bg);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);margin:0 -22px 16px;padding:8px 22px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .nav a{padding:3px 9px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--ink);background:var(--pill-bg);border:1px solid transparent}
 .nav a:hover{background:var(--pill-hover);text-decoration:none}
@@ -3405,6 +3407,10 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     reviewer = doc["reviewer"]
     turns: List[Dict[str, Any]] = doc["turns"]
     luck = doc.get("luck")
+    opp_luck = doc.get("opp_luck")
+    opp_luck_by_turn: Dict[int, Dict[str, Any]] = (
+        {int(r["turn"]): r for r in (opp_luck.get("by_turn") or [])} if opp_luck else {}
+    )
     cards_by_name: Dict[str, Dict[str, Any]] = {str(c["name"]): c for c in cards.values()}
     countries_ordered: List[Dict[str, Any]] = list(countries.values())
     cid_by_name: Dict[str, int] = {str(c["name"]): i for i, c in enumerate(countries_ordered)}
@@ -3457,8 +3463,9 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     out.append(
         "<details style='margin-bottom:10px'><summary>How this report works (methodology &amp; caveats)</summary>"
         "<div class='card small mute'>"
-        "<p style='margin:0 0 6px'><b>Per-move ratings &amp; luck audit (strictly your information):</b> "
-        "Disagreement gaps and the luck audit never read the opponent's hidden hand; they use 512-world / 256-world rollout search from your side alone.</p>"
+        "<p style='margin:0 0 6px'><b>Per-move ratings &amp; luck audit (strictly each player's information):</b> "
+        "Disagreement gaps and each player's luck column never read the opponent's hidden hand; they use 512-world / 256-world rollout search from that side alone. "
+        "In two-player games, the luck audit also pairs both players' independent views side by side and reports their zero-sum average <code>(Your view − Opp view) / 2</code>.</p>"
         "<p style='margin:0 0 6px'><b>Turn sample lines &amp; mid-turn continuations (actual hands, honest play):</b> "
         "Each sample line starts from the actual board with both players' actual hands from the game, and the reviewer plays both sides — "
         "still seeing only its own hand on each decision. In <i>Matched conditions</i> lines, dice rolls are steered (using 32-world rollout luck) "
@@ -3479,7 +3486,17 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
             f"<span class='pill {'reg-sc' if r in td['scoring_regions'] else 'reg'}'>{html.escape(r)}</span>"
             for r in td["active_regions"][:3]
         ) or "<span class='mute'>—</span>"
-        luck_val = float(td["luck"]["total_own"]) if td.get("luck") else float("nan")
+        my_lt = float(td["luck"].get("total_with_reveal", td["luck"]["total_own"])) if td.get("luck") else float("nan")
+        opp_lt_row = opp_luck_by_turn.get(t)
+        if opp_lt_row is not None and not math.isnan(my_lt):
+            opp_lt = float(opp_lt_row.get("total_with_reveal", opp_lt_row["total_own"]))
+            luck_val = (my_lt - opp_lt) / 2.0
+            luck_tip = (
+                f" title='{html.escape(f'Your view ({side}): {_fmt_signed(my_lt)} · {opp_side} view: {_fmt_signed(opp_lt)} · Net: {_fmt_signed(luck_val)}')}'"
+            )
+        else:
+            luck_val = my_lt
+            luck_tip = ""
         luck_cls = "pos" if luck_val >= 2.0 else ("neg" if luck_val <= -2.0 else "mute")
         big_badge = (
             f"<span class='pill warn'>{td['big_count']} big (max {td['max_gap']:.1f})</span>"
@@ -3500,14 +3517,19 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
             f"<td>{regs_html}</td>"
             f"<td class='n'>{vp0:+d} → <b>{vp1:+d}</b></td>"
             f"<td class='n'>{eot_s}</td>"
-            f"<td class='n'><span class='{luck_cls}'>{_fmt_signed(luck_val)}</span></td>"
+            f"<td class='n'{luck_tip}><span class='{luck_cls}'>{_fmt_signed(luck_val)}</span></td>"
             f"<td>{big_badge}</td>"
             f"<td class='small mute'>{html.escape(notes)}</td></tr>"
         )
+    luck_hdr = (
+        f"<th class='n' title='Zero-sum average of both players&#39; views (incl. reshuffles): (Your view − {opp_side} view) / 2'>Turn luck (net)</th>"
+        if opp_luck
+        else "<th class='n'>Turn luck</th>"
+    )
     out.append(
         "<div class='card'><h3 style='margin-top:0'>Game arc at a glance</h3>"
         "<table><tr><th>Turn</th><th>Focus regions</th><th class='n'>VP</th>"
-        "<th class='n'>End-of-turn Win%</th><th class='n'>Turn luck</th><th>Disagreements</th><th>Headline &amp; scorings</th></tr>"
+        f"<th class='n'>End-of-turn Win%</th>{luck_hdr}<th>Disagreements</th><th>Headline &amp; scorings</th></tr>"
         + "".join(arc_rows)
         + "</table></div>"
     )
@@ -3554,7 +3576,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
 
     # 3. Luck Audit (preserved!)
     if luck:
-        out.append(f"<div id='luck-sec' class='card'>{review_game.luck_html(luck, side, doc['pbp_chunks'])}</div>")
+        out.append(f"<div id='luck-sec' class='card'>{review_game.luck_html(luck, side, doc['pbp_chunks'], opp_luck=opp_luck)}</div>")
 
     # 3b. Model games on the player's seed (single-player AI games)
     games = doc.get("games")
@@ -3568,7 +3590,19 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         bs = act["board_start"]
         be = act["board_end"]
         luck_t = td.get("luck")
-        l_tot = float(luck_t["total_own"]) if luck_t else float("nan")
+        my_l_tot = float(luck_t.get("total_with_reveal", luck_t["total_own"])) if luck_t else float("nan")
+        opp_lt_row = opp_luck_by_turn.get(t)
+        if opp_lt_row is not None and not math.isnan(my_l_tot):
+            opp_l_tot = float(opp_lt_row.get("total_with_reveal", opp_lt_row["total_own"]))
+            l_tot = (my_l_tot - opp_l_tot) / 2.0
+            l_tip = (
+                f" title='{html.escape(f'Your view ({side}): {_fmt_signed(my_l_tot)} · {opp_side} view: {_fmt_signed(opp_l_tot)} · Net: {_fmt_signed(l_tot)}')}'"
+            )
+            l_lbl = "Luck (net)"
+        else:
+            l_tot = my_l_tot
+            l_tip = ""
+            l_lbl = "Luck"
         l_cls = "pos" if l_tot >= 2.0 else ("neg" if l_tot <= -2.0 else "mute")
 
         out.append(f"<section id='t{t}' class='turn-sec'>")
@@ -3583,7 +3617,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
             f"<span class='pill'>VP {bs['vp']:+d} → {be['vp']:+d}</span>"
             f"<span class='pill'>DEFCON {bs['defcon']} → {be['defcon']}</span>"
             f"<span class='pill'>China: {bs['china']['holder']}</span>"
-            + (f"<span class='pill'>Luck <span class='{l_cls}'>{_fmt_signed(l_tot)}</span></span>" if luck_t else "")
+            + (f"<span class='pill'{l_tip}>{l_lbl} <span class='{l_cls}'>{_fmt_signed(l_tot)}</span></span>" if luck_t else "")
             + "</div></div>"
         )
 
@@ -3935,6 +3969,36 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     return "".join(out)
 
 
+def ensure_opp_luck(
+    doc: Dict[str, Any],
+    src: pathlib.Path,
+    opp_pbp_path: Optional[pathlib.Path] = None,
+) -> bool:
+    """Populate `doc['opp_luck']` from `--opp-pbp` or sibling online review dir if absent.
+
+    Returns True when `doc` was modified so callers can persist the upgraded JSON.
+    """
+    if doc.get("opp_luck") is not None and opp_pbp_path is None:
+        return False
+    cand = opp_pbp_path
+    if cand is None:
+        room = (doc.get("meta") or {}).get("room")
+        opp_side = doc.get("opp_side") or _other_side(str(doc.get("side") or ""))
+        if room and opp_side:
+            p = src.parent.parent / f"online_{room}_{opp_side}" / "play_by_play.json"
+            if p.exists():
+                cand = p
+    if cand is None or not cand.exists():
+        return False
+    opp_pbp = json.load(open(cand))
+    opp_luck = opp_pbp.get("luck")
+    if not opp_luck:
+        return False
+    doc["opp_luck"] = opp_luck
+    doc["has_opp_pbp"] = True
+    return True
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate human-friendly turn-line & mid-turn disagreement review report.")
     ap.add_argument("pbp_json", type=pathlib.Path, help="Path to existing play_by_play.json (or narrative_report.json with --rerender)")
@@ -3954,6 +4018,8 @@ def main() -> None:
     if a.rerender:
         src = a.pbp_json
         doc = json.load(open(src))
+        if ensure_opp_luck(doc, src, a.opp_pbp):
+            src.write_text(json.dumps(doc, default=str), encoding="utf-8")
         out_html = a.out or (src.parent / "play_by_play.html")
         out_html.write_text(render_narrative_html(doc, cards, countries), encoding="utf-8")
         print(f"REPORT {out_html} ({out_html.stat().st_size / 1024:.1f} KB)")

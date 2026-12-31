@@ -650,7 +650,7 @@ CSS = """
   --us:#60a5fa;--us-ink:#93c5fd;--us-bg:rgba(59,130,246,.16);--us-bd:rgba(96,165,250,.42);
   --score-ink:#fde68a;--score-bg:rgba(245,158,11,.15);--score-bd:rgba(251,191,36,.44);--star:#fde047;
   --warn-ink:#fed7aa;--warn-bg:rgba(249,115,22,.16);--warn-accent:#f59e0b;
-  --ok-ink:#86efac;--ok-bg:rgba(34,197,94,.15);
+  --ok:#4ade80;--ok-ink:#86efac;--ok-bg:rgba(34,197,94,.15);
 }
 html[data-theme="light"]{
   color-scheme:light;
@@ -661,7 +661,7 @@ html[data-theme="light"]{
   --us:#1f5fbf;--us-ink:#174a96;--us-bg:#ffffff;--us-bd:#b4c9ea;
   --score-ink:#6d5310;--score-bg:#fff4d6;--score-bd:#d8b45a;--star:inherit;
   --warn-ink:#7a4b00;--warn-bg:#ffe9c7;--warn-accent:#c77700;
-  --ok-ink:#1d5c26;--ok-bg:#e4f4e6;
+  --ok:#1a6334;--ok-ink:#1d5c26;--ok-bg:#e4f4e6;
 }
 body{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0 auto;max-width:1040px;padding:24px;color:var(--ink);background:var(--bg)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
@@ -677,7 +677,9 @@ th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;f
 .head{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.head b{font-size:14px}.pill{font-size:12px;padding:1px 7px;border-radius:9px;background:var(--pill-bg);color:var(--ink)}.pill.warn{background:var(--warn-bg);color:var(--warn-ink)}.pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
 .hand{margin:4px 0}.c{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px;background:var(--chip-bg);color:var(--ink)}.c.USSR{border-color:var(--ussr-bd);color:var(--ussr-ink);background:var(--ussr-bg)}.c.US{border-color:var(--us-bd);color:var(--us-ink);background:var(--us-bg)}.c.scoring{background:var(--score-bg);border-color:var(--score-bd);color:var(--score-ink)}.c.used{outline:2px solid var(--ink)}.cstar{color:var(--star);font-weight:900;font-size:1.25em;line-height:1;margin-left:1px}
 tr.you td{background:var(--row-hi)}tr.best td:first-child{font-weight:600}tr.real td{background:var(--row-hi);font-weight:600}
-.small{font-size:12px}.delta{color:var(--mute);font-size:12.5px}
+.small{font-size:12px}.xs{font-size:11px}.delta{color:var(--mute);font-size:12.5px}
+.pos{color:var(--ok);font-weight:600}.neg{color:var(--ussr);font-weight:600}
+.luck-sub{display:block;font-size:10.5px;color:var(--mute);font-weight:400;line-height:1.25}
 th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);text-decoration:underline}
 @media (max-width:640px){body{padding:12px;font-size:13.5px}h1{font-size:19px}h2{font-size:16px}table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}th,td{padding:3px 6px}}
 @media print{
@@ -829,7 +831,44 @@ def games_html(g: Dict[str, Any], side: str) -> str:
 
 
 def _fmt_signed(x: float) -> str:
+    if math.isnan(x):
+        return "—"
     return f"{x:+.1f}" if abs(x) >= 0.05 else "0.0"
+
+
+def _net_span(x: float, bold: bool = False, thresh: float = 1.5) -> str:
+    txt = _fmt_signed(x)
+    if bold:
+        txt = f"<b>{txt}</b>"
+    cls = "pos" if x >= thresh else ("neg" if x <= -thresh else "")
+    return f"<span class='{cls}'>{txt}</span>" if cls else txt
+
+
+def _dice_event_desc(r: Dict[str, Any]) -> str:
+    r1, r2 = r["actual_roll"]
+    roll_txt = f"{r1}/{r2}" if r2 else str(r1)
+    rt = r["roll_type"]
+    if rt == "COUP":
+        return f"{r['roller']} coup {r['label']} (rolled {roll_txt})"
+    if rt == "REALIGNMENT":
+        return f"{r['roller']} realign {r['label']} (rolled {roll_txt})"
+    if rt == "TRAP_ESCAPE":
+        return f"{r['roller']} {r['label']} escape (rolled {roll_txt})"
+    if rt in ("OLYMPIC_GAMES", "SUMMIT"):
+        return f"{r['label']} (rolled {roll_txt})"
+    return f"{r['roller']} {r['label']} (rolled {roll_txt})"
+
+
+def _index_by_step_ord(items: Sequence[Dict[str, Any]]) -> Dict[Tuple[int, int], Dict[str, Any]]:
+    """Index step-stamped events by (step, ordinal_within_step) so multi-roll steps pair 1-to-1."""
+    counts: Dict[int, int] = {}
+    out: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for it in items:
+        st = int(it["step"])
+        ord_i = counts.get(st, 0)
+        counts[st] = ord_i + 1
+        out[(st, ord_i)] = it
+    return out
 
 
 _ROLL_TYPE_ORDER = [
@@ -843,169 +882,555 @@ _ROLL_TYPE_ORDER = [
 ]
 
 
-def luck_html(luck: Dict[str, Any], side: str, chunks: Sequence[Dict[str, Any]]) -> str:
-    """Self-perceived luck audit (cards + dice) rendered in raw win-percentage points."""
+def luck_html(
+    luck: Dict[str, Any],
+    side: str,
+    chunks: Sequence[Dict[str, Any]],
+    opp_luck: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Luck audit (cards + dice) rendered in raw win-percentage points.
+
+    When `opp_luck` is provided (two-player games), every summary component, turn total, and individual
+    event displays both players' independent own-information views alongside their zero-sum average
+    `Net (avg) = (Your view - Opp view) / 2` from `side`'s perspective.
+    """
+    opp_side = "US" if side == "USSR" else "USSR"
+    side_cls = "u" if side == "US" else "r"
+    opp_cls = "u" if opp_side == "US" else "r"
+
     s = luck["summary"]
-    has_rev = bool(s.get("has_reshuffles"))
-    has_pulls = int(s.get("pull_count", 0)) > 0
+    os_ = opp_luck["summary"] if opp_luck else None
+    two_sided = os_ is not None
+
+    def _card_tot(sm: Dict[str, Any]) -> float:
+        return float(sm.get("card_with_reveal", float(sm["card_own"]) + float(sm.get("reshuffle_reveals", 0.0))))
+
+    def _comb_tot(sm: Dict[str, Any]) -> float:
+        return float(sm.get("combined_with_reveal", float(sm["combined_own"]) + float(sm.get("reshuffle_reveals", 0.0))))
+
     reveals_list = luck.get("reveals") or []
-    has_hand_rev = int(s.get("hand_reveal_count", len(reveals_list))) > 0
+    opp_reveals_list = (opp_luck.get("reveals") or []) if opp_luck else []
+    has_rev = bool(s.get("has_reshuffles") or (os_ and os_.get("has_reshuffles")))
+    has_pulls = bool(int(s.get("pull_count", 0)) > 0 or (os_ and int(os_.get("pull_count", 0)) > 0))
+    has_hand_rev = bool(
+        int(s.get("hand_reveal_count", len(reveals_list))) > 0
+        or (os_ and int(os_.get("hand_reveal_count", len(opp_reveals_list))) > 0)
+    )
     chunk_steps = {int(c["step"]) for c in chunks}
 
-    out = [
-        "<h2 style='border:0;margin-top:12px'>Luck audit (cards and dice)</h2>"
-        f"<p class='small mute'>Self-perceived win-percentage shift from right before each random draw, hand reveal, or die roll to right after, "
-        f"summed raw across all turns ({s['worlds']} worlds per deal/roll) from your side alone — hidden opponent cards are never read. "
-        f"Raw sums naturally weight early, close turns over already-decided turns. "
-        f"Turn deals use unbiased top-4 headline search so raw-policy headline quirks aren't counted as bad luck; "
-        f"explicit hand reveals (CIA Created, Lone Gunman, Aldrich Ames) compare the revealed hand against random revealed hands with symmetric follow-up search; "
-        f"reshuffle reveals (card-counting deduction when the deck empties) are shown separately from your own draws; "
-        f"mid-turn random pulls use follow-up search evaluated through the end of the turn. "
-        f"Self-perceived luck isn't strictly zero-sum between the two sides because each player reacts to public rolls and deals given their own hidden hand.</p>"
-    ]
+    if two_sided:
+        intro_p = (
+            f"<p class='small mute'>Win-percentage shift from right before each random draw, reshuffle, hand reveal, or die roll to right after, "
+            f"summed raw across all turns ({s['worlds']} worlds per deal/roll). "
+            f"Each player's column is evaluated strictly from that side's own hidden-information view (positive favours that side). "
+            f"<b>Net (avg)</b> averages both views from your perspective — <code>(Your view − {opp_side} view) / 2</code> — "
+            f"making it strictly zero-sum across both reports while keeping your own viewpoint visible "
+            f"(e.g. a strong hand for you can still read negative in Net if {opp_side} drew an even stronger hand, "
+            f"and a public die roll can look mild to one side and crushing to the other). "
+            f"Raw sums naturally weight early, close turns over already-decided turns. "
+            f"Turn deals use unbiased top-4 headline search; reshuffle reveals (card-counting deduction when the deck empties) are included in total card luck; "
+            f"explicit hand reveals (CIA Created, Lone Gunman, Aldrich Ames) count on the viewer's side only (0.0 for the non-viewer); "
+            f"mid-turn random pulls use follow-up search through the end of the turn.</p>"
+        )
+    else:
+        intro_p = (
+            f"<p class='small mute'>Self-perceived win-percentage shift from right before each random draw, reshuffle, hand reveal, or die roll to right after, "
+            f"summed raw across all turns ({s['worlds']} worlds per deal/roll) from your side alone — hidden opponent cards are never read. "
+            f"Raw sums naturally weight early, close turns over already-decided turns. "
+            f"Turn deals use unbiased top-4 headline search so raw-policy headline quirks aren't counted as bad luck; "
+            f"reshuffle reveals (card-counting deduction when the deck empties) are included in total card luck alongside your own draws; "
+            f"explicit hand reveals (CIA Created, Lone Gunman, Aldrich Ames) compare the revealed hand against random revealed hands with symmetric follow-up search; "
+            f"mid-turn random pulls use follow-up search evaluated through the end of the turn. "
+            f"Self-perceived luck isn't strictly zero-sum between the two sides because each player reacts to public rolls and deals given their own hidden hand.</p>"
+        )
+
+    out = [f"<h2 style='border:0;margin-top:12px'>Luck audit (cards and dice)</h2>{intro_p}"]
 
     # 1. Summary totals table
-    rows = [
-        f"<tr><td>Turn deals — your own hand</td><td class='n'>{_fmt_signed(s['own_deals'])}</td></tr>",
-    ]
-    if has_hand_rev:
-        ev_names = ", ".join(dict.fromkeys(r["event"] for r in reveals_list))
-        ev_note = f": {html.escape(ev_names)}" if ev_names else ""
-        rows.append(
-            f"<tr><td>Hand reveals ({len(reveals_list)}{ev_note})</td>"
-            f"<td class='n'>{_fmt_signed(s.get('hand_reveals', 0.0))}</td></tr>"
-        )
-    if has_rev:
-        rows.append(
-            f"<tr><td>Reshuffle reveals <span class='mute small'>(opponent cards revealed when deck emptied)</span></td>"
-            f"<td class='n'>{_fmt_signed(s['reshuffle_reveals'])}</td></tr>"
-        )
-    if has_pulls:
-        rows.append(
-            f"<tr><td>Mid-turn random card events ({s['pull_count']})</td><td class='n'>{_fmt_signed(s['pulls'])}</td></tr>"
-        )
-    card_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['card_with_reveal'])})</span>" if has_rev else ""
-    card_parts = " + ".join(["own draws"] + (["hand reveals"] if has_hand_rev else []) + (["pulls"] if has_pulls else []))
-    rows.append(
-        f"<tr class='best'><td>Total card luck ({card_parts}){card_note}</td><td class='n'>{_fmt_signed(s['card_own'])}</td></tr>"
-    )
-    rows.append(
-        f"<tr class='best'><td>Dice luck (all {s['dice_count']} rolls: yours {_fmt_signed(s['dice_own'])}, opponent {_fmt_signed(s['dice_opp'])})</td>"
-        f"<td class='n'>{_fmt_signed(s['dice'])}</td></tr>"
+    card_parts = " + ".join(
+        ["own draws"]
+        + (["reshuffle reveals"] if has_rev else [])
+        + (["hand reveals"] if has_hand_rev else [])
+        + (["pulls"] if has_pulls else [])
     )
     by_t = s.get("dice_by_type") or {}
-    for key, title in _ROLL_TYPE_ORDER:
-        if key in by_t and by_t[key]["count"] > 0:
-            rows.append(
-                f"<tr><td class='small mute' style='padding-left:20px'>— {title} ({by_t[key]['count']})</td>"
-                f"<td class='n small mute'>{_fmt_signed(by_t[key]['luck'])}</td></tr>"
-            )
-    comb_note = f" <span class='mute small'>(with reshuffle reveals: {_fmt_signed(s['combined_with_reveal'])})</span>" if has_rev else ""
-    rows.append(
-        f"<tr class='you'><td><b>Combined luck (cards + dice)</b>{comb_note}</td><td class='n'><b>{_fmt_signed(s['combined_own'])}</b></td></tr>"
-    )
-    out.append(
-        "<table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
-        + "".join(rows)
-        + "</table>"
-    )
 
-    # 2. Turn-by-turn breakdown
-    t_head = "<tr><th>Turn</th><th class='n'>Own deal</th>"
-    if has_hand_rev:
-        t_head += "<th class='n'>Hand reveal</th>"
-    if has_rev:
-        t_head += "<th class='n'>Reshuffle reveal</th>"
-    if has_pulls:
-        t_head += "<th class='n'>Card pulls</th>"
-    t_head += "<th class='n'>Dice</th><th class='n'>Turn total</th></tr>"
-    t_rows = []
-    for row in luck["by_turn"]:
-        t = row["turn"]
-        cells = f"<td><a href='#t{t}'>T{t}</a></td><td class='n'>{_fmt_signed(row['own_deal'])}</td>"
-        if has_hand_rev:
-            hr_txt = _fmt_signed(row.get("hand_reveals", 0.0)) if any(r["turn"] == t for r in reveals_list) else "—"
-            cells += f"<td class='n'>{hr_txt}</td>"
+    if two_sided:
+        assert os_ is not None and opp_luck is not None
+        opp_by_t = os_.get("dice_by_type") or {}
+
+        def _sum_row(label_html: str, my_v: float, opp_v: float, tr_cls: str = "", bold: bool = False, muted: bool = False) -> str:
+            net = (my_v - opp_v) / 2.0
+            tr_attr = f" class='{tr_cls}'" if tr_cls else ""
+            if muted:
+                net_html = _net_span(net, bold=False, thresh=1.5) if abs(net) >= 1.5 else f"<span class='mute'>{_fmt_signed(net)}</span>"
+                return (
+                    f"<tr{tr_attr}><td class='small mute' style='padding-left:20px'>{label_html}</td>"
+                    f"<td class='n small mute'>{_fmt_signed(my_v)}</td>"
+                    f"<td class='n small mute'>{_fmt_signed(opp_v)}</td>"
+                    f"<td class='n small'>{net_html}</td></tr>"
+                )
+            my_s = f"<b>{_fmt_signed(my_v)}</b>" if bold else _fmt_signed(my_v)
+            opp_s = f"<b>{_fmt_signed(opp_v)}</b>" if bold else _fmt_signed(opp_v)
+            lbl = f"<b>{label_html}</b>" if bold else label_html
+            return (
+                f"<tr{tr_attr}><td>{lbl}</td>"
+                f"<td class='n'>{my_s}</td>"
+                f"<td class='n'>{opp_s}</td>"
+                f"<td class='n'>{_net_span(net, bold=bold or tr_cls in ('best', 'you'))}</td></tr>"
+            )
+
+        rows = [_sum_row("Turn deals — own hand", float(s["own_deals"]), float(os_["own_deals"]))]
         if has_rev:
-            rev_txt = _fmt_signed(row["reshuffle_reveal"]) if row.get("reshuffle") else "—"
-            cells += f"<td class='n'>{rev_txt}</td>"
-        if has_pulls:
-            p_txt = _fmt_signed(row["pulls"]) if any(p["turn"] == t for p in luck["pulls"]) else "—"
-            cells += f"<td class='n'>{p_txt}</td>"
-        tot = row["total_with_reveal"] if has_rev else row["total_own"]
-        cells += f"<td class='n'>{_fmt_signed(row['dice'])}</td><td class='n'><b>{_fmt_signed(tot)}</b></td>"
-        t_rows.append(f"<tr>{cells}</tr>")
-    out.append(f"<table style='max-width:720px'>{t_head}{''.join(t_rows)}</table>")
-
-    # 3. Biggest individual swings (|luck| >= 1.5, up to 15)
-    swings: List[Dict[str, Any]] = []
-    for d in luck["deals"]:
-        if abs(d["own_luck"]) >= 1.5:
-            desc = f"Turn {d['turn']} deal (own hand)"
-            if d.get("reshuffle") and abs(d["reveal_luck"]) >= 0.5:
-                desc += f" · reshuffle reveal {_fmt_signed(d['reveal_luck'])}"
-            ob = d.get("own_before", d["before"])
-            oa = d.get("own_after", ob + d["own_luck"])
-            swings.append(dict(href=f"#t{d['turn']}", when=f"T{d['turn']} deal", desc=desc,
-                               before=ob, after=oa, luck=d["own_luck"]))
-    for rv in reveals_list:
-        if abs(rv["luck"]) >= 1.0:
-            href = f"#s{rv['step']}" if rv["step"] in chunk_steps else f"#t{rv['turn']}"
-            ar_lbl = "HL" if rv["ar"] == 0 else f"AR{rv['ar']}"
-            when = f"T{rv['turn']} {ar_lbl}"
-            desc = f"{rv['event']} hand reveal ({rv['card_count']} cards)"
-            swings.append(dict(href=href, when=when, desc=desc, before=rv["before"], after=rv["after"], luck=rv["luck"]))
-    for p in luck["pulls"]:
-        if abs(p["luck"]) >= 1.0:
-            href = f"#s{p['step']}" if p["step"] in chunk_steps else f"#t{p['turn']}"
-            desc = f"{p['event']} → {p['outcome']}"
-            if abs(p.get("reveal_luck", 0.0)) >= 0.5:
-                desc += f" (pull {_fmt_signed(p['pull_luck'])}, hand reveal {_fmt_signed(p['reveal_luck'])})"
-            ar_lbl = "HL" if p["ar"] == 0 else f"AR{p['ar']}"
-            when = f"T{p['turn']} {ar_lbl}"
-            swings.append(dict(href=href, when=when, desc=desc, before=p["before"], after=p["after"], luck=p["luck"]))
-    for r in luck["dice"]:
-        if abs(r["luck"]) >= 1.5:
-            href = f"#s{r['step']}" if r["step"] in chunk_steps else f"#t{r['turn']}"
-            r1, r2 = r["actual_roll"]
-            roll_txt = f"{r1}/{r2}" if r2 else str(r1)
-            rt = r["roll_type"]
-            if rt == "COUP":
-                desc = f"{r['roller']} coup {r['label']} (rolled {roll_txt})"
-            elif rt == "REALIGNMENT":
-                desc = f"{r['roller']} realign {r['label']} (rolled {roll_txt})"
-            elif rt == "TRAP_ESCAPE":
-                desc = f"{r['roller']} {r['label']} escape (rolled {roll_txt})"
-            elif rt in ("OLYMPIC_GAMES", "SUMMIT"):
-                desc = f"{r['label']} (rolled {roll_txt})"
-            else:
-                desc = f"{r['roller']} {r['label']} (rolled {roll_txt})"
-            ar_lbl = "HL" if r["ar"] == 0 else f"AR{r['ar']}"
-            when = f"T{r['turn']} {ar_lbl}"
-            swings.append(dict(href=href, when=when, desc=desc, before=r["before"], after=r["after"], luck=r["luck"]))
-
-    swings.sort(key=lambda x: -abs(x["luck"]))
-    if swings:
-        s_rows = []
-        for sw in swings[:15]:
-            s_rows.append(
-                f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
-                f"<td>{html.escape(sw['desc'])}</td>"
-                f"<td class='n'>{sw['before']:.1f}% → {sw['after']:.1f}%</td>"
-                f"<td class='n'><b>{_fmt_signed(sw['luck'])}</b></td></tr>"
+            rows.append(
+                _sum_row(
+                    "Reshuffle reveals <span class='mute small'>(opponent cards revealed when deck emptied)</span>",
+                    float(s["reshuffle_reveals"]),
+                    float(os_["reshuffle_reveals"]),
+                )
             )
+        if has_hand_rev:
+            all_revs = sorted(
+                [(int(r["turn"]), int(r["step"]), side, str(r["event"])) for r in reveals_list]
+                + [(int(r["turn"]), int(r["step"]), opp_side, str(r["event"])) for r in opp_reveals_list]
+            )
+            ev_names = ", ".join(dict.fromkeys(f"{vw} {ev}" for _, _, vw, ev in all_revs))
+            ev_note = f": {html.escape(ev_names)}" if ev_names else ""
+            rows.append(
+                _sum_row(
+                    f"Hand reveals ({len(all_revs)}{ev_note})",
+                    float(s.get("hand_reveals", 0.0)),
+                    float(os_.get("hand_reveals", 0.0)),
+                )
+            )
+        if has_pulls:
+            p_cnt = max(int(s.get("pull_count", 0)), int(os_.get("pull_count", 0)))
+            rows.append(_sum_row(f"Mid-turn random card events ({p_cnt})", float(s["pulls"]), float(os_["pulls"])))
+
+        rows.append(_sum_row(f"Total card luck ({card_parts})", _card_tot(s), _card_tot(os_), tr_cls="best"))
+        rows.append(_sum_row(f"Dice luck (all {s['dice_count']} rolls)", float(s["dice"]), float(os_["dice"]), tr_cls="best"))
+
+        # Compute roller sub-totals directly from the dice lists so any shared/BOTH roll stays strictly symmetric.
+        my_dice_list = luck.get("dice") or []
+        opp_dice_list = opp_luck.get("dice") or []
+        my_r_cnt = sum(1 for r in my_dice_list if r["roller"] == side)
+        opp_r_cnt = sum(1 for r in my_dice_list if r["roller"] == opp_side)
+        sh_r_cnt = sum(1 for r in my_dice_list if r["roller"] not in (side, opp_side))
+        if my_r_cnt:
+            rows.append(
+                _sum_row(
+                    f"— Your rolls ({my_r_cnt})",
+                    sum(float(r["luck"]) for r in my_dice_list if r["roller"] == side),
+                    sum(float(r["luck"]) for r in opp_dice_list if r["roller"] == side),
+                    muted=True,
+                )
+            )
+        if opp_r_cnt:
+            rows.append(
+                _sum_row(
+                    f"— {opp_side}'s rolls ({opp_r_cnt})",
+                    sum(float(r["luck"]) for r in my_dice_list if r["roller"] == opp_side),
+                    sum(float(r["luck"]) for r in opp_dice_list if r["roller"] == opp_side),
+                    muted=True,
+                )
+            )
+        if sh_r_cnt:
+            rows.append(
+                _sum_row(
+                    f"— Shared rolls ({sh_r_cnt})",
+                    sum(float(r["luck"]) for r in my_dice_list if r["roller"] not in (side, opp_side)),
+                    sum(float(r["luck"]) for r in opp_dice_list if r["roller"] not in (side, opp_side)),
+                    muted=True,
+                )
+            )
+        for key, title in _ROLL_TYPE_ORDER:
+            cnt = max(int((by_t.get(key) or {}).get("count", 0)), int((opp_by_t.get(key) or {}).get("count", 0)))
+            if cnt > 0:
+                rows.append(
+                    _sum_row(
+                        f"— {title} ({cnt})",
+                        float((by_t.get(key) or {}).get("luck", 0.0)),
+                        float((opp_by_t.get(key) or {}).get("luck", 0.0)),
+                        muted=True,
+                    )
+                )
+        rows.append(_sum_row("Combined luck (cards + dice)", _comb_tot(s), _comb_tot(os_), tr_cls="you", bold=True))
+
         out.append(
-            "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
-            "<table><tr><th>When</th><th>Event</th><th class='n'>Win %</th><th class='n'>Luck</th></tr>"
-            + "".join(s_rows)
+            "<table style='max-width:780px'>"
+            f"<tr><th>Component</th>"
+            f"<th class='n'>Your view (<span class='{side_cls}'>{side}</span>)</th>"
+            f"<th class='n'><span class='{opp_cls}'>{opp_side}</span> view</th>"
+            f"<th class='n' title='(Your view − {opp_side} view) / 2'>Net (avg)</th></tr>"
+            + "".join(rows)
             + "</table>"
         )
+    else:
+        rows = [
+            f"<tr><td>Turn deals — your own hand</td><td class='n'>{_fmt_signed(s['own_deals'])}</td></tr>",
+        ]
+        if has_rev:
+            rows.append(
+                f"<tr><td>Reshuffle reveals <span class='mute small'>(opponent cards revealed when deck emptied)</span></td>"
+                f"<td class='n'>{_fmt_signed(s['reshuffle_reveals'])}</td></tr>"
+            )
+        if has_hand_rev:
+            ev_names = ", ".join(dict.fromkeys(r["event"] for r in reveals_list))
+            ev_note = f": {html.escape(ev_names)}" if ev_names else ""
+            rows.append(
+                f"<tr><td>Hand reveals ({len(reveals_list)}{ev_note})</td>"
+                f"<td class='n'>{_fmt_signed(s.get('hand_reveals', 0.0))}</td></tr>"
+            )
+        if has_pulls:
+            rows.append(
+                f"<tr><td>Mid-turn random card events ({s['pull_count']})</td><td class='n'>{_fmt_signed(s['pulls'])}</td></tr>"
+            )
+        rows.append(
+            f"<tr class='best'><td>Total card luck ({card_parts})</td><td class='n'>{_fmt_signed(_card_tot(s))}</td></tr>"
+        )
+        rows.append(
+            f"<tr class='best'><td>Dice luck (all {s['dice_count']} rolls: yours {_fmt_signed(s['dice_own'])}, opponent {_fmt_signed(s['dice_opp'])})</td>"
+            f"<td class='n'>{_fmt_signed(s['dice'])}</td></tr>"
+        )
+        for key, title in _ROLL_TYPE_ORDER:
+            if key in by_t and by_t[key]["count"] > 0:
+                rows.append(
+                    f"<tr><td class='small mute' style='padding-left:20px'>— {title} ({by_t[key]['count']})</td>"
+                    f"<td class='n small mute'>{_fmt_signed(by_t[key]['luck'])}</td></tr>"
+                )
+        rows.append(
+            f"<tr class='you'><td><b>Combined luck (cards + dice)</b></td><td class='n'><b>{_fmt_signed(_comb_tot(s))}</b></td></tr>"
+        )
+        out.append(
+            "<table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
+            + "".join(rows)
+            + "</table>"
+        )
+
+    # 2. Turn-by-turn breakdown
+    if two_sided:
+        assert opp_luck is not None
+        my_by_t = {int(r["turn"]): r for r in luck["by_turn"]}
+        opp_by_t_rows = {int(r["turn"]): r for r in opp_luck["by_turn"]}
+        all_turns = sorted(set(my_by_t) | set(opp_by_t_rows))
+        t_head = "<tr><th>Turn</th><th class='n'>Own deal</th>"
+        if has_rev:
+            t_head += "<th class='n'>Reshuffle</th>"
+        if has_hand_rev:
+            t_head += "<th class='n'>Hand reveal</th>"
+        if has_pulls:
+            t_head += "<th class='n'>Card pulls</th>"
+        t_head += (
+            f"<th class='n'>Dice</th>"
+            f"<th class='n'>Your view (<span class='{side_cls}'>{side}</span>)</th>"
+            f"<th class='n'><span class='{opp_cls}'>{opp_side}</span> view</th>"
+            f"<th class='n' title='(Your view − {opp_side} view) / 2'>Net (avg)</th></tr>"
+        )
+
+        def _comp_cell(my_v: float, opp_v: float, active: bool) -> str:
+            if not active:
+                return "<td class='n mute'>—</td>"
+            net = (my_v - opp_v) / 2.0
+            tip = f"Your view ({side}): {_fmt_signed(my_v)} · {opp_side} view: {_fmt_signed(opp_v)} · Net: {_fmt_signed(net)}"
+            return (
+                f"<td class='n' title='{html.escape(tip)}'>"
+                f"{_net_span(net)}<span class='luck-sub'>{_fmt_signed(my_v)} / {_fmt_signed(opp_v)}</span></td>"
+            )
+
+        t_rows = []
+        for t in all_turns:
+            mr = my_by_t.get(t) or {}
+            or_ = opp_by_t_rows.get(t) or {}
+            cells = f"<td><a href='#t{t}'>T{t}</a></td>"
+            cells += _comp_cell(float(mr.get("own_deal", 0.0)), float(or_.get("own_deal", 0.0)), bool(mr or or_))
+            if has_rev:
+                rev_act = bool(mr.get("reshuffle") or or_.get("reshuffle"))
+                cells += _comp_cell(float(mr.get("reshuffle_reveal", 0.0)), float(or_.get("reshuffle_reveal", 0.0)), rev_act)
+            if has_hand_rev:
+                hr_act = any(int(r["turn"]) == t for r in reveals_list) or any(int(r["turn"]) == t for r in opp_reveals_list)
+                cells += _comp_cell(float(mr.get("hand_reveals", 0.0)), float(or_.get("hand_reveals", 0.0)), hr_act)
+            if has_pulls:
+                p_act = any(int(p["turn"]) == t for p in luck["pulls"]) or any(int(p["turn"]) == t for p in opp_luck["pulls"])
+                cells += _comp_cell(float(mr.get("pulls", 0.0)), float(or_.get("pulls", 0.0)), p_act)
+            d_act = any(int(r["turn"]) == t for r in luck["dice"]) or any(int(r["turn"]) == t for r in opp_luck["dice"])
+            cells += _comp_cell(float(mr.get("dice", 0.0)), float(or_.get("dice", 0.0)), d_act)
+            my_tot = float(mr.get("total_with_reveal", mr.get("total_own", 0.0)))
+            opp_tot = float(or_.get("total_with_reveal", or_.get("total_own", 0.0)))
+            net_tot = (my_tot - opp_tot) / 2.0
+            cells += (
+                f"<td class='n'>{_fmt_signed(my_tot)}</td>"
+                f"<td class='n'>{_fmt_signed(opp_tot)}</td>"
+                f"<td class='n'>{_net_span(net_tot, bold=True)}</td>"
+            )
+            t_rows.append(f"<tr>{cells}</tr>")
+        out.append(
+            f"<table>{t_head}{''.join(t_rows)}</table>"
+            f"<div class='xs mute' style='margin-top:-2px;margin-bottom:8px'>"
+            f"Component cells show <b>Net (avg)</b> on top and <code>{side} / {opp_side}</code> views underneath (hover for details).</div>"
+        )
+    else:
+        t_head = "<tr><th>Turn</th><th class='n'>Own deal</th>"
+        if has_rev:
+            t_head += "<th class='n'>Reshuffle reveal</th>"
+        if has_hand_rev:
+            t_head += "<th class='n'>Hand reveal</th>"
+        if has_pulls:
+            t_head += "<th class='n'>Card pulls</th>"
+        t_head += "<th class='n'>Dice</th><th class='n'>Turn total</th></tr>"
+        t_rows = []
+        for row in luck["by_turn"]:
+            t = row["turn"]
+            cells = f"<td><a href='#t{t}'>T{t}</a></td><td class='n'>{_fmt_signed(row['own_deal'])}</td>"
+            if has_rev:
+                rev_txt = _fmt_signed(row["reshuffle_reveal"]) if row.get("reshuffle") else "—"
+                cells += f"<td class='n'>{rev_txt}</td>"
+            if has_hand_rev:
+                hr_txt = _fmt_signed(row.get("hand_reveals", 0.0)) if any(r["turn"] == t for r in reveals_list) else "—"
+                cells += f"<td class='n'>{hr_txt}</td>"
+            if has_pulls:
+                p_txt = _fmt_signed(row["pulls"]) if any(p["turn"] == t for p in luck["pulls"]) else "—"
+                cells += f"<td class='n'>{p_txt}</td>"
+            tot = float(row.get("total_with_reveal", row["total_own"]))
+            cells += f"<td class='n'>{_fmt_signed(row['dice'])}</td><td class='n'><b>{_fmt_signed(tot)}</b></td>"
+            t_rows.append(f"<tr>{cells}</tr>")
+        out.append(f"<table style='max-width:720px'>{t_head}{''.join(t_rows)}</table>")
+
+    # 3. Biggest individual swings
+    swings: List[Dict[str, Any]] = []
+    if two_sided:
+        assert opp_luck is not None
+        my_deals = {int(d["turn"]): d for d in luck["deals"]}
+        opp_deals = {int(d["turn"]): d for d in opp_luck["deals"]}
+        for t in sorted(set(my_deals) | set(opp_deals)):
+            md = my_deals.get(t)
+            od = opp_deals.get(t)
+            my_v = float(md["luck"]) if md else 0.0
+            opp_v = float(od["luck"]) if od else 0.0
+            net = (my_v - opp_v) / 2.0
+            if abs(net) >= 1.5 or abs(my_v) >= 4.0 or abs(opp_v) >= 4.0:
+                desc = f"Turn {t} deal"
+                is_resh = bool((md and md.get("reshuffle")) or (od and od.get("reshuffle")))
+                my_rev = float(md.get("reveal_luck", 0.0)) if md else 0.0
+                opp_rev = float(od.get("reveal_luck", 0.0)) if od else 0.0
+                if is_resh and (abs(my_rev) >= 0.5 or abs(opp_rev) >= 0.5):
+                    my_own = float(md.get("own_luck", my_v)) if md else 0.0
+                    desc += f" (incl. reshuffle: your own {_fmt_signed(my_own)}, resh {_fmt_signed(my_rev)})"
+                swings.append(
+                    dict(
+                        href=f"#t{t}",
+                        when=f"T{t} deal",
+                        desc=desc,
+                        before=float(md["before"]) if md else None,
+                        after=float(md["after"]) if md else None,
+                        my=my_v,
+                        opp=opp_v,
+                        net=net,
+                    )
+                )
+
+        for rv in reveals_list:
+            my_v = float(rv["luck"])
+            net = my_v / 2.0
+            if abs(net) >= 1.0 or abs(my_v) >= 2.5:
+                href = f"#s{rv['step']}" if rv["step"] in chunk_steps else f"#t{rv['turn']}"
+                ar_lbl = "HL" if rv["ar"] == 0 else f"AR{rv['ar']}"
+                desc = f"{rv['event']} ({side} saw {rv['card_count']} {opp_side} cards)"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{rv['turn']} {ar_lbl}",
+                        desc=desc,
+                        before=float(rv["before"]),
+                        after=float(rv["after"]),
+                        my=my_v,
+                        opp=0.0,
+                        net=net,
+                    )
+                )
+        for rv in opp_reveals_list:
+            opp_v = float(rv["luck"])
+            net = -opp_v / 2.0
+            if abs(net) >= 1.0 or abs(opp_v) >= 2.5:
+                href = f"#s{rv['step']}" if rv["step"] in chunk_steps else f"#t{rv['turn']}"
+                ar_lbl = "HL" if rv["ar"] == 0 else f"AR{rv['ar']}"
+                desc = f"{rv['event']} ({opp_side} saw {rv['card_count']} {side} cards)"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{rv['turn']} {ar_lbl}",
+                        desc=desc,
+                        before=None,
+                        after=None,
+                        my=0.0,
+                        opp=opp_v,
+                        net=net,
+                    )
+                )
+
+        my_pulls = _index_by_step_ord(luck["pulls"])
+        opp_pulls = _index_by_step_ord(opp_luck["pulls"])
+        for key in sorted(set(my_pulls) | set(opp_pulls)):
+            mp = my_pulls.get(key)
+            op = opp_pulls.get(key)
+            ref = mp or op
+            assert ref is not None
+            my_v = float(mp["luck"]) if mp else 0.0
+            opp_v = float(op["luck"]) if op else 0.0
+            net = (my_v - opp_v) / 2.0
+            if abs(net) >= 1.0 or abs(my_v) >= 2.5 or abs(opp_v) >= 2.5:
+                href = f"#s{ref['step']}" if ref["step"] in chunk_steps else f"#t{ref['turn']}"
+                desc = f"{ref['event']} → {ref['outcome']}"
+                if mp and abs(float(mp.get("reveal_luck", 0.0))) >= 0.5:
+                    desc += f" (pull {_fmt_signed(mp['pull_luck'])}, hand reveal {_fmt_signed(mp['reveal_luck'])})"
+                ar_lbl = "HL" if ref["ar"] == 0 else f"AR{ref['ar']}"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{ref['turn']} {ar_lbl}",
+                        desc=desc,
+                        before=float(mp["before"]) if mp else None,
+                        after=float(mp["after"]) if mp else None,
+                        my=my_v,
+                        opp=opp_v,
+                        net=net,
+                    )
+                )
+
+        my_dice = _index_by_step_ord(luck["dice"])
+        opp_dice = _index_by_step_ord(opp_luck["dice"])
+        for key in sorted(set(my_dice) | set(opp_dice)):
+            mr = my_dice.get(key)
+            or_ = opp_dice.get(key)
+            ref = mr or or_
+            assert ref is not None
+            my_v = float(mr["luck"]) if mr else 0.0
+            opp_v = float(or_["luck"]) if or_ else 0.0
+            net = (my_v - opp_v) / 2.0
+            if abs(net) >= 1.5 or abs(my_v) >= 4.0 or abs(opp_v) >= 4.0:
+                href = f"#s{ref['step']}" if ref["step"] in chunk_steps else f"#t{ref['turn']}"
+                ar_lbl = "HL" if ref["ar"] == 0 else f"AR{ref['ar']}"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{ref['turn']} {ar_lbl}",
+                        desc=_dice_event_desc(ref),
+                        before=float(mr["before"]) if mr else None,
+                        after=float(mr["after"]) if mr else None,
+                        my=my_v,
+                        opp=opp_v,
+                        net=net,
+                    )
+                )
+
+        swings.sort(key=lambda x: (-abs(x["net"]), -max(abs(x["my"]), abs(x["opp"]))))
+        if swings:
+            s_rows = []
+            for sw in swings[:20]:
+                win_s = f"{sw['before']:.1f}% → {sw['after']:.1f}%" if sw["before"] is not None else "—"
+                win_cls = "n" if sw["before"] is not None else "n mute"
+                s_rows.append(
+                    f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
+                    f"<td>{html.escape(sw['desc'])}</td>"
+                    f"<td class='{win_cls}'>{win_s}</td>"
+                    f"<td class='n'>{_fmt_signed(sw['my'])}</td>"
+                    f"<td class='n'>{_fmt_signed(sw['opp'])}</td>"
+                    f"<td class='n'>{_net_span(sw['net'], bold=True)}</td></tr>"
+                )
+            out.append(
+                "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
+                f"<table><tr><th>When</th><th>Event</th><th class='n'>Your win %</th>"
+                f"<th class='n'>Your view (<span class='{side_cls}'>{side}</span>)</th>"
+                f"<th class='n'><span class='{opp_cls}'>{opp_side}</span> view</th>"
+                f"<th class='n' title='(Your view − {opp_side} view) / 2'>Net (avg)</th></tr>"
+                + "".join(s_rows)
+                + "</table>"
+            )
+    else:
+        for d in luck["deals"]:
+            tot_d = float(d.get("luck", d["own_luck"]))
+            if abs(tot_d) >= 1.5 or abs(d["own_luck"]) >= 1.5:
+                desc = f"Turn {d['turn']} deal"
+                if d.get("reshuffle") and abs(d.get("reveal_luck", 0.0)) >= 0.5:
+                    desc += f" (own {_fmt_signed(d['own_luck'])}, reshuffle {_fmt_signed(d['reveal_luck'])})"
+                swings.append(
+                    dict(
+                        href=f"#t{d['turn']}",
+                        when=f"T{d['turn']} deal",
+                        desc=desc,
+                        before=float(d["before"]),
+                        after=float(d["after"]),
+                        luck=tot_d,
+                    )
+                )
+        for rv in reveals_list:
+            if abs(rv["luck"]) >= 1.0:
+                href = f"#s{rv['step']}" if rv["step"] in chunk_steps else f"#t{rv['turn']}"
+                ar_lbl = "HL" if rv["ar"] == 0 else f"AR{rv['ar']}"
+                desc = f"{rv['event']} hand reveal ({rv['card_count']} cards)"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{rv['turn']} {ar_lbl}",
+                        desc=desc,
+                        before=float(rv["before"]),
+                        after=float(rv["after"]),
+                        luck=float(rv["luck"]),
+                    )
+                )
+        for p in luck["pulls"]:
+            if abs(p["luck"]) >= 1.0:
+                href = f"#s{p['step']}" if p["step"] in chunk_steps else f"#t{p['turn']}"
+                desc = f"{p['event']} → {p['outcome']}"
+                if abs(p.get("reveal_luck", 0.0)) >= 0.5:
+                    desc += f" (pull {_fmt_signed(p['pull_luck'])}, hand reveal {_fmt_signed(p['reveal_luck'])})"
+                ar_lbl = "HL" if p["ar"] == 0 else f"AR{p['ar']}"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{p['turn']} {ar_lbl}",
+                        desc=desc,
+                        before=float(p["before"]),
+                        after=float(p["after"]),
+                        luck=float(p["luck"]),
+                    )
+                )
+        for r in luck["dice"]:
+            if abs(r["luck"]) >= 1.5:
+                href = f"#s{r['step']}" if r["step"] in chunk_steps else f"#t{r['turn']}"
+                ar_lbl = "HL" if r["ar"] == 0 else f"AR{r['ar']}"
+                swings.append(
+                    dict(
+                        href=href,
+                        when=f"T{r['turn']} {ar_lbl}",
+                        desc=_dice_event_desc(r),
+                        before=float(r["before"]),
+                        after=float(r["after"]),
+                        luck=float(r["luck"]),
+                    )
+                )
+
+        swings.sort(key=lambda x: -abs(x["luck"]))
+        if swings:
+            s_rows = []
+            for sw in swings[:15]:
+                s_rows.append(
+                    f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
+                    f"<td>{html.escape(sw['desc'])}</td>"
+                    f"<td class='n'>{sw['before']:.1f}% → {sw['after']:.1f}%</td>"
+                    f"<td class='n'><b>{_fmt_signed(sw['luck'])}</b></td></tr>"
+                )
+            out.append(
+                "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
+                "<table><tr><th>When</th><th>Event</th><th class='n'>Win %</th><th class='n'>Luck</th></tr>"
+                + "".join(s_rows)
+                + "</table>"
+            )
     return "".join(out)
 
 
 def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], reviewer: Dict[str, Any], worlds: str,
            games: Optional[Dict[str, Any]] = None, intro: Optional[Tuple[str, str]] = None,
-           luck: Optional[Dict[str, Any]] = None) -> str:
+           luck: Optional[Dict[str, Any]] = None, opp_luck: Optional[Dict[str, Any]] = None) -> str:
     """The review page; with `intro` (title, paragraph) a model game's page instead, without the review's notes."""
     side = data["side"]
     chunks = [dict(c) for c in data["chunks"]]
@@ -1069,7 +1494,7 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
                    "hs.forEach(x=>{const on=x===h;x.classList.toggle('active',on);"
                    "x.textContent=x.textContent.replace(/ ▾$/,'')+(on?' ▾':'');});}));})();</script>")
     if luck and not intro:
-        out.append(luck_html(luck, side, chunks))
+        out.append(luck_html(luck, side, chunks, opp_luck=opp_luck))
 
     # The opponent's headline is asked first but hidden until both are chosen, so it's shown second,
     # unless the human holds the Space Race's box 4 and really did see it first.
@@ -1245,6 +1670,8 @@ def main() -> None:
             import narrative_report
             _, countries = narrative_report.load_cards_and_map()
             ndoc = doc if narr_json == src else json.load(open(narr_json))
+            if narrative_report.ensure_opp_luck(ndoc, narr_json, a.opp_pbp):
+                narr_json.write_text(json.dumps(ndoc, default=str), encoding="utf-8")
             out_html.write_text(narrative_report.render_narrative_html(ndoc, cards, countries), encoding="utf-8")
             side_up = ndoc["side"]
             meta_up = ndoc["meta"]
