@@ -27,8 +27,8 @@ import { ActionHud } from "../action_hud";
 import { ConfirmModalSpec, confirmModalHtml } from "../confirm_modal";
 import { cmcPayoffDecision } from "../game/cmc";
 import {
-  NORTH_SEA_OIL_ID, activeTrap, cardParityOf, flowerPowerApplies, handSizeOf, isTrapDiscardChoice,
-  northSeaOilDownCardWarn, stepConfirmSpec, wouldLoseToHeldScoring,
+  NORTH_SEA_OIL_ID, activeTrap, cardParityOf, defconSuicidePlayCard, flowerPowerApplies, handSizeOf,
+  isTrapDiscardChoice, northSeaOilDownCardWarn, stepConfirmSpec, wouldLoseToHeldScoring,
 } from "../game/warnings";
 import { redactState } from "../game/view";
 import { lastTurnOf } from "../game/last_turn";
@@ -2404,7 +2404,8 @@ class PlayApp {
     const items = alarms.map(a => {
       const targetAttr = a.countryId !== undefined
         ? `data-alarm-country="${a.countryId}"${a.region ? ` data-alarm-region="${escapeHtml(a.region)}"` : ""}`
-        : a.region ? `data-region="${escapeHtml(a.region)}"` : "";
+        : a.region ? `data-region="${escapeHtml(a.region)}"`
+        : a.cardId !== undefined ? `data-card="${a.cardId}"` : "";
       return `<button type="button" class="alarm-pill alarm-${a.tone}" ${targetAttr} title="${escapeHtml(a.detail)}">${escapeHtml(a.label)}</button>`;
     }).join("");
     return `<div class="alarms-strip" role="region" aria-label="${escapeHtml(t("app:play.alarmsTitle"))}">
@@ -2915,6 +2916,9 @@ class PlayApp {
       warns.push(`<div class="card-sheet-warn card-sheet-warn-danger">${t("app:play.heldScoringCardNote")}</div>`);
     } else if (trapDiscard) {
       warns.push(`<div class="card-sheet-warn">${t("app:play.trapCardNote", { trap: escapeHtml(trapLabel) })}</div>`);
+    } else if (playable && defconSuicidePlayCard(s, decider, id)) {
+      const su = defconSuicidePlayCard(s, decider, id)!;
+      warns.push(`<div class="card-sheet-warn card-sheet-warn-danger">${t("hud:warn.defconSuicideCardNote", { defcon: s.defcon, reason: escapeHtml(su.reason) })}</div>`);
     } else if (playable && flowerPowerApplies(s, decider, id)) {
       warns.push(`<div class="card-sheet-warn">${t("app:play.flowerPowerCardNote")}</div>`);
     } else if (playable && id === NORTH_SEA_OIL_ID) {

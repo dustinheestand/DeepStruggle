@@ -7,8 +7,17 @@ import { redactState } from "../../../web/ui/src/game/view";
 import { startOnlineGame } from "../../../web/ui/src/game/online_session";
 import { MAP_METADATA } from "../../../web/ui/src/metadata";
 import {
+  CIA_CREATED_ID,
+  DUCK_AND_COVER_ID,
+  FIVE_YEAR_PLAN_ID,
+  GRAIN_SALES_ID,
+  LONE_GUNMAN_ID,
   NORTH_SEA_OIL_ID,
+  ORTEGA_ID,
+  STAR_WARS_ID,
+  WE_WILL_BURY_YOU_ID,
   cardParityOf,
+  defconSuicideCardsInHand,
   northSeaOilDownCardWarn,
 } from "../../../web/ui/src/game/warnings";
 import {
@@ -257,6 +266,68 @@ const checks: Record<string, boolean> = {};
   checks.usDown2DangerAlarm = computeStateAlarms(usDown2, engine.regionScores(cardS), "US")
     .some(a => a.id === "cards-down-me" && a.tone === "danger" && a.label.includes("1 AR short"));
   checks.nsoDown2NoCardEvenWithChina = northSeaOilDownCardWarn(usDown2, "US") === "noCard";
+
+  // 6c. DEFCON suicide cards in hand: Grain Sales (USSR unconditional w/ BG), Duck & Cover, CIA,
+  //     Lone Gunman, We Will Bury You, Ortega (only w/ US in Cuba), Star Wars (Space lead + lethal discard),
+  //     Five Year Plan (only alongside another US DEFCON card), and fog-of-war safety for opponent hand.
+  const dS = freshBoard();
+  dS.defcon = 2;
+  setInf(dS, "Cuba", 0, 3); // USSR has CA BG -> Grain Sales & CIA are lethal at DEFCON 2
+  setInf(dS, "Panama", 2, 0); // US has CA BG -> Lone Gunman is lethal at DEFCON 2
+  // USSR holds Grain Sales + Five Year Plan (no Duck & Cover needed!) -> Grain Sales lethal AND FYP risky!
+  dS.hands.USSR = [GRAIN_SALES_ID, FIVE_YEAR_PLAN_ID, 17, 18, 19, 20];
+  dS.card_locations[String(GRAIN_SALES_ID)] = "HAND_USSR_UNKNOWN";
+  dS.card_locations[String(FIVE_YEAR_PLAN_ID)] = "HAND_USSR_UNKNOWN";
+  // US holds Lone Gunman + Ortega (Cuba has 0 US -> Ortega NOT suicide yet)
+  dS.hands.US = [LONE_GUNMAN_ID, ORTEGA_ID, 10, 11, 12, 13, 14];
+  dS.card_locations[String(LONE_GUNMAN_ID)] = "HAND_US_UNKNOWN";
+  dS.card_locations[String(ORTEGA_ID)] = "HAND_US_UNKNOWN";
+
+  const ussrDefView = redactState(dS, "USSR");
+  const usDefView = redactState(dS, "US");
+  const ussrSuicides = defconSuicideCardsInHand(ussrDefView, "USSR").map(c => c.id);
+  const usSuicidesNoCuba = defconSuicideCardsInHand(usDefView, "US").map(c => c.id);
+  checks.defconGrainSalesAndFypForUssr = ussrSuicides.includes(GRAIN_SALES_ID) && ussrSuicides.includes(FIVE_YEAR_PLAN_ID);
+  checks.defconLoneGunmanYesOrtegaNoWithoutCuba = usSuicidesNoCuba.includes(LONE_GUNMAN_ID) && !usSuicidesNoCuba.includes(ORTEGA_ID);
+  // Fog-of-war: US must NOT see USSR's hidden Grain Sales!
+  checks.defconHiddenOppNoLeak = defconSuicideCardsInHand(usDefView, "USSR").length === 0
+    && computeStateAlarms(usDefView, engine.regionScores(dS), "US").every(a => a.id !== "defcon-suicide-opp");
+  checks.defconSuicideDangerAtDefcon2 = computeStateAlarms(ussrDefView, engine.regionScores(dS), "USSR")
+    .some(a => a.id === "defcon-suicide-me" && a.tone === "danger" && a.label.includes("Grain Sales"));
+
+  // Put US influence in Cuba -> Ortega now becomes a DEFCON suicide card for US!
+  setInf(dS, "Cuba", 1, 3);
+  checks.defconOrtegaYesWithUsInCuba = defconSuicideCardsInHand(redactState(dS, "US"), "US").some(c => c.id === ORTEGA_ID);
+
+  // At DEFCON 3 -> alert downgrades to amber warn with "(DEFCON 3)".
+  dS.defcon = 3;
+  checks.defconSuicideWarnAtDefcon3 = computeStateAlarms(redactState(dS, "USSR"), engine.regionScores(dS), "USSR")
+    .some(a => a.id === "defcon-suicide-me" && a.tone === "warn" && a.label.includes("DEFCON 3"));
+
+  // Reveal USSR's Grain Sales (HAND_USSR_KNOWN) -> US now gets symmetric info alert!
+  dS.defcon = 2;
+  dS.card_locations[String(GRAIN_SALES_ID)] = "HAND_USSR_KNOWN";
+  checks.defconRevealedOppShowsInfo = computeStateAlarms(redactState(dS, "US"), engine.regionScores(dS), "US")
+    .some(a => a.id === "defcon-suicide-opp" && a.tone === "info" && a.label.includes("Grain Sales"));
+
+  // Five Year Plan ALONE (no other US DEFCON card) is NOT a DEFCON suicide card.
+  const fypOnly = freshBoard();
+  fypOnly.defcon = 2;
+  fypOnly.hands.USSR = [FIVE_YEAR_PLAN_ID, 17, 18, 19, 20, 21];
+  checks.defconFypAloneSafe = defconSuicideCardsInHand(redactState(fypOnly, "USSR"), "USSR").length === 0;
+
+  // Star Wars in USSR hand when US leads Space + Duck and Cover in discard -> DEFCON suicide!
+  const swS = freshBoard();
+  swS.defcon = 2;
+  swS.space = { US: 3, USSR: 1 };
+  swS.discard_pile = [...swS.discard_pile, DUCK_AND_COVER_ID];
+  swS.hands.USSR = [STAR_WARS_ID, 17, 18, 19, 20, 21];
+  checks.defconStarWarsWithSpaceLeadAndDiscard = defconSuicideCardsInHand(redactState(swS, "USSR"), "USSR").some(c => c.id === STAR_WARS_ID);
+  // Keep unused-import sanity for CIA & WWBY with direct checks.
+  swS.hands.USSR = [CIA_CREATED_ID, 17, 18, 19, 20, 21];
+  swS.hands.US = [WE_WILL_BURY_YOU_ID, 10, 11, 12, 13, 14, 15];
+  checks.defconCiaAndWwby = defconSuicideCardsInHand(redactState(swS, "USSR"), "USSR").some(c => c.id === CIA_CREATED_ID)
+    && defconSuicideCardsInHand(redactState(swS, "US"), "US").some(c => c.id === WE_WILL_BURY_YOU_ID);
 }
 
 // 7. Scan Lenses: Actionable Fragile + Live Cards (fog-of-war invariant: deck vs opp hand gives identical hits!).

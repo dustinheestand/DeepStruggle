@@ -354,8 +354,11 @@ export class ActionHud {
           class: "btn-warning",
         };
         const dangerKind = playModeDanger(state, playerRaw, modeName, pendingId);
+        const dangerKey = dangerKind === "defconEvent" ? "hud:warn.defconEventMode"
+          : dangerKind === "defconOppEvent" ? "hud:warn.defconOppEventMode"
+          : "hud:warn.defconSuicideMode";
         const dangerWarn = dangerKind
-          ? `<div class="cmc-inline-warn cmc-inline-danger">${t(dangerKind === "defconEvent" ? "hud:warn.defconEventMode" : "hud:warn.defconOppEventMode", { defcon: num(state.defcon) })}</div>`
+          ? `<div class="cmc-inline-warn cmc-inline-danger">${t(dangerKey, { defcon: num(state.defcon) })}</div>`
           : modeName === "OPS_COUP" && cmc ? cmcCoupModeWarnHtml() : "";
         const noradKind = !dangerWarn ? noradPlayModeWarn(state, playerRaw, modeName, pendingId) : null;
         const noradWarn = noradKind ? noradInlineWarnHtml(noradKind) : "";

@@ -23,7 +23,7 @@ import { ReplayStep } from "../replay_controls";
 import { CountryNode, GameState, RegionScores } from "../types";
 import { ABBR } from "./region_map";
 import { REGIONS, SCORING_CARDS, Side, cardWhere, countriesById, roundsIn } from "./summary";
-import { cardParityOf } from "../game/warnings";
+import { cardParityOf, defconSuicideCardsInHand } from "../game/warnings";
 
 const CARD_BY_NAME = new Map(CARDS_METADATA.map(c => [c.name, c]));
 const COUNTRY_BY_NAME = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
@@ -340,6 +340,7 @@ export interface StateAlarm {
   detail: string;
   region?: string;
   countryId?: number;
+  cardId?: number;
 }
 
 const REGION_URGENCY: ReadonlyMap<number, number> = new Map([
@@ -479,6 +480,49 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
       detail: k === 1
         ? `${enemy} has ${oppParity.hand} cards for ${oppParity.regularLeft} regular plays — no spare card to hold a bad event or play an 8th AR${oppParity.hasPlayableChina ? " without The China Card" : ""}.`
         : `${enemy} has ${oppParity.hand} cards for ${oppParity.regularLeft} regular plays — short ${shortArs} regular Action Round${shortArs === 1 ? "" : "s"}${oppParity.hasPlayableChina ? " (The China Card covers 1 AR)" : ""}.`,
+    });
+  }
+
+  // 2c. DEFCON suicide cards in hand (danger at DEFCON 2, warn at DEFCON 3+; symmetric info for known opp cards).
+  const defcon = shown.defcon ?? 5;
+  const mySuicides = defconSuicideCardsInHand(shown, me);
+  if (mySuicides.length > 0) {
+    const anyLethalNow = defcon <= 2 && mySuicides.some(c => c.lethalAtDefcon2);
+    const names = mySuicides.slice(0, 2).map(c => c.shortName).join(", ")
+      + (mySuicides.length > 2 ? ` +${mySuicides.length - 2}` : "");
+    const extraTrap = anyLethalNow && (mySuicides.length >= 2 || (myParity?.down ?? 0) >= 1);
+    const prefix = mySuicides.length >= 2
+      ? `${mySuicides.length} DEFCON suicides`
+      : anyLethalNow && (myParity?.down ?? 0) >= 1
+        ? "DEFCON suicide (0 hold!)"
+        : "DEFCON suicide in hand";
+    const suffix = defcon >= 3
+      ? ` (DEFCON ${defcon})`
+      : !anyLethalNow
+        ? " (no BG target yet)"
+        : "";
+    alarms.push({
+      id: "defcon-suicide-me",
+      tone: anyLethalNow ? "danger" : "warn",
+      priority: extraTrap ? 105 : anyLethalNow ? 96 : 77,
+      label: `${prefix} · ${names}${suffix}`,
+      detail: anyLethalNow
+        ? `At DEFCON ${defcon}, playing ${mySuicides.map(c => `${c.shortName} (${c.reason})`).join("; ")} for Ops loses the game — plan to hold, space, discard, or raise DEFCON.`
+        : `You hold ${mySuicides.map(c => `${c.shortName} (${c.reason})`).join("; ")} — plan around it before DEFCON reaches 2.`,
+      cardId: mySuicides[0].id,
+    });
+  }
+  const oppKnownSuicides = defconSuicideCardsInHand(shown, enemy);
+  if (oppKnownSuicides.length > 0) {
+    const names = oppKnownSuicides.slice(0, 2).map(c => c.shortName).join(", ")
+      + (oppKnownSuicides.length > 2 ? ` +${oppKnownSuicides.length - 2}` : "");
+    alarms.push({
+      id: "defcon-suicide-opp",
+      tone: "info",
+      priority: defcon <= 2 ? 78 : 55,
+      label: `${enemy} holds DEFCON suicide · ${names}`,
+      detail: `Known in ${enemy}'s hand: ${oppKnownSuicides.map(c => `${c.shortName} (${c.reason})`).join("; ")}.`,
+      cardId: oppKnownSuicides[0].id,
     });
   }
 

@@ -2182,6 +2182,57 @@ def test_down_a_card_header_alarms_and_north_sea_oil_warning(play_phone: Any) ->
     assert play_phone.locator("#decision-body button[data-primary='0']").is_visible()
 
 
+def test_defcon_suicide_hand_alert_and_play_confirmation(play_phone: Any) -> None:
+    """Holding a DEFCON suicide card (e.g. Grain Sales to Soviets for USSR, Lone Gunman for US)
+    surfaces a danger alert at DEFCON 2 (tapping opens the card sheet with a red warning) and asks
+    for thermonuclear-war confirmation before playing it for Ops (but not Space)."""
+    card_ids = {c["name"]: c["id"] for c in json.loads(Path("rules/cards.json").read_text())}
+    grain_sales = card_ids["Grain Sales to Soviets"]
+    cid = {c["name"]: c["id"] for c in json.loads(Path("rules/map.json").read_text())["countries"]}
+
+    play_phone.click("[data-open-settings]")
+    play_phone.wait_for_selector(".settings-sheet")
+    play_phone.click(".settings-sheet input[data-play-pref='alarms']")
+    play_phone.click(".settings-sheet [data-close-sheet]")
+
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 5
+    save["action_round"] = 2
+    save["defcon"] = 2
+    save["phasing_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.USSR)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.SELECT_CARD)
+    save["ctx_stack"][0]["resolving_card"] = 0
+    save["ussr_influence"][cid["Cuba"]] = 3
+    save["us_influence"][cid["Cuba"]] = 0
+    ussr_hand = int(ts.hand_of(ts.Player.USSR))
+    discard = int(ts.CardLocation.DISCARD_PILE)
+    for c_id in range(1, 111):
+        if save["card_locations"][c_id] in (ussr_hand, int(ts.CardLocation.HAND_USSR_KNOWN)):
+            save["card_locations"][c_id] = discard
+    for c_id in (grain_sales, 15, 16, 17, 18, 19, 20):
+        save["card_locations"][c_id] = ussr_hand
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    # Top Attention strip surfaces red danger alert for Grain Sales; tapping it opens the card sheet with red warning.
+    pill = play_phone.locator(".alarms-strip .alarm-pill.alarm-danger:has-text('Grain Sales')")
+    assert pill.count() == 1
+    pill.click()
+    play_phone.wait_for_selector("#play-sheet .card-sheet")
+    assert "DEFCON suicide" in play_phone.locator("#play-sheet .card-sheet-warn-danger").inner_text()
+
+    # Selecting Grain Sales -> Ops shows inline red warning (Space does not) and clicking Ops opens danger confirm.
+    play_phone.click(f"#play-sheet button[data-play='{grain_sales}']")
+    play_phone.wait_for_selector("#decision-body button[data-primary='2']")
+    assert play_phone.locator("#decision-body button[data-primary='2'] .cmc-inline-danger").count() == 1
+    assert play_phone.locator("#decision-body button[data-primary='1'] .cmc-inline-danger").count() == 0
+    play_phone.click("#decision-body button[data-primary='2']")
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm .confirm-danger")
+    assert "Grain Sales to Soviets" in play_phone.locator("#play-sheet .confirm-modal").inner_text()
+    play_phone.click("#play-sheet [data-confirm-cancel]")
+
+
 def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_phone: Any) -> None:
     """Global Tactical Radar renders all 84 label-free nodes with continent borders and Pacific
     US-Japan wrap, supports hold-and-drag Magnifying Loupe inspection, switches Scan Lenses

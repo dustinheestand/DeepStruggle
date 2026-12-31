@@ -14,7 +14,7 @@
  * Deliberately excludes Terrorism + Iranian Hostage Crisis and The China Card's own Asia bonus /
  * Formosan Resolution, which are printed directly on the cards being played.
  */
-import { CARDS_METADATA } from "../metadata";
+import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { engineLayout } from "../engine/layout";
 import { num } from "../html";
 import { cardName, sideName, t } from "../i18n";
@@ -30,11 +30,13 @@ const SCORING_IDS = new Set(CARDS_METADATA.filter(c => c.name.endsWith("Scoring"
 
 export const EUROPE_SCORING_ID = cardId("Europe Scoring");
 export const DUCK_AND_COVER_ID = cardId("Duck and Cover");
+export const FIVE_YEAR_PLAN_ID = cardId("Five Year Plan");
 export const SOCIALIST_GOV_ID = cardId("Socialist Governments");
 export const KOREAN_WAR_ID = cardId("Korean War");
 export const ARAB_ISRAELI_WAR_ID = cardId("Arab-Israeli War");
 export const OLYMPIC_GAMES_ID = cardId("Olympic Games");
 export const NATO_ID = cardId("NATO");
+export const CIA_CREATED_ID = cardId("CIA Created");
 export const INDO_PAKISTANI_WAR_ID = cardId("Indo-Pakistani War");
 export const UN_INTERVENTION_ID = cardId("UN Intervention");
 export const BRUSH_WAR_ID = cardId("Brush War");
@@ -42,21 +44,37 @@ export const QUAGMIRE_ID = cardId("Quagmire");
 export const BEAR_TRAP_ID = cardId("Bear Trap");
 export const SUMMIT_ID = cardId("Summit");
 export const HOW_I_LEARNED_ID = cardId("How I Learned to Stop Worrying");
+export const JUNTA_ID = cardId("Junta");
 export const MISSILE_ENVY_ID = cardId("Missile Envy");
 export const WE_WILL_BURY_YOU_ID = cardId("“We Will Bury You”");
 export const WILLY_BRANDT_ID = cardId("Willy Brandt");
+export const LONE_GUNMAN_ID = cardId("“Lone Gunman”");
+export const GRAIN_SALES_ID = cardId("Grain Sales to Soviets");
 export const MUSLIM_REV_ID = cardId("Muslim Revolution");
 export const FLOWER_POWER_ID = cardId("Flower Power");
 export const U2_INCIDENT_ID = cardId("U-2 Incident");
 export const OPEC_ID = cardId("OPEC");
+export const STAR_WARS_ID = cardId("Star Wars");
 export const KAL_007_ID = cardId("Soviets Shoot Down KAL-007");
+export const ORTEGA_ID = cardId("Ortega Elected in Nicaragua");
+export const NORTH_SEA_OIL_ID = cardId("North Sea Oil");
 export const WARGAMES_ID = cardId("Wargames");
 export const SOLIDARITY_ID = cardId("Solidarity");
 export const IRAN_IRAQ_WAR_ID = cardId("Iran-Iraq War");
-export const STAR_WARS_ID = cardId("Star Wars");
-export const NORTH_SEA_OIL_ID = cardId("North Sea Oil");
 export const YURI_AND_SAMANTHA_ID = cardId("Yuri and Samantha");
 export const CHINA_CARD_ID = cardId("The China Card");
+
+const DEFCON2_BG_IDS = new Set(
+  MAP_METADATA.countries
+    .filter(c => c.battleground && (c.region === "Africa" || c.region === "Central America" || c.region === "South America"))
+    .map(c => c.id),
+);
+const CA_SA_BG_IDS = new Set(
+  MAP_METADATA.countries
+    .filter(c => c.battleground && (c.region === "Central America" || c.region === "South America"))
+    .map(c => c.id),
+);
+const CUBA_ID = MAP_METADATA.countries.find(c => c.name === "Cuba")?.id ?? -1;
 
 const WAR_CARD_IDS = new Set([
   KOREAN_WAR_ID,
@@ -315,7 +333,119 @@ export function branchDropsDefconTo1(state: GameState, resolvingCard: number, br
   return false;
 }
 
-export type PlayModeDanger = "defconEvent" | "defconOppEvent";
+export interface DefconSuicideCard {
+  id: number;
+  shortName: string;
+  /** True when playing this card for Ops at DEFCON 2 loses the game on the current board. */
+  lethalAtDefcon2: boolean;
+  reason: string;
+}
+
+function hasBgInfluenceIn(state: GameState, side: "US" | "USSR", bgIds: Set<number>): boolean {
+  for (const c of Object.values(state.countries || {})) {
+    if (!bgIds.has(num(c.id))) continue;
+    const inf = side === "US" ? num(c.us_influence) : num(c.ussr_influence);
+    if (inf > 0) return true;
+  }
+  return false;
+}
+
+function hasCubaUsInfluence(state: GameState): boolean {
+  for (const c of Object.values(state.countries || {})) {
+    if (num(c.id) === CUBA_ID) return num(c.us_influence) > 0;
+  }
+  return false;
+}
+
+/**
+ * Opponent-aligned DEFCON suicide cards visible in `side`'s hand (`state.hands[side]`, so calling on
+ * a redacted state for the opponent only sees publicly revealed `HAND_<opp>_KNOWN` cards — never
+ * leaks hidden hand contents).
+ *
+ * - USSR: Duck and Cover, KAL-007, Grain Sales to Soviets (US can return & coup), CIA Created,
+ *   Star Wars (when US leads Space with a lethal discard), and Five Year Plan (when USSR also holds
+ *   a lethal US DEFCON card).
+ * - US: We Will Bury You, Lone Gunman, and Ortega Elected in Nicaragua (when US has influence in Cuba).
+ */
+export function defconSuicideCardsInHand(state: GameState, side: "US" | "USSR"): DefconSuicideCard[] {
+  if (state.is_terminal) return [];
+  const phase = state.current_phase_name || state.phase_name || "";
+  if (phase === "SETUP" || phase === "GAME_OVER") return [];
+  const hand = new Set((state.hands?.[side] || []).map(num));
+  if (hand.size === 0) return [];
+  const out: DefconSuicideCard[] = [];
+
+  if (side === "USSR") {
+    const usCoupsLower = !hasFlag(state, "NUCLEAR_SUBS_ACTIVE");
+    const hasBgTarget = hasBgInfluenceIn(state, "USSR", DEFCON2_BG_IDS);
+    const canUsCoupDrop = usCoupsLower && hasBgTarget;
+
+    if (hand.has(DUCK_AND_COVER_ID)) {
+      out.push({ id: DUCK_AND_COVER_ID, shortName: "Duck & Cover", lethalAtDefcon2: true, reason: "drops DEFCON by 1" });
+    }
+    if (hand.has(KAL_007_ID)) {
+      out.push({ id: KAL_007_ID, shortName: "KAL-007", lethalAtDefcon2: true, reason: "drops DEFCON by 1" });
+    }
+    if (hand.has(GRAIN_SALES_ID)) {
+      const otherLethal = hand.has(DUCK_AND_COVER_ID) || hand.has(KAL_007_ID) || (hand.has(CIA_CREATED_ID) && canUsCoupDrop);
+      const lethal = canUsCoupDrop || otherLethal;
+      out.push({
+        id: GRAIN_SALES_ID,
+        shortName: "Grain Sales",
+        lethalAtDefcon2: lethal,
+        reason: canUsCoupDrop ? "US can return it and coup a BG" : otherLethal ? "US can draw a DEFCON card from your hand" : "US can return it for a coup if you hold a CA/SA/Africa BG",
+      });
+    }
+    if (hand.has(CIA_CREATED_ID)) {
+      out.push({
+        id: CIA_CREATED_ID,
+        shortName: "CIA",
+        lethalAtDefcon2: canUsCoupDrop,
+        reason: canUsCoupDrop ? "US 1-Op BG coup on your AR" : "US 1-Op coup if you enter a CA/SA/Africa BG",
+      });
+    }
+    if (hand.has(STAR_WARS_ID) && num(state.space?.US) > num(state.space?.USSR)) {
+      const discards = new Set((state.discard_pile || []).map(num));
+      const lethalDiscard = discards.has(DUCK_AND_COVER_ID) || discards.has(WE_WILL_BURY_YOU_ID)
+        || discards.has(KAL_007_ID) || discards.has(HOW_I_LEARNED_ID)
+        || (canUsCoupDrop && (discards.has(CIA_CREATED_ID) || discards.has(GRAIN_SALES_ID)))
+        || (usCoupsLower && hasBgInfluenceIn(state, "USSR", CA_SA_BG_IDS) && discards.has(JUNTA_ID));
+      if (lethalDiscard) {
+        out.push({ id: STAR_WARS_ID, shortName: "Star Wars", lethalAtDefcon2: true, reason: "US leads Space with a DEFCON card in discard" });
+      }
+    }
+    if (hand.has(FIVE_YEAR_PLAN_ID) && out.some(c => c.lethalAtDefcon2)) {
+      out.push({ id: FIVE_YEAR_PLAN_ID, shortName: "Five Year Plan", lethalAtDefcon2: true, reason: "can randomly trigger a US DEFCON card in your hand" });
+    }
+  } else {
+    const hasBgTarget = hasBgInfluenceIn(state, "US", DEFCON2_BG_IDS);
+    if (hand.has(WE_WILL_BURY_YOU_ID)) {
+      out.push({ id: WE_WILL_BURY_YOU_ID, shortName: "We Will Bury You", lethalAtDefcon2: true, reason: "drops DEFCON by 1" });
+    }
+    if (hand.has(LONE_GUNMAN_ID)) {
+      out.push({
+        id: LONE_GUNMAN_ID,
+        shortName: "Lone Gunman",
+        lethalAtDefcon2: hasBgTarget,
+        reason: hasBgTarget ? "USSR 1-Op BG coup on your AR" : "USSR 1-Op coup if you enter a CA/SA/Africa BG",
+      });
+    }
+    if (hand.has(ORTEGA_ID) && hasCubaUsInfluence(state)) {
+      out.push({ id: ORTEGA_ID, shortName: "Ortega", lethalAtDefcon2: true, reason: "USSR free coup in Cuba on your AR" });
+    }
+  }
+  return out;
+}
+
+/** Non-null when `cardIdNum` is currently a lethal DEFCON suicide play for `player` at DEFCON <= 2. */
+export function defconSuicidePlayCard(state: GameState, player: string, cardIdNum: number): DefconSuicideCard | null {
+  if (state.is_terminal || num(state.defcon) > 2) return null;
+  if (player !== "US" && player !== "USSR") return null;
+  const hit = defconSuicideCardsInHand(state, player).find(c => c.id === cardIdNum && c.lethalAtDefcon2);
+  return hit ?? null;
+}
+
+export type PlayModeDanger = "defconEvent" | "defconOppEvent" | "defconSuicideOpp";
 
 /** Whether selecting `modeName` on `pendingCardId` will lower DEFCON to 1 (immediate loss). */
 export function playModeDanger(
@@ -325,13 +455,17 @@ export function playModeDanger(
   pendingCardId: number,
 ): PlayModeDanger | null {
   if (modeName === "SPACE") return null;
-  if (!eventDropsDefconTo1(state, pendingCardId)) return null;
-  if (modeName === "EVENT") return "defconEvent";
-  if (
-    (modeName === "OPS_INFLUENCE" || modeName === "OPS_COUP" || modeName === "OPS_REALIGN") &&
-    isOpponentCard(pendingCardId, player)
-  ) {
-    return "defconOppEvent";
+  if (eventDropsDefconTo1(state, pendingCardId)) {
+    if (modeName === "EVENT") return "defconEvent";
+    if (
+      (modeName === "OPS_INFLUENCE" || modeName === "OPS_COUP" || modeName === "OPS_REALIGN") &&
+      isOpponentCard(pendingCardId, player)
+    ) {
+      return "defconOppEvent";
+    }
+  }
+  if (isOpponentCard(pendingCardId, player) && defconSuicidePlayCard(state, player, pendingCardId)) {
+    return "defconSuicideOpp";
   }
   return null;
 }
@@ -522,6 +656,32 @@ export function stepConfirmSpec(inp: StepConfirmInput): ConfirmModalSpec | null 
     };
   }
 
+  // 2b. Playing a lethal opponent DEFCON suicide card (CIA Created, Lone Gunman, Grain Sales,
+  //     Ortega with US in Cuba, Star Wars with lethal discard, Five Year Plan with US DEFCON card)
+  //     in any non-Space mode at DEFCON 2 (where the opponent's follow-up coup drops DEFCON to 1).
+  if (
+    dType === L.decision_types.SELECT_PLAY_MODE &&
+    !confirmDone &&
+    primary !== L.resolutions.SPACE
+  ) {
+    const pendingId = num(ctx.pending_op_card);
+    const suicide = isOpponentCard(pendingId, decider) ? defconSuicidePlayCard(before, decider, pendingId) : null;
+    if (suicide) {
+      return {
+        tone: "danger",
+        eyebrow: t("hud:cmc.confirmEyebrow"),
+        title: t("hud:cmc.confirmTitle"),
+        body: t("hud:warn.defconSuicideBody", {
+          defcon: num(before.defcon),
+          card: labelOfCard(pendingId),
+          reason: suicide.reason,
+        }),
+        okLabel: t("app:play.confirm.loseAnyway"),
+        cancelLabel: t("app:play.confirm.cancel"),
+      };
+    }
+  }
+
   // 3. Europe Scoring when the opponent Controls Europe -> immediate loss.
   if (
     !hadRandomDiscard &&
@@ -708,7 +868,7 @@ export function staticConfirmSpec(state: GameState, action: MicroAction): Confir
   const primary = num(action.primary_id);
   const confirmDone = !!((action.flags ?? 0) & L.action_flags.CONFIRM_DONE);
 
-  // DEFCON-1 suicide via Event or Branch.
+  // DEFCON-1 suicide via Event, Branch, or lethal opponent DEFCON suicide card in non-Space mode.
   if (
     (dType === L.decision_types.SELECT_PLAY_MODE && !confirmDone && primary === L.resolutions.EVENT && eventDropsDefconTo1(state, num(ctx.pending_op_card))) ||
     (dType === L.decision_types.CHOOSE_BRANCH && !confirmDone && branchDropsDefconTo1(state, num(ctx.resolving_card || ctx.pending_op_card), primary))
@@ -722,6 +882,24 @@ export function staticConfirmSpec(state: GameState, action: MicroAction): Confir
       okLabel: t("app:play.confirm.loseAnyway"),
       cancelLabel: t("app:play.confirm.cancel"),
     };
+  }
+  if (dType === L.decision_types.SELECT_PLAY_MODE && !confirmDone && primary !== L.resolutions.SPACE) {
+    const pendingId = num(ctx.pending_op_card);
+    const suicide = isOpponentCard(pendingId, decider) ? defconSuicidePlayCard(state, decider, pendingId) : null;
+    if (suicide) {
+      return {
+        tone: "danger",
+        eyebrow: t("hud:cmc.confirmEyebrow"),
+        title: t("hud:cmc.confirmTitle"),
+        body: t("hud:warn.defconSuicideBody", {
+          defcon: num(state.defcon),
+          card: labelOfCard(pendingId),
+          reason: suicide.reason,
+        }),
+        okLabel: t("app:play.confirm.loseAnyway"),
+        cancelLabel: t("app:play.confirm.cancel"),
+      };
+    }
   }
 
   // Held Scoring Card loss.
