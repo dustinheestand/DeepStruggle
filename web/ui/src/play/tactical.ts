@@ -2,14 +2,20 @@
  * Pure board-intelligence helpers for the phone page (play.html) — no DOM, testable under Node:
  *
  * - Layer 1 State Alarms (`computeStateAlarms`): strictly bounded (0–4) active-right-now structural
- *   alerts (unmet active conditional effects like NORAD Canada / Formosan Taiwan, late-turn Mil Ops
- *   shortfall, live-region Control/Domination cliffs, face-up opponent China Card exposure).
+ *   alerts, symmetric between defensive threats and offensive opportunities (unmet active
+ *   conditional effects like NORAD Canada / Formosan Taiwan, late-turn Mil Ops shortfall, symmetric
+ *   live-region Control/Domination cliffs, and symmetric face-up China Card exposure).
  * - Conditional effect status (`conditionalEffectStatus`) and inline country badges
  *   (`countryContextTags`) for NORAD, Formosan Resolution, and China Card exposure.
  * - Promoted non-battlegrounds (`promotedNonBgsForRegion`) for the 6-band Battleground Strips.
- * - Layer 2 Scan Lenses (`computeLens`): on-demand `Fragile`, `Live Cards` (unseen/held card
- *   exposures, strictly respecting player fog-of-war), and `This Turn` overlays for the Global
- *   Tactical Radar.
+ * - Layer 2 Scan Lenses (`computeLens`):
+ *   - `fragile`: strictly actionable for the viewing player (`me`) — empty/uncontrolled/contested or
+ *     enemy exact-stability BGs ONLY when `me` can act (via adjacency, legal non-suicidal coup, or
+ *     a card in `me`'s hand / face-up China Card), and `me`'s own exact-stability BGs ONLY when
+ *     `me` can reinforce them AND the opponent can actually attack them (adjacency, legal coup,
+ *     face-up China Card, or a live threat card).
+ *   - `cards`: unseen/held card exposures strictly respecting player fog-of-war.
+ *   - `turn`: cumulative per-country deltas during the current turn.
  * - Replay / turn-scrubber bookmarks (`turnBookmarks`, `turnCountryDeltas`).
  */
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
@@ -21,6 +27,7 @@ import { REGIONS, SCORING_CARDS, Side, cardWhere, countriesById, roundsIn } from
 const CARD_BY_NAME = new Map(CARDS_METADATA.map(c => [c.name, c]));
 const COUNTRY_BY_NAME = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
 const COUNTRY_BY_ID = new Map(MAP_METADATA.countries.map(c => [c.id, c]));
+const SLOT_BY_REGION = new Map(REGIONS.map(r => [r.name, r.slot]));
 
 const cardId = (name: string): number => CARD_BY_NAME.get(name)?.id ?? -1;
 const countryId = (name: string): number => COUNTRY_BY_NAME.get(name)?.id ?? -1;
@@ -69,12 +76,18 @@ const CID_BLOCKADE = cardId("Blockade");
 const CID_KOREAN_WAR = cardId("Korean War");
 const CID_ROMANIAN_ABDICATION = cardId("Romanian Abdication");
 const CID_ARAB_ISRAELI_WAR = cardId("Arab-Israeli War");
+const CID_COMECON = cardId("Comecon");
 const CID_NASSER = cardId("Nasser");
+const CID_WARSAW_PACT = cardId("Warsaw Pact Formed");
 const CID_DE_GAULLE = cardId("De Gaulle Leads France");
+const CID_TRUMAN = cardId("Truman Doctrine");
+const CID_MARSHALL_PLAN = cardId("Marshall Plan");
 const CID_INDO_PAK = cardId("Indo-Pakistani War");
 const CID_US_JAPAN = cardId("US/Japan Mutual Defense Pact");
 const CID_SUEZ_CRISIS = cardId("Suez Crisis");
+const CID_EE_UNREST = cardId("East European Unrest");
 const CID_DECOLONIZATION = cardId("Decolonization");
+const CID_DESTALINIZATION = cardId("De-Stalinization");
 const CID_FORMOSAN = cardId("Formosan Resolution");
 const CID_BRUSH_WAR = cardId("Brush War");
 const CID_JUNTA = cardId("Junta");
@@ -87,18 +100,24 @@ const CID_OPEC = cardId("OPEC");
 const CID_COLONIAL_REAR_GUARDS = cardId("Colonial Rear Guards");
 const CID_PANAMA_CANAL = cardId("Panama Canal Returned");
 const CID_CAMP_DAVID = cardId("Camp David Accords");
+const CID_PUPPET_GOV = cardId("Puppet Governments");
 const CID_JOHN_PAUL = cardId("John Paul II Elected Pope");
+const CID_OAS = cardId("OAS Founded");
 const CID_SADAT = cardId("Sadat Expels Soviets");
+const CID_VOA = cardId("The Voice of America");
 const CID_LIBERATION_THEOLOGY = cardId("Liberation Theology");
 const CID_IRANIAN_HOSTAGE = cardId("Iranian Hostage Crisis");
 const CID_IRON_LADY = cardId("The Iron Lady");
 const CID_REAGAN_LIBYA = cardId("Reagan Bombs Libya");
+const CID_REFORMER = cardId("The Reformer");
 const CID_ORTEGA = cardId("Ortega Elected in Nicaragua");
 const CID_TEAR_DOWN = cardId("Tear Down this Wall");
+const CID_PERSHING = cardId("Pershing II Deployed");
 const CID_SOLIDARITY = cardId("Solidarity");
 const CID_IRAN_IRAQ = cardId("Iran-Iraq War");
 const CID_SPECIAL_REL = cardId("Special Relationship");
 const CID_NORAD = cardId("NORAD");
+const CID_AWACS = cardId("AWACS Sale to Saudis");
 
 const NEIGHBOUR_IDS: ReadonlyMap<number, readonly number[]> = (() => {
   const m = new Map<number, number[]>();
@@ -155,10 +174,18 @@ export function isEffectiveBattleground(state: GameState, byId: Map<number, Coun
   return false;
 }
 
-/** Whether `side` currently has placement access into `countryIdNum` (present, adjacent, or superpower-adjacent). */
-export function hasPlacementAccess(byId: Map<number, CountryNode>, countryIdNum: number, side: Side): boolean {
+/** Whether Chernobyl currently blocks USSR Ops influence placement in `region`. */
+function chernobylBlocks(state: GameState, side: Side, region: string): boolean {
+  if (side !== "USSR" || !hasFlag(state, "CHERNOBYL_ACTIVE")) return false;
+  const slot = SLOT_BY_REGION.get(region);
+  return slot !== undefined && state.chernobyl_region === slot;
+}
+
+/** Whether `side` currently has Ops placement access into `countryIdNum` (present, adjacent, or superpower-adjacent). */
+export function hasPlacementAccess(byId: Map<number, CountryNode>, countryIdNum: number, side: Side, state?: GameState): boolean {
   const meta = COUNTRY_BY_ID.get(countryIdNum);
   if (!meta) return false;
+  if (state && chernobylBlocks(state, side, meta.region)) return false;
   if (sideInf(byId.get(countryIdNum), side) > 0) return true;
   if ((side === "US" && meta.superpower_adjacent === "USA") || (side === "USSR" && meta.superpower_adjacent === "USSR")) {
     return true;
@@ -169,37 +196,66 @@ export function hasPlacementAccess(byId: Map<number, CountryNode>, countryIdNum:
   return false;
 }
 
-/** Whether `side` can reach `countryIdNum` directly or across 1 non-enemy-controlled Asian country (China Card 5 Ops). */
-function hasNearAsiaAccess(byId: Map<number, CountryNode>, countryIdNum: number, side: Side): boolean {
-  if (hasPlacementAccess(byId, countryIdNum, side)) return true;
-  const enemy = opp(side);
-  for (const nid of NEIGHBOUR_IDS.get(countryIdNum) || []) {
-    const nMeta = COUNTRY_BY_ID.get(nid);
-    if (!nMeta || nMeta.region !== "Asia") continue;
-    // Skip intermediate countries already controlled by the defender (e.g. US-controlled S. Korea blocking Japan).
-    if (byId.get(nid)?.controlled_by === enemy) continue;
-    if (hasPlacementAccess(byId, nid, side)) return true;
+/**
+ * Whether `actor` can conduct a legal, non-suicidal Ops coup in `countryIdNum` at the current
+ * DEFCON and active flags (ignoring Cuban Missile Crisis cancellation edge cases).
+ */
+export function canLegallyCoup(state: GameState, byId: Map<number, CountryNode>, countryIdNum: number, actor: Side): boolean {
+  const meta = COUNTRY_BY_ID.get(countryIdNum);
+  if (!meta) return false;
+  const node = byId.get(countryIdNum);
+  const enemy = opp(actor);
+  // Must have opponent influence to coup.
+  if (sideInf(node, enemy) <= 0) return false;
+  // Cuban Missile Crisis makes coups suicidal unless paid off first.
+  if ((actor === "US" && hasFlag(state, "CMC_ACTIVE_US")) || (actor === "USSR" && hasFlag(state, "CMC_ACTIVE_USSR"))) {
+    return false;
   }
-  return false;
+  const defcon = state.defcon ?? 5;
+  if (meta.region === "Europe" && defcon < 5) return false;
+  if (meta.region === "Asia" && defcon < 4) return false;
+  if (meta.region === "Middle East" && defcon < 3) return false;
+  if (defcon <= 1) return false;
+  // Battleground coup at DEFCON 2 loses the game unless US has Nuclear Subs.
+  if (defcon === 2 && meta.battleground && !(actor === "US" && hasFlag(state, "NUCLEAR_SUBS_ACTIVE"))) {
+    return false;
+  }
+  // NATO protects US-controlled European countries from USSR coups (unless De Gaulle / Willy Brandt).
+  if (actor === "USSR" && meta.region === "Europe" && node?.controlled_by === "US" && hasFlag(state, "NATO_ACTIVE")) {
+    const frOpen = countryIdNum === FRANCE_ID && hasFlag(state, "NATO_CANCELED_FRANCE");
+    const wgOpen = countryIdNum === WEST_GERMANY_ID
+      && (hasFlag(state, "WILLY_BRANDT_PLAYED") || hasFlag(state, "NATO_CANCELED_WEST_GERMANY"));
+    if (!frOpen && !wgOpen) return false;
+  }
+  // US/Japan Mutual Defense Pact protects Japan from USSR coups.
+  if (actor === "USSR" && countryIdNum === JAPAN_ID && hasFlag(state, "US_JAPAN_PACT_ACTIVE")) {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Asian battlegrounds controlled by `me` at exact stability (0 overcontrol) while the opponent holds
- * The China Card face-up & playable and can reach them (prioritizing Thailand & Pakistan first).
+ * Asian battlegrounds controlled by `defender` at exact stability (0 overcontrol) while `attacker`
+ * holds The China Card face-up & playable and has placement access (prioritizing Thailand & Pakistan).
  */
-export function chinaCardExposedIds(shown: GameState, me: Side): number[] {
-  const enemy = opp(me);
-  if (!shown.china_card || shown.china_card.holder !== enemy || !shown.china_card.playable) return [];
+export function chinaCardTargetsFor(shown: GameState, attacker: Side): number[] {
+  if (!shown.china_card || shown.china_card.holder !== attacker || !shown.china_card.playable) return [];
+  const defender = opp(attacker);
   const byId = countriesById(shown);
   const out: number[] = [];
   for (const id of ASIA_BG_PRIORITY) {
     const node = byId.get(id);
-    if (node?.controlled_by !== me) continue;
-    if (controlMargin(node, id, me) > 0) continue; // overcontrolled
-    if (!hasNearAsiaAccess(byId, id, enemy)) continue;
+    if (node?.controlled_by !== defender) continue;
+    if (controlMargin(node, id, defender) > 0) continue;
+    if (!hasPlacementAccess(byId, id, attacker, shown)) continue;
     out.push(id);
   }
   return out;
+}
+
+/** Asian battlegrounds controlled by `me` exposed to an opponent's face-up China Card. */
+export function chinaCardExposedIds(shown: GameState, me: Side): number[] {
+  return chinaCardTargetsFor(shown, opp(me));
 }
 
 /** Live-region check: true when a region's scoring card is still in your hand or unseen. */
@@ -265,10 +321,13 @@ export function countryContextTags(shown: GameState, me: Side): Map<number, Coun
   for (const id of chinaCardExposedIds(shown, me)) {
     if (!out.has(id)) out.set(id, { text: "CC", tone: "warn" });
   }
+  for (const id of chinaCardTargetsFor(shown, me)) {
+    if (!out.has(id)) out.set(id, { text: "CC", tone: "info" });
+  }
   return out;
 }
 
-// ---- Layer 1: High-Signal State Alarms (hard-capped 0..4 items) --------------------------------
+// ---- Layer 1: High-Signal Symmetric State Alarms (hard-capped 0..4 items) ----------------------
 
 export type AlarmTone = "danger" | "warn" | "info";
 
@@ -291,10 +350,35 @@ const REGION_URGENCY: ReadonlyMap<number, number> = new Map([
   [4, 25], // Central America
 ]);
 
+interface SideScoreCount {
+  status: string | null;
+  battlegrounds: number;
+  countries: number;
+}
+
+/** Whether `leader`'s Domination hangs by a single country, single BG, or lone non-BG. */
+function isDominationFragile(leader: SideScoreCount, trailer: SideScoreCount): boolean {
+  if (leader.status !== "DOMINATION") return false;
+  return leader.battlegrounds === trailer.battlegrounds + 1
+    || leader.countries === trailer.countries + 1
+    || leader.countries === leader.battlegrounds + 1;
+}
+
+/** Whether `side` is a single country or BG away from achieving Domination over `other`. */
+function isOneFromDomination(side: SideScoreCount, other: SideScoreCount): boolean {
+  if (side.status === "DOMINATION" || side.status === "CONTROL") return false;
+  const hasNonBg = side.countries > side.battlegrounds;
+  return (
+    (side.battlegrounds > other.battlegrounds && side.countries === other.countries) ||
+    (side.battlegrounds > other.battlegrounds && side.countries > other.countries && !hasNonBg) ||
+    (side.battlegrounds === other.battlegrounds && side.countries > other.countries && hasNonBg && side.battlegrounds > 0)
+  );
+}
+
 /**
- * Compute strictly bounded (at most 4) active-right-now board alarms. Never fires on speculative
- * unseen deck cards — only active ongoing effects with unmet conditions, late-turn Mil Ops
- * deficits, razor-thin scoring cliffs in LIVE regions, and face-up opponent China Card exposure.
+ * Compute strictly bounded (at most 4) active-right-now board alarms, symmetric between threats to
+ * defend and opportunities to seize (e.g. if your opponent can break your Domination in 1 step,
+ * both of you see it from your respective sides). Never fires on speculative unseen deck cards.
  */
 export function computeStateAlarms(shown: GameState, scores: RegionScores | null, me: Side): StateAlarm[] {
   if (shown.is_terminal) return [];
@@ -302,7 +386,7 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
   const byId = countriesById(shown);
   const enemy = opp(me);
 
-  // 1. Unmet conditions on active ongoing effects (the NORAD-Canada & Formosan-Taiwan class).
+  // 1. Unmet conditions on active ongoing effects (symmetric for both players).
   if (hasFlag(shown, "NORAD_ACTIVE")) {
     const ca = byId.get(CANADA_ID);
     if (ca?.controlled_by !== "US") {
@@ -311,7 +395,7 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
       alarms.push({
         id: "norad-canada",
         tone: me === "US" ? "warn" : "info",
-        priority: me === "US" ? 95 : 40,
+        priority: me === "US" ? 95 : 42,
         label: me === "US"
           ? `NORAD unarmed · CA ${us}/${ussr} (+${need})`
           : `NORAD off · US lacks CA (${us}/${ussr})`,
@@ -323,17 +407,21 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
       });
     }
   }
-  if (hasFlag(shown, "FORMOSAN_RESOLUTION_ACTIVE") && me === "US") {
+  if (hasFlag(shown, "FORMOSAN_RESOLUTION_ACTIVE")) {
     const tw = byId.get(TAIWAN_ID);
     if (tw?.controlled_by !== "US") {
       const us = tw?.us_influence ?? 0, ussr = tw?.ussr_influence ?? 0;
       const need = needToControl(tw, TAIWAN_ID, "US");
       alarms.push({
         id: "formosan-taiwan",
-        tone: "warn",
-        priority: 72,
-        label: `Formosan off · TW ${us}/${ussr} (+${need})`,
-        detail: `Formosan Resolution is active, but US does not control Taiwan (${us}/${ussr}, needs +${need}).`,
+        tone: me === "US" ? "warn" : "info",
+        priority: me === "US" ? 72 : 36,
+        label: me === "US"
+          ? `Formosan off · TW ${us}/${ussr} (+${need})`
+          : `Formosan off · US lacks TW (${us}/${ussr})`,
+        detail: me === "US"
+          ? `Formosan Resolution is active, but US does not control Taiwan (${us}/${ussr}, needs +${need}).`
+          : `Formosan Resolution is active, but US does not control Taiwan (${us}/${ussr}), so it is not an Asia BG.`,
         region: "Asia",
         countryId: TAIWAN_ID,
       });
@@ -357,7 +445,7 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
     }
   }
 
-  // 3. Face-up opponent China Card exposure on un-overcontrolled Asian BGs.
+  // 3. Symmetric face-up China Card exposure (opponent's threat OR your own opportunity).
   const ccExposed = chinaCardExposedIds(shown, me);
   if (ccExposed.length > 0) {
     const names = ccExposed.slice(0, 3).map(id => ABBR[COUNTRY_BY_ID.get(id)?.name ?? ""] ?? "?").join(", ");
@@ -372,8 +460,22 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
       countryId: ccExposed[0],
     });
   }
+  const ccOwnTargets = chinaCardTargetsFor(shown, me);
+  if (ccOwnTargets.length > 0) {
+    const names = ccOwnTargets.slice(0, 3).map(id => ABBR[COUNTRY_BY_ID.get(id)?.name ?? ""] ?? "?").join(", ");
+    const fullNames = ccOwnTargets.map(id => COUNTRY_BY_ID.get(id)?.name ?? "").join(", ");
+    alarms.push({
+      id: "china-card-opportunity",
+      tone: "info",
+      priority: 76,
+      label: `Your China Card · ${names} 0-overctl`,
+      detail: `You hold The China Card face up and can reach ${enemy}'s ${fullNames} at exact stability.`,
+      region: "Asia",
+      countryId: ccOwnTargets[0],
+    });
+  }
 
-  // 4. Razor-thin scoring cliffs in LIVE regions only (Control danger + at most 1–2 Domination cliffs).
+  // 4. Symmetric razor-thin scoring cliffs in LIVE regions only.
   if (scores) {
     const cliffs: StateAlarm[] = [];
     for (const r of REGIONS) {
@@ -386,10 +488,10 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
         + (r.slot === 1 && hasFlag(shown, "FORMOSAN_RESOLUTION_ACTIVE") && byId.get(TAIWAN_ID)?.controlled_by === "US" ? 1 : 0);
       const basePrio = REGION_URGENCY.get(r.slot) ?? 20;
 
-      // Control danger (highest priority — especially Europe automatic victory!).
+      // Control held (symmetric).
       if (oppSide.status === "CONTROL") {
         cliffs.push({
-          id: `ctrl-${r.slot}`,
+          id: `ctrl-opp-${r.slot}`,
           tone: "danger",
           priority: r.slot === 0 ? 110 : 88 + basePrio * 0.1,
           label: `${r.name} (live): ${enemy} has Control!`,
@@ -400,6 +502,21 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
         });
         continue;
       }
+      if (mySide.status === "CONTROL") {
+        cliffs.push({
+          id: `ctrl-me-${r.slot}`,
+          tone: r.slot === 0 ? "warn" : "info",
+          priority: r.slot === 0 ? 104 : 74 + basePrio * 0.1,
+          label: `${r.name} (live): you hold Control`,
+          detail: r.slot === 0
+            ? `You currently Control Europe while Europe Scoring is live — defend it to win!`
+            : `You currently Control ${r.name} while its scoring card is live.`,
+          region: r.name,
+        });
+        continue;
+      }
+
+      // Europe 4/5 BGs Control threat / opportunity (symmetric).
       if (r.slot === 0 && oppSide.battlegrounds >= totalBgs - 1 && oppSide.battlegrounds >= 4) {
         cliffs.push({
           id: "eu-ctrl-threat",
@@ -411,60 +528,77 @@ export function computeStateAlarms(shown: GameState, scores: RegionScores | null
         });
         continue;
       }
-
-      // 1-step Domination cliffs: opponent 1 step from Domination, or your Domination hangs by 1 country/BG.
-      const oppHasNonBg = oppSide.countries > oppSide.battlegrounds;
-      const myHasNonBg = mySide.countries > mySide.battlegrounds;
-      const oppOneFromDom = oppSide.status !== "DOMINATION" && (
-        (oppSide.battlegrounds > mySide.battlegrounds && oppSide.countries === mySide.countries && oppHasNonBg) ||
-        (oppSide.battlegrounds > mySide.battlegrounds && oppSide.countries > mySide.countries && !oppHasNonBg) ||
-        (oppSide.battlegrounds === mySide.battlegrounds && oppSide.countries > mySide.countries && oppHasNonBg && oppSide.battlegrounds > 0)
-      );
-      const myDomFragile = mySide.status === "DOMINATION" && (
-        mySide.battlegrounds === oppSide.battlegrounds + 1 && mySide.countries === oppSide.countries + 1
-      );
-      const myOneFromDom = mySide.status !== "DOMINATION" && (
-        (mySide.battlegrounds > oppSide.battlegrounds && mySide.countries === oppSide.countries) ||
-        (mySide.battlegrounds > oppSide.battlegrounds && mySide.countries > oppSide.countries && !myHasNonBg)
-      );
-
-      if (oppOneFromDom) {
+      if (r.slot === 0 && mySide.battlegrounds >= totalBgs - 1 && mySide.battlegrounds >= 4) {
         cliffs.push({
-          id: `dom-opp-${r.slot}`,
+          id: "eu-ctrl-opp",
+          tone: "info",
+          priority: 90,
+          label: `Europe (live): you have ${mySide.battlegrounds}/${totalBgs} BGs`,
+          detail: `You are within 1 battleground of Europe Control while Europe Scoring is live.`,
+          region: "Europe",
+        });
+        continue;
+      }
+
+      // Symmetric Domination break (protect thin Domination vs break opponent's thin Domination).
+      if (isDominationFragile(mySide, oppSide)) {
+        cliffs.push({
+          id: `dom-defend-${r.slot}`,
           tone: "warn",
+          priority: basePrio + 16,
+          label: `${r.name} (live): defend Dom (${mySide.battlegrounds}-${mySide.countries}/${oppSide.battlegrounds}-${oppSide.countries})`,
+          detail: `${enemy} is 1 step from breaking your Domination in ${r.name} — reinforce to protect it.`,
+          region: r.name,
+        });
+      } else if (isDominationFragile(oppSide, mySide)) {
+        cliffs.push({
+          id: `dom-break-${r.slot}`,
+          tone: "info",
           priority: basePrio + 15,
-          label: `${r.name} (live): ${enemy} 1 from Dom`,
-          detail: `${enemy} (${oppSide.battlegrounds}-${oppSide.countries}) is 1 country/BG from Dominating ${r.name}.`,
+          label: `${r.name} (live): 1 from breaking ${enemy} Dom`,
+          detail: `${enemy}'s Domination in ${r.name} (${oppSide.battlegrounds}-${oppSide.countries} vs ${mySide.battlegrounds}-${mySide.countries}) hangs by 1 country/BG.`,
           region: r.name,
         });
-      } else if (myDomFragile) {
-        cliffs.push({
-          id: `dom-fragile-${r.slot}`,
-          tone: "info",
-          priority: basePrio + 5,
-          label: `${r.name} (live): thin Dom (${mySide.battlegrounds}-${mySide.countries}/${oppSide.battlegrounds}-${oppSide.countries})`,
-          detail: `Your Domination in ${r.name} leads by just 1 BG and 1 country.`,
-          region: r.name,
-        });
-      } else if (myOneFromDom) {
-        cliffs.push({
-          id: `dom-me-${r.slot}`,
-          tone: "info",
-          priority: basePrio + 8,
-          label: `${r.name} (live): +1 country for Dom`,
-          detail: !myHasNonBg
-            ? `You lead ${r.name} BGs (${mySide.battlegrounds}-${mySide.countries}) — any 1 non-BG gives Domination.`
-            : `You lead ${r.name} BGs (${mySide.battlegrounds}-${mySide.countries} vs ${oppSide.battlegrounds}-${oppSide.countries}) — +1 country gives Domination.`,
-          region: r.name,
-        });
+      } else {
+        // Symmetric 1-step-from-taking-Domination (if neither side already holds Domination).
+        const oppOne = isOneFromDomination(oppSide, mySide);
+        const myOne = isOneFromDomination(mySide, oppSide);
+        if (oppOne && myOne) {
+          cliffs.push({
+            id: `dom-race-${r.slot}`,
+            tone: "warn",
+            priority: basePrio + 14,
+            label: `${r.name} (live): Dom race (${mySide.battlegrounds}-${mySide.countries}/${oppSide.battlegrounds}-${oppSide.countries})`,
+            detail: `Both sides are 1 step from Dominating ${r.name}.`,
+            region: r.name,
+          });
+        } else if (oppOne) {
+          cliffs.push({
+            id: `dom-opp-${r.slot}`,
+            tone: "warn",
+            priority: basePrio + 12,
+            label: `${r.name} (live): ${enemy} 1 from Dom`,
+            detail: `${enemy} (${oppSide.battlegrounds}-${oppSide.countries}) is 1 country/BG from Dominating ${r.name}.`,
+            region: r.name,
+          });
+        } else if (myOne) {
+          cliffs.push({
+            id: `dom-me-${r.slot}`,
+            tone: "info",
+            priority: basePrio + 11,
+            label: `${r.name} (live): you're 1 from Dom`,
+            detail: `You (${mySide.battlegrounds}-${mySide.countries}) are 1 country/BG from Dominating ${r.name}.`,
+            region: r.name,
+          });
+        }
       }
     }
     cliffs.sort((a, b) => b.priority - a.priority);
-    // Keep all danger cliffs + at most 1 non-danger Domination cliff so the bar stays ultra-quiet.
+    // Keep all danger cliffs + up to 2 non-danger cliffs so symmetric offense & defense can coexist.
     let nonDangerKept = 0;
     for (const c of cliffs) {
       if (c.tone === "danger") alarms.push(c);
-      else if (nonDangerKept < 1) {
+      else if (nonDangerKept < 2) {
         alarms.push(c);
         nonDangerKept++;
       }
@@ -540,7 +674,6 @@ export function turnCountryDeltas(
   const hi = Math.min(upToStep, steps.length);
   const curState = steps[hi - 1]?.state_snapshot;
   if (!curState) return out;
-  // Find the last snapshot BEFORE `currentTurn` began (or `start` if Turn 1).
   let baseState: GameState = start;
   for (let i = hi - 1; i >= 0; i--) {
     const snap = steps[i].state_snapshot;
@@ -580,6 +713,10 @@ function isCardLive(shown: GameState, id: number, me: Side): boolean {
   return w === "unseen" || w === "hand";
 }
 
+function inHand(shown: GameState, id: number, me: Side): boolean {
+  return id > 0 && (shown.hands?.[me] || []).includes(id);
+}
+
 function cardLabel(id: number): string {
   return CARDS_METADATA.find(c => c.id === id)?.name ?? `#${id}`;
 }
@@ -594,6 +731,147 @@ function friendlyControlledNeighbors(byId: Map<number, CountryNode>, countryIdNu
     if (byId.get(nid)?.controlled_by === side) n++;
   }
   return n;
+}
+
+/**
+ * Cards currently IN `me`'s hand whose event lets `me` act directly on `countryIdNum`
+ * (e.g., Decolonization in USSR's hand for empty Angola, Colonial Rear Guards in US's hand,
+ * Brush War for a 1–2 stab enemy BG, Junta for CA/SA, etc.).
+ */
+function handActionCardsFor(
+  shown: GameState,
+  byId: Map<number, CountryNode>,
+  countryIdNum: number,
+  me: Side,
+): number[] {
+  const meta = COUNTRY_BY_ID.get(countryIdNum);
+  if (!meta) return [];
+  const node = byId.get(countryIdNum);
+  const us = node?.us_influence ?? 0;
+  const ussr = node?.ussr_influence ?? 0;
+  const ctl = node?.controlled_by ?? "NONE";
+  const enemy = opp(me);
+  const sub = meta.subregions || [];
+  const out: number[] = [];
+  const check = (cid: number, cond: boolean) => { if (cond && inHand(shown, cid, me)) out.push(cid); };
+
+  // Neutral cards playable by either side for their own benefit
+  check(CID_BRUSH_WAR, meta.stability <= 2 && ctl === enemy
+    && !(enemy === "US" && meta.region === "Europe" && hasFlag(shown, "NATO_ACTIVE")));
+  check(CID_JUNTA, meta.region === "Central America" || meta.region === "South America");
+  check(CID_INDO_PAK, (countryIdNum === INDIA_ID || countryIdNum === PAKISTAN_ID) && ctl === enemy);
+  check(CID_IRAN_IRAQ, (countryIdNum === IRAN_ID || countryIdNum === IRAQ_ID) && ctl === enemy);
+
+  if (me === "USSR") {
+    check(CID_DECOLONIZATION, meta.region === "Africa" || sub.includes("Southeast Asia"));
+    check(CID_DESTALINIZATION, ctl !== "US");
+    check(CID_PORTUGUESE_EMPIRE, countryIdNum === ANGOLA_ID);
+    check(CID_SOUTH_AFRICAN_UNREST, countryIdNum === SOUTH_AFRICA_ID || countryIdNum === ANGOLA_ID);
+    check(CID_ALLENDE, countryIdNum === CHILE_ID);
+    check(CID_FIDEL, countryIdNum === CUBA_ID);
+    check(CID_LIBERATION_THEOLOGY, meta.region === "Central America");
+    check(CID_ORTEGA, countryIdNum === NICARAGUA_ID || ((NEIGHBOUR_IDS.get(NICARAGUA_ID) || []).includes(countryIdNum) && us > 0));
+    check(CID_VIETNAM_REVOLTS, countryIdNum === VIETNAM_ID);
+    check(CID_KOREAN_WAR, countryIdNum === SOUTH_KOREA_ID && us > 0);
+    check(CID_ARAB_ISRAELI_WAR, countryIdNum === ISRAEL_ID && !hasFlag(shown, "CAMP_DAVID_PLAYED"));
+    check(CID_NASSER, countryIdNum === EGYPT_ID);
+    check(CID_MUSLIM_REV, MUSLIM_REV_IDS.includes(countryIdNum) && us > 0 && !hasFlag(shown, "AWACS_PLAYED"));
+    check(CID_IRANIAN_HOSTAGE, countryIdNum === IRAN_ID);
+    check(CID_SUEZ_CRISIS, (countryIdNum === UK_ID || countryIdNum === FRANCE_ID || countryIdNum === ISRAEL_ID) && us > 0);
+    check(CID_DE_GAULLE, countryIdNum === FRANCE_ID);
+    check(CID_SOCIALIST_GOV, sub.includes("Western Europe") && us > 0 && !hasFlag(shown, "IRON_LADY_PLAYED"));
+    check(CID_BLOCKADE, countryIdNum === WEST_GERMANY_ID && us > 0);
+    check(CID_WILLY_BRANDT, countryIdNum === WEST_GERMANY_ID && !hasFlag(shown, "TEAR_DOWN_THIS_WALL_PLAYED"));
+    check(CID_COMECON, sub.includes("Eastern Europe") && ctl !== "US");
+    check(CID_WARSAW_PACT, sub.includes("Eastern Europe"));
+    check(CID_REFORMER, meta.region === "Europe");
+    check(CID_PERSHING, sub.includes("Western Europe") && us > 0);
+    check(CID_ROMANIAN_ABDICATION, countryIdNum === ROMANIA_ID);
+  } else {
+    check(CID_COLONIAL_REAR_GUARDS, meta.region === "Africa" || sub.includes("Southeast Asia"));
+    check(CID_PUPPET_GOV, ussr === 0);
+    check(CID_MARSHALL_PLAN, sub.includes("Western Europe") && ctl !== "USSR");
+    check(CID_TRUMAN, meta.region === "Europe" && ctl === "NONE" && ussr > 0);
+    check(CID_EE_UNREST, sub.includes("Eastern Europe") && ussr > 0);
+    check(CID_SPECIAL_REL, byId.get(UK_ID)?.controlled_by === "US" && (
+      hasFlag(shown, "NATO_ACTIVE")
+        ? sub.includes("Western Europe")
+        : (NEIGHBOUR_IDS.get(UK_ID) || []).includes(countryIdNum)
+    ));
+    check(CID_US_JAPAN, countryIdNum === JAPAN_ID);
+    check(CID_FORMOSAN, countryIdNum === TAIWAN_ID);
+    check(CID_CAMP_DAVID, countryIdNum === ISRAEL_ID || countryIdNum === JORDAN_ID || countryIdNum === EGYPT_ID);
+    check(CID_SADAT, countryIdNum === EGYPT_ID && ussr > 0);
+    check(CID_AWACS, countryIdNum === SAUDI_ARABIA_ID);
+    check(CID_PANAMA_CANAL, countryIdNum === PANAMA_ID || countryIdNum === VENEZUELA_ID);
+    check(CID_OAS, meta.region === "Central America" || meta.region === "South America");
+    check(CID_VOA, meta.region !== "Europe" && ussr > 0);
+    check(CID_JOHN_PAUL, countryIdNum === POLAND_ID && ussr > 0);
+    check(CID_SOLIDARITY, countryIdNum === POLAND_ID && hasFlag(shown, "JOHN_PAUL_II_PLAYED"));
+    check(CID_TEAR_DOWN, countryIdNum === EAST_GERMANY_ID || (meta.region === "Europe" && ussr > 0));
+    check(CID_IRON_LADY, countryIdNum === UK_ID && ussr > 0);
+  }
+  return out;
+}
+
+/** Live (`unseen` or `hand`) card threats that `attacker` could use against `defender`'s controlled `countryIdNum`. */
+function liveThreatCardNamesFor(
+  shown: GameState,
+  byId: Map<number, CountryNode>,
+  countryIdNum: number,
+  defender: Side,
+  me: Side,
+): number[] {
+  const meta = COUNTRY_BY_ID.get(countryIdNum);
+  if (!meta) return [];
+  const sub = meta.subregions || [];
+  const live = (cid: number) => isCardLive(shown, cid, me);
+  const unseen = (cid: number) => cid > 0 && cardWhere(shown, cid, me) === "unseen";
+  const out: number[] = [];
+  const check = (cid: number, cond: boolean) => { if (cond && live(cid)) out.push(cid); };
+  // Neutral threat cards can only be played against `me` by the opponent if unseen (not in `me`'s hand).
+  const checkNeutral = (cid: number, cond: boolean) => { if (cond && unseen(cid)) out.push(cid); };
+
+  // Neutral wars / events threatening defender's control
+  checkNeutral(CID_BRUSH_WAR, meta.stability <= 2
+    && !(defender === "US" && meta.region === "Europe" && hasFlag(shown, "NATO_ACTIVE"))
+    && friendlyControlledNeighbors(byId, countryIdNum, defender) <= 1);
+  checkNeutral(CID_INDO_PAK, countryIdNum === INDIA_ID || countryIdNum === PAKISTAN_ID);
+  checkNeutral(CID_IRAN_IRAQ, countryIdNum === IRAN_ID || countryIdNum === IRAQ_ID);
+  checkNeutral(CID_JUNTA, meta.region === "Central America" || meta.region === "South America");
+
+  if (defender === "US") {
+    check(CID_SUEZ_CRISIS, countryIdNum === UK_ID || countryIdNum === FRANCE_ID || countryIdNum === ISRAEL_ID);
+    check(CID_DE_GAULLE, countryIdNum === FRANCE_ID);
+    check(CID_SOCIALIST_GOV, sub.includes("Western Europe") && !hasFlag(shown, "IRON_LADY_PLAYED"));
+    check(CID_BLOCKADE, countryIdNum === WEST_GERMANY_ID);
+    check(CID_WILLY_BRANDT, countryIdNum === WEST_GERMANY_ID && !hasFlag(shown, "TEAR_DOWN_THIS_WALL_PLAYED"));
+    check(CID_PERSHING, sub.includes("Western Europe"));
+    check(CID_REFORMER, meta.region === "Europe");
+    check(CID_ARAB_ISRAELI_WAR, countryIdNum === ISRAEL_ID && !hasFlag(shown, "CAMP_DAVID_PLAYED"));
+    check(CID_NASSER, countryIdNum === EGYPT_ID);
+    check(CID_MUSLIM_REV, MUSLIM_REV_IDS.includes(countryIdNum) && !hasFlag(shown, "AWACS_PLAYED"));
+    check(CID_IRANIAN_HOSTAGE, countryIdNum === IRAN_ID);
+    check(CID_KOREAN_WAR, countryIdNum === SOUTH_KOREA_ID);
+    check(CID_FIDEL, countryIdNum === CUBA_ID);
+    check(CID_LIBERATION_THEOLOGY, meta.region === "Central America");
+    check(CID_ORTEGA, countryIdNum === NICARAGUA_ID || (NEIGHBOUR_IDS.get(NICARAGUA_ID) || []).includes(countryIdNum));
+    check(CID_ALLENDE, countryIdNum === CHILE_ID);
+    check(CID_IRON_LADY, countryIdNum === ARGENTINA_ID);
+    check(CID_PORTUGUESE_EMPIRE, countryIdNum === ANGOLA_ID);
+    check(CID_SOUTH_AFRICAN_UNREST, countryIdNum === SOUTH_AFRICA_ID || countryIdNum === ANGOLA_ID);
+  } else {
+    check(CID_EE_UNREST, sub.includes("Eastern Europe"));
+    check(CID_JOHN_PAUL, countryIdNum === POLAND_ID);
+    check(CID_SOLIDARITY, countryIdNum === POLAND_ID && hasFlag(shown, "JOHN_PAUL_II_PLAYED"));
+    check(CID_TEAR_DOWN, countryIdNum === EAST_GERMANY_ID || meta.region === "Europe");
+    check(CID_SADAT, countryIdNum === EGYPT_ID);
+    check(CID_VOA, meta.region !== "Europe");
+    check(CID_US_JAPAN, countryIdNum === JAPAN_ID);
+    check(CID_PANAMA_CANAL, countryIdNum === PANAMA_ID || countryIdNum === VENEZUELA_ID);
+    check(CID_OAS, meta.region === "Central America" || meta.region === "South America");
+  }
+  return out;
 }
 
 /**
@@ -623,51 +901,95 @@ export function computeLens(
   }
 
   if (lens === "fragile") {
-    const ccIds = new Set(chinaCardExposedIds(shown, me));
-    const slotByRegion = new Map(REGIONS.map(r => [r.name, r.slot]));
+    const oppCcIds = new Set(chinaCardExposedIds(shown, me));
+    const myCcIds = new Set(chinaCardTargetsFor(shown, me));
+
     for (const c of MAP_METADATA.countries) {
       const node = byId.get(c.id);
       const bg = isEffectiveBattleground(shown, byId, c.id);
+      if (!bg) continue;
       const us = node?.us_influence ?? 0;
       const ussr = node?.ussr_influence ?? 0;
       const ctl = node?.controlled_by ?? "NONE";
-      const regSlot = slotByRegion.get(c.region) ?? -1;
+      const regSlot = SLOT_BY_REGION.get(c.region) ?? -1;
       const regLive = regSlot >= 0 && isRegionScoringLive(shown, regSlot, me);
 
-      if (bg) {
-        if (us === 0 && ussr === 0) {
+      // Ways `me` can act directly on this country right now.
+      const myAdj = hasPlacementAccess(byId, c.id, me, shown);
+      const myCoup = canLegallyCoup(shown, byId, c.id, me);
+      const myHandCards = handActionCardsFor(shown, byId, c.id, me);
+
+      if (us === 0 && ussr === 0) {
+        // Empty BG: ONLY show if `me` can actually place/reach it right now.
+        const ways: string[] = [];
+        if (myAdj) ways.push(`${me} adjacent`);
+        if (myHandCards.length) ways.push(`${cardLabel(myHandCards[0])} in hand`);
+        if (ways.length) {
           addHit(hits, c.id, regLive ? "opportunity" : "neutral", {
-            text: regLive ? "Empty battleground (region scoring live)" : "Empty battleground",
+            text: `Empty BG (${ways.join(" · ")})`,
+            ...(myHandCards.length && !myAdj ? { cardId: myHandCards[0] } : {}),
           });
-        } else if (ctl === "NONE") {
+        }
+      } else if (ctl === "NONE") {
+        // Uncontrolled / contested BG: ONLY show if `me` can place, coup, or play a card there.
+        const ways: string[] = [];
+        if (myAdj) ways.push(`${me} adjacent`);
+        if (myCoup) ways.push("legal coup");
+        if (myHandCards.length) ways.push(`${cardLabel(myHandCards[0])} in hand`);
+        if (ways.length) {
           const contested = us > 0 && ussr > 0;
           addHit(hits, c.id, contested ? "threat" : "opportunity", {
-            text: contested
-              ? `Contested battleground (${us}/${ussr})`
-              : `Uncontrolled battleground (${us}/${ussr}, stab ${c.stability})`,
+            text: `${contested ? "Contested" : "Uncontrolled"} BG ${us}/${ussr} (${ways.join(" · ")})`,
+            ...(myHandCards.length && !myAdj && !myCoup ? { cardId: myHandCards[0] } : {}),
           });
-        } else if (ctl === me && controlMargin(node, c.id, me) === 0) {
+        }
+      } else if (ctl === me && controlMargin(node, c.id, me) === 0) {
+        // Your own exact-stability BG: show ONLY if `me` can reinforce AND opponent can actually threaten it.
+        if (!myAdj) continue; // e.g. blocked by Chernobyl
+        const threats: string[] = [];
+        const oppAdj = hasPlacementAccess(byId, c.id, enemy, shown);
+        const oppCoup = canLegallyCoup(shown, byId, c.id, enemy);
+        const liveThreats = liveThreatCardNamesFor(shown, byId, c.id, me, me);
+        if (oppCcIds.has(c.id)) threats.push(`${enemy} China Card`);
+        else if (oppAdj) threats.push(`${enemy} adjacent`);
+        if (oppCoup) threats.push(`legal ${enemy} coup`);
+        if (liveThreats.length) threats.push(`${cardLabel(liveThreats[0])} live`);
+        if (threats.length) {
           addHit(hits, c.id, "threat", {
-            text: ccIds.has(c.id)
-              ? "0 overcontrol — exposed to face-up China Card"
-              : `Exact stability (${us}/${ussr}, 0 overcontrol)`,
+            text: `0 overcontrol — threatened by ${threats.join(" · ")}`,
+            ...(liveThreats.length && !oppAdj && !oppCoup && !oppCcIds.has(c.id) ? { cardId: liveThreats[0] } : {}),
           });
-        } else if (ctl === enemy && controlMargin(node, c.id, enemy) === 0 && hasPlacementAccess(byId, c.id, me)) {
+        }
+      } else if (ctl === enemy && controlMargin(node, c.id, enemy) === 0) {
+        // Opponent's exact-stability BG: show ONLY if `me` can actually break/attack it right now.
+        const ways: string[] = [];
+        if (myCcIds.has(c.id)) ways.push("your China Card");
+        else if (myAdj) ways.push(`${me} adjacent`);
+        if (myCoup) ways.push("legal coup");
+        if (myHandCards.length) ways.push(`${cardLabel(myHandCards[0])} in hand`);
+        if (ways.length) {
           addHit(hits, c.id, "opportunity", {
-            text: `${enemy} at exact stability (${us}/${ussr} — 1 Op breaks)`,
+            text: `${enemy} 0 overcontrol (${ways.join(" · ")})`,
+            ...(myHandCards.length && !myAdj && !myCoup && !myCcIds.has(c.id) ? { cardId: myHandCards[0] } : {}),
           });
         }
       }
     }
+
+    // Active conditional effects only for the player who can actually act on Canada / Taiwan.
     if (hasFlag(shown, "NORAD_ACTIVE") && byId.get(CANADA_ID)?.controlled_by !== "US") {
-      addHit(hits, CANADA_ID, me === "US" ? "threat" : "neutral", {
-        text: `NORAD unarmed (needs US Control, +${needToControl(byId.get(CANADA_ID), CANADA_ID, "US")})`,
-      });
+      if (me === "US" && hasPlacementAccess(byId, CANADA_ID, "US", shown)) {
+        addHit(hits, CANADA_ID, "threat", {
+          text: `NORAD unarmed — US adjacent (+${needToControl(byId.get(CANADA_ID), CANADA_ID, "US")} to arm)`,
+        });
+      }
     }
     if (hasFlag(shown, "FORMOSAN_RESOLUTION_ACTIVE") && byId.get(TAIWAN_ID)?.controlled_by !== "US") {
-      addHit(hits, TAIWAN_ID, me === "US" ? "threat" : "neutral", {
-        text: `Formosan inactive (needs US Control, +${needToControl(byId.get(TAIWAN_ID), TAIWAN_ID, "US")})`,
-      });
+      if (me === "US" && hasPlacementAccess(byId, TAIWAN_ID, "US", shown)) {
+        addHit(hits, TAIWAN_ID, "threat", {
+          text: `Formosan inactive — US adjacent (+${needToControl(byId.get(TAIWAN_ID), TAIWAN_ID, "US")})`,
+        });
+      }
     }
     return { lens, hits, count: hits.size };
   }
@@ -679,7 +1001,6 @@ export function computeLens(
     addHit(hits, country, kindForCard(favors), { text: `${cardLabel(cid)}: ${note}`, cardId: cid });
   };
 
-  // Special Relationship (#105) -> UK
   if (live(CID_SPECIAL_REL)) {
     const uk = byId.get(UK_ID);
     const nato = hasFlag(shown, "NATO_ACTIVE");
@@ -690,12 +1011,10 @@ export function computeLens(
           : `requires US Control of UK${nato ? " (+2 WE + 2 VP with NATO)" : ""}`);
     }
   }
-  // NORAD (#106) -> Canada (when active OR still live in deck/hand, if Canada not US-controlled)
   if ((hasFlag(shown, "NORAD_ACTIVE") || live(CID_NORAD)) && byId.get(CANADA_ID)?.controlled_by !== "US") {
     flagCard(CANADA_ID, CID_NORAD, "US",
       hasFlag(shown, "NORAD_ACTIVE") ? "active — needs US Control of Canada" : "live — needs US Control of Canada");
   }
-  // Suez Crisis (#28) -> UK, France, Israel (wherever US has influence)
   if (live(CID_SUEZ_CRISIS)) {
     for (const id of [UK_ID, FRANCE_ID, ISRAEL_ID]) {
       const n = byId.get(id);
@@ -704,7 +1023,6 @@ export function computeLens(
       }
     }
   }
-  // Socialist Governments (#7) -> Western Europe BGs where US can be broken (unless Iron Lady)
   if (live(CID_SOCIALIST_GOV) && !hasFlag(shown, "IRON_LADY_PLAYED")) {
     for (const id of [ITALY_ID, FRANCE_ID, WEST_GERMANY_ID]) {
       const n = byId.get(id);
@@ -713,62 +1031,51 @@ export function computeLens(
       }
     }
   }
-  // De Gaulle (#17) -> France
   if (live(CID_DE_GAULLE)) {
     const fr = byId.get(FRANCE_ID);
     if (fr && (fr.us_influence > 0 || fr.controlled_by !== "USSR")) {
       flagCard(FRANCE_ID, CID_DE_GAULLE, "USSR", "-2 US, +1 USSR & cancels NATO in France");
     }
   }
-  // Blockade (#10) -> West Germany
   if (live(CID_BLOCKADE) && (byId.get(WEST_GERMANY_ID)?.us_influence ?? 0) > 0) {
     flagCard(WEST_GERMANY_ID, CID_BLOCKADE, "USSR", "wipes US in W. Germany without 3+ Op discard");
   }
-  // Willy Brandt (#55) -> West Germany (unless Tear Down)
   if (live(CID_WILLY_BRANDT) && !hasFlag(shown, "TEAR_DOWN_THIS_WALL_PLAYED")) {
     const wg = byId.get(WEST_GERMANY_ID);
     if (wg && controlMargin(wg, WEST_GERMANY_ID, "US") <= 1) {
       flagCard(WEST_GERMANY_ID, CID_WILLY_BRANDT, "USSR", "+1 USSR, +1 VP & cancels NATO in W. Germany");
     }
   }
-  // Tear Down This Wall (#96) -> East Germany
   if (live(CID_TEAR_DOWN)) {
     flagCard(EAST_GERMANY_ID, CID_TEAR_DOWN, "US", "+3 US Influence & free Europe coup/realign");
   }
-  // John Paul II (#68) & Solidarity (#101) -> Poland
   if (live(CID_JOHN_PAUL) && (byId.get(POLAND_ID)?.ussr_influence ?? 0) > 0) {
     flagCard(POLAND_ID, CID_JOHN_PAUL, "US", "-2 USSR, +1 US in Poland");
   }
   if (live(CID_SOLIDARITY) && hasFlag(shown, "JOHN_PAUL_II_PLAYED")) {
     flagCard(POLAND_ID, CID_SOLIDARITY, "US", "+3 US Influence in Poland");
   }
-  // Romanian Abdication (#12) -> Romania
   if (live(CID_ROMANIAN_ABDICATION) && (byId.get(ROMANIA_ID)?.us_influence ?? 0) > 0) {
     flagCard(ROMANIA_ID, CID_ROMANIAN_ABDICATION, "USSR", "removes all US & grants USSR Control");
   }
-  // Arab-Israeli War (#13) -> Israel (unless Camp David)
   if (live(CID_ARAB_ISRAELI_WAR) && !hasFlag(shown, "CAMP_DAVID_PLAYED")) {
     const il = byId.get(ISRAEL_ID);
     if (il && (il.us_influence > 0 || il.controlled_by === "NONE")) {
       flagCard(ISRAEL_ID, CID_ARAB_ISRAELI_WAR, "USSR", "war roll on Israel (4–6)");
     }
   }
-  // Camp David (#65) -> Egypt / Israel
   if (live(CID_CAMP_DAVID) && byId.get(EGYPT_ID)?.controlled_by !== "US") {
     flagCard(EGYPT_ID, CID_CAMP_DAVID, "US", "+1 US in Israel, Jordan, Egypt");
   }
-  // Nasser (#15) & Sadat (#72) -> Egypt
   if (live(CID_NASSER) && (byId.get(EGYPT_ID)?.us_influence ?? 0) > 0) {
     flagCard(EGYPT_ID, CID_NASSER, "USSR", "+2 USSR & halves US Influence");
   }
   if (live(CID_SADAT) && (byId.get(EGYPT_ID)?.ussr_influence ?? 0) > 0) {
     flagCard(EGYPT_ID, CID_SADAT, "US", "wipes USSR & adds 1 US");
   }
-  // Iranian Hostage Crisis (#82) -> Iran
   if (live(CID_IRANIAN_HOSTAGE) && (byId.get(IRAN_ID)?.us_influence ?? 0) > 0) {
     flagCard(IRAN_ID, CID_IRANIAN_HOSTAGE, "USSR", "wipes US & adds 2 USSR");
   }
-  // Iran-Iraq War (#102) -> Iran & Iraq
   if (live(CID_IRAN_IRAQ)) {
     for (const id of [IRAN_ID, IRAQ_ID]) {
       const ctl = byId.get(id)?.controlled_by;
@@ -777,7 +1084,6 @@ export function computeLens(
       }
     }
   }
-  // Muslim Revolution (#56) -> Middle East countries with US influence (unless AWACS)
   if (live(CID_MUSLIM_REV) && !hasFlag(shown, "AWACS_PLAYED")) {
     for (const id of MUSLIM_REV_IDS) {
       if ((byId.get(id)?.us_influence ?? 0) > 0) {
@@ -785,7 +1091,6 @@ export function computeLens(
       }
     }
   }
-  // OPEC (#61) -> OPEC countries USSR controls (unless North Sea Oil)
   if (live(CID_OPEC) && !hasFlag(shown, "NORTH_SEA_OIL_PLAYED")) {
     for (const id of OPEC_IDS) {
       if (byId.get(id)?.controlled_by === "USSR") {
@@ -793,19 +1098,15 @@ export function computeLens(
       }
     }
   }
-  // Reagan Bombs Libya (#84) -> Libya
   if (live(CID_REAGAN_LIBYA) && (byId.get(LIBYA_ID)?.ussr_influence ?? 0) >= 2) {
     flagCard(LIBYA_ID, CID_REAGAN_LIBYA, "US", "+1 VP per 2 USSR Influence");
   }
-  // US/Japan Pact (#27) -> Japan
   if (live(CID_US_JAPAN) && byId.get(JAPAN_ID)?.controlled_by !== "US") {
     flagCard(JAPAN_ID, CID_US_JAPAN, "US", "grants US Control & coup/realign immunity");
   }
-  // Korean War (#11) -> South Korea
   if (live(CID_KOREAN_WAR) && (byId.get(SOUTH_KOREA_ID)?.us_influence ?? 0) > 0) {
     flagCard(SOUTH_KOREA_ID, CID_KOREAN_WAR, "USSR", "war roll on S. Korea (4–6)");
   }
-  // Indo-Pakistani War (#24) -> Pakistan & India
   if (live(CID_INDO_PAK)) {
     for (const id of [PAKISTAN_ID, INDIA_ID]) {
       const ctl = byId.get(id)?.controlled_by;
@@ -814,15 +1115,12 @@ export function computeLens(
       }
     }
   }
-  // Formosan Resolution (#35) -> Taiwan
   if ((hasFlag(shown, "FORMOSAN_RESOLUTION_ACTIVE") || live(CID_FORMOSAN)) && byId.get(TAIWAN_ID)?.controlled_by !== "US") {
     flagCard(TAIWAN_ID, CID_FORMOSAN, "US", "Taiwan counts as Asia BG if US controls");
   }
-  // Vietnam Revolts (#9) -> Vietnam
   if (live(CID_VIETNAM_REVOLTS) && byId.get(VIETNAM_ID)?.controlled_by !== "USSR") {
     flagCard(VIETNAM_ID, CID_VIETNAM_REVOLTS, "USSR", "+2 USSR & +1 SE Asia Ops");
   }
-  // Decolonization (#30) & Colonial Rear Guards (#63) -> empty BGs in Africa/SEA
   if (live(CID_DECOLONIZATION)) {
     for (const id of [THAILAND_ID, ANGOLA_ID, NIGERIA_ID, ZAIRE_ID]) {
       if (id >= 0 && byId.get(id)?.controlled_by === "NONE") {
@@ -837,14 +1135,12 @@ export function computeLens(
       }
     }
   }
-  // Portuguese Empire (#52) -> Angola; South African Unrest (#53) -> South Africa
   if (live(CID_PORTUGUESE_EMPIRE) && byId.get(ANGOLA_ID)?.controlled_by !== "USSR") {
     flagCard(ANGOLA_ID, CID_PORTUGUESE_EMPIRE, "USSR", "+2 USSR in Angola & SE African St.");
   }
   if (live(CID_SOUTH_AFRICAN_UNREST) && byId.get(SOUTH_AFRICA_ID)?.controlled_by !== "USSR") {
     flagCard(SOUTH_AFRICA_ID, CID_SOUTH_AFRICAN_UNREST, "USSR", "+2 USSR in S. Africa (or +1 & +2 neighbors)");
   }
-  // Fidel (#8) -> Cuba; Ortega (#91) -> Nicaragua; Panama Canal (#64) -> Panama/Venezuela
   if (live(CID_FIDEL) && byId.get(CUBA_ID)?.controlled_by !== "USSR") {
     flagCard(CUBA_ID, CID_FIDEL, "USSR", "wipes US & gives USSR Control of Cuba");
   }
@@ -858,14 +1154,12 @@ export function computeLens(
       }
     }
   }
-  // Allende (#54) -> Chile; Iron Lady (#83) -> Argentina
   if (live(CID_ALLENDE) && byId.get(CHILE_ID)?.controlled_by !== "USSR") {
     flagCard(CHILE_ID, CID_ALLENDE, "USSR", "+2 USSR in Chile");
   }
   if (live(CID_IRON_LADY) && byId.get(ARGENTINA_ID)?.controlled_by === "US" && controlMargin(byId.get(ARGENTINA_ID), ARGENTINA_ID, "US") === 0) {
     flagCard(ARGENTINA_ID, CID_IRON_LADY, "USSR", "+1 USSR in Argentina breaks exact US Control");
   }
-  // Junta (#47) & Liberation Theology (#75) -> open CA/SA BGs
   if (live(CID_JUNTA)) {
     for (const c of MAP_METADATA.countries) {
       if ((c.region === "Central America" || c.region === "South America") && c.battleground && byId.get(c.id)?.controlled_by === "NONE") {
@@ -880,7 +1174,6 @@ export function computeLens(
       }
     }
   }
-  // Brush War (#36) -> controlled stability 1–2 BGs with weak neighbor defense (<= 1 friendly neighbor)
   if (live(CID_BRUSH_WAR)) {
     for (const c of MAP_METADATA.countries) {
       if (!c.battleground || c.stability > 2) continue;
@@ -892,9 +1185,11 @@ export function computeLens(
       }
     }
   }
-  // Face-up opponent China Card exposure
   for (const id of chinaCardExposedIds(shown, me)) {
     addHit(hits, id, "threat", { text: "The China Card (face up): 0 overcontrol in Asia", cardId: 6 });
+  }
+  for (const id of chinaCardTargetsFor(shown, me)) {
+    addHit(hits, id, "opportunity", { text: "Your China Card (face up): opponent 0 overcontrol in Asia", cardId: 6 });
   }
 
   return { lens, hits, count: hits.size };

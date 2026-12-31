@@ -7,14 +7,19 @@ import { redactState } from "../../../web/ui/src/game/view";
 import { startOnlineGame } from "../../../web/ui/src/game/online_session";
 import { MAP_METADATA } from "../../../web/ui/src/metadata";
 import {
+  ANGOLA_ID,
   CANADA_ID,
+  JAPAN_ID,
   PAKISTAN_ID,
+  PANAMA_ID,
   TAIWAN_ID,
   THAILAND_ID,
   UK_ID,
   adjacentPlayStep,
   adjacentTurnStep,
+  canLegallyCoup,
   chinaCardExposedIds,
+  chinaCardTargetsFor,
   computeLens,
   computeStateAlarms,
   conditionalEffectStatus,
@@ -146,12 +151,16 @@ const checks: Record<string, boolean> = {};
   const s = freshBoard();
   s.china_card = { holder: "USSR", playable: true };
   setInf(s, "Thailand", 2, 0); // exact stab 2 -> exposed
-  setInf(s, "Vietnam", 0, 2);  // USSR within 2 hops (Vietnam -> Laos -> Thailand)
+  setInf(s, "Vietnam", 0, 2);  // USSR directly adjacent to Thailand
   setInf(s, "Pakistan", 2, 0); // exact stab 2 -> exposed
   setInf(s, "Afghanistan", 0, 1); // USSR adjacent to Pakistan
+  setInf(s, "Japan", 4, 0);    // exact stab 4, but USSR only in Indonesia (2 hops away, NOT adjacent!)
+  setInf(s, "Indonesia", 0, 1);
+  setInf(s, "Philippines", 1, 0);
   const shown = redactState(s, "US");
   const exposed = chinaCardExposedIds(shown, "US");
   checks.chinaCardDetectsThPk = exposed.includes(THAILAND_ID) && exposed.includes(PAKISTAN_ID);
+  checks.chinaCardSkipsNonAdjacentJapan = !exposed.includes(JAPAN_ID);
   checks.chinaCardAlarm = computeStateAlarms(shown, engine.regionScores(s), "US").some(a => a.id === "china-card-exposed");
   checks.chinaCardTag = countryContextTags(shown, "US").get(THAILAND_ID)?.text === "CC";
 
@@ -184,36 +193,90 @@ const checks: Record<string, boolean> = {};
   s.card_locations["2"] = "DRAW_DECK";
   for (const nm of ["West Germany", "France", "Italy", "East Germany", "Poland", "Austria"]) setInf(s, nm, 0, 5);
   const alarms = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US");
-  checks.europeControlTopAlarm = alarms[0]?.id === "ctrl-0" && alarms[0]?.tone === "danger";
+  checks.europeControlTopAlarm = alarms[0]?.id === "ctrl-opp-0" && alarms[0]?.tone === "danger";
   checks.alarmsHardCapped = alarms.length <= 4;
+
+  // Symmetric alerts: USSR sees its own Control opportunity, and fragile Domination alerts both sides.
+  const ussrCtrlAlarms = computeStateAlarms(redactState(s, "USSR"), engine.regionScores(s), "USSR");
+  checks.europeControlSymmetricForHolder = ussrCtrlAlarms.some(a => a.id === "ctrl-me-0");
+
+  const domS = freshBoard();
+  // Make Asia Scoring live; USSR holds thin Domination (2 BGs / 3 countries vs US 1 BG / 2 countries).
+  domS.discard_pile = domS.discard_pile.filter(x => x !== 1);
+  domS.card_locations["1"] = "DRAW_DECK";
+  setInf(domS, "North Korea", 0, 3);
+  setInf(domS, "Pakistan", 0, 2);
+  setInf(domS, "Afghanistan", 0, 2);
+  setInf(domS, "Japan", 4, 0);
+  setInf(domS, "Australia", 4, 0);
+  const scoresDom = engine.regionScores(domS);
+  const ussrDomAlarms = computeStateAlarms(redactState(domS, "USSR"), scoresDom, "USSR");
+  const usDomAlarms = computeStateAlarms(redactState(domS, "US"), scoresDom, "US");
+  checks.symmetricDomDefend = ussrDomAlarms.some(a => a.id === "dom-defend-1");
+  checks.symmetricDomBreak = usDomAlarms.some(a => a.id === "dom-break-1");
+
+  // Symmetric China Card opportunity for the holder.
+  domS.china_card = { holder: "US", playable: true };
+  setInf(domS, "India", 3, 0); // US adjacent to Pakistan (which USSR holds at exact stab 2/0)
+  checks.symmetricChinaCardOpportunity = chinaCardTargetsFor(redactState(domS, "US"), "US").includes(PAKISTAN_ID)
+    && computeStateAlarms(redactState(domS, "US"), scoresDom, "US").some(a => a.id === "china-card-opportunity");
 }
 
-// 7. Scan Lenses: Fragile + Live Cards (fog-of-war invariant: deck vs opp hand gives identical hits!).
+// 7. Scan Lenses: Actionable Fragile + Live Cards (fog-of-war invariant: deck vs opp hand gives identical hits!).
 {
   const sDeck = freshBoard();
-  sDeck.flags = ["NORAD_ACTIVE"];
+  sDeck.flags = ["NORAD_ACTIVE", "US_JAPAN_PACT_ACTIVE"];
+  sDeck.defcon = 3;
   setInf(sDeck, "Canada", 2, 0);
   setInf(sDeck, "United Kingdom", 4, 0); // uncontrolled UK
-  setInf(sDeck, "Thailand", 2, 0);       // exact stability
-  setInf(sDeck, "Italy", 2, 2);          // contested BG
-  setInf(sDeck, "Iran", 0, 0);           // empty BG
-  // Special Relationship (#105) in draw deck vs USSR hidden hand must look identical to US.
+  setInf(sDeck, "Thailand", 2, 0);       // exact stability, USSR adjacent via Vietnam+Laos -> threatened
+  setInf(sDeck, "Laos/Cambodia", 0, 1);  // USSR adjacent to Thailand
+  setInf(sDeck, "Italy", 2, 2);          // contested BG (US has influence -> actionable)
+  setInf(sDeck, "Japan", 4, 0);          // exact stability, US/Japan Pact + DEFCON 3 + no USSR adj -> SAFE!
+  setInf(sDeck, "Zaire", 1, 0);          // US adjacent to empty Angola; USSR NOT adjacent!
+  setInf(sDeck, "Angola", 0, 0);
+  setInf(sDeck, "Panama", 0, 2);         // USSR exact stab at DEFCON 3 -> US can legally coup!
+  // Put all threat cards in discard except Special Relationship (#105) so actionability is isolated cleanly.
+  for (let cid = 1; cid <= 110; cid++) {
+    sDeck.card_locations[String(cid)] = "DISCARD_PILE";
+  }
+  sDeck.discard_pile = Array.from({ length: 110 }, (_, i) => i + 1).filter(id => id !== 105);
   sDeck.card_locations["105"] = "DRAW_DECK";
-  sDeck.card_locations["28"] = "DISCARD_PILE";
-  sDeck.discard_pile = [...sDeck.discard_pile, 28];
 
   const sOppHand = structuredClone(sDeck);
   sOppHand.card_locations["105"] = "HAND_USSR_UNKNOWN";
   sOppHand.hands.USSR = [105];
 
   const usDeck = redactState(sDeck, "US");
+  const ussrDeck = redactState(sDeck, "USSR");
   const usOpp = redactState(sOppHand, "US");
 
-  const fragile = computeLens("fragile", usDeck, "US", new Map());
-  checks.fragileHitsCanada = fragile.hits.has(CANADA_ID);
-  checks.fragileHitsThailand = fragile.hits.has(THAILAND_ID);
-  checks.fragileHitsEmptyBg = fragile.hits.has(MAP_METADATA.countries.find(c => c.name === "Iran")!.id);
-  checks.fragileHitsContestedBg = fragile.hits.has(MAP_METADATA.countries.find(c => c.name === "Italy")!.id);
+  const fragileUs = computeLens("fragile", usDeck, "US", new Map());
+  const fragileUssrNoDecol = computeLens("fragile", ussrDeck, "USSR", new Map());
+  checks.fragileHitsCanadaForUs = fragileUs.hits.has(CANADA_ID);
+  checks.fragileSkipsCanadaForUssr = !fragileUssrNoDecol.hits.has(CANADA_ID);
+  checks.fragileHitsThailand = fragileUs.hits.has(THAILAND_ID);
+  checks.fragileHitsContestedItaly = fragileUs.hits.has(MAP_METADATA.countries.find(c => c.name === "Italy")!.id);
+  // Mid-war Angola: highlighted for US (adjacent via Zaire), NOT for USSR (no adjacency, no Decol).
+  checks.fragileAngolaUsYes = fragileUs.hits.has(ANGOLA_ID);
+  checks.fragileAngolaUssrNoWithoutDecol = !fragileUssrNoDecol.hits.has(ANGOLA_ID);
+  // Safe Japan (4/0 under US/Japan Pact, DEFCON 3, no USSR adj/cards) is NOT fragile for either side.
+  checks.fragileSkipsSafeJapan = !fragileUs.hits.has(JAPAN_ID) && !fragileUssrNoDecol.hits.has(JAPAN_ID);
+  // Enemy Panama (0/2) at DEFCON 3 is actionable for US via legal coup, but NOT at DEFCON 2 (no Nuclear Subs).
+  checks.fragilePanamaLegalCoupAtDefcon3 = fragileUs.hits.has(PANAMA_ID);
+  const sDefcon2 = structuredClone(sDeck);
+  sDefcon2.defcon = 2;
+  checks.fragilePanamaBlockedAtDefcon2 = !canLegallyCoup(sDefcon2, new Map(Object.values(sDefcon2.countries).map(c => [c.id, c])), PANAMA_ID, "US")
+    && !computeLens("fragile", redactState(sDefcon2, "US"), "US", new Map()).hits.has(PANAMA_ID);
+
+  // Give USSR Decolonization (#30) in hand -> now Angola IS highlighted for USSR!
+  const sUssrDecol = structuredClone(sDeck);
+  sUssrDecol.card_locations["30"] = "HAND_USSR_UNKNOWN";
+  sUssrDecol.discard_pile = sUssrDecol.discard_pile.filter(x => x !== 30);
+  sUssrDecol.hands.USSR = [30];
+  const fragileUssrWithDecol = computeLens("fragile", redactState(sUssrDecol, "USSR"), "USSR", new Map());
+  checks.fragileAngolaUssrYesWithDecol = fragileUssrWithDecol.hits.has(ANGOLA_ID)
+    && (fragileUssrWithDecol.hits.get(ANGOLA_ID)?.reasons.some(r => r.cardId === 30) ?? false);
 
   const cardsDeck = computeLens("cards", usDeck, "US", new Map());
   const cardsOpp = computeLens("cards", usOpp, "US", new Map());
@@ -222,7 +285,7 @@ const checks: Record<string, boolean> = {};
   checks.liveCardsFogOfWarSafe = JSON.stringify([...cardsDeck.hits.entries()]) === JSON.stringify([...cardsOpp.hits.entries()]);
 }
 
-// 8. Radar, Loupe, and Full-Board SVG rendering & nearest-country hit testing.
+// 8. Radar, Loupe, and Full-Board SVG rendering, continent delimiters, and Pacific US-Japan wrap.
 {
   const s = freshBoard();
   s.flags = ["NORAD_ACTIVE"];
@@ -243,6 +306,8 @@ const checks: Record<string, boolean> = {};
   checks.radarRendersAll84Countries = nodeMatches.length === 84;
   checks.radarDrawsPartialDash = radarSvg.includes('stroke-dasharray="4 2"');
   checks.radarDrawsAlarmRing = radarSvg.includes("radar-ring-alarm");
+  checks.radarHasAll5ContinentBorders = (radarSvg.match(/class="radar-continent-border"/g) || []).length === 5;
+  checks.radarWrapsUsJapanPacific = radarSvg.includes('class="radar-pacific"') && !radarSvg.includes('x1="85" y1="230" x2="945" y2="280"');
 
   const caPos = MAP_METADATA.countries.find(c => c.id === CANADA_ID)!.pos!;
   checks.nearestFindsCanada = nearestCountryAt(caPos[0] + 2, caPos[1] - 1) === CANADA_ID;
@@ -254,6 +319,8 @@ const checks: Record<string, boolean> = {};
   checks.fullBoardAll84 = (fullLabelFree.match(/data-fb-country="/g) || []).length === 84;
   checks.fullBoardLabelFreeHasNumbersNoCodes = fullLabelFree.includes(">5<") && !fullLabelFree.includes(">WG<");
   checks.fullBoardCodesToggleAddsAbbr = fullWithCodes.includes(">WG<");
+  checks.fullBoardHasContinentBordersAndPacific = (fullLabelFree.match(/class="radar-continent-border"/g) || []).length === 5
+    && !fullLabelFree.includes('x1="85" y1="230" x2="945" y2="280"');
 }
 
 // 9. Turn bookmarks, play navigation, and turn deltas over real played session steps.

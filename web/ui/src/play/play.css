@@ -1567,11 +1567,19 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
   display: block;
   width: 100%;
   height: auto;
-  aspect-ratio: 948 / 604;
+  aspect-ratio: 998 / 604;
   border-radius: 8px;
 }
-.radar-reg-live rect { fill: #22c55e; opacity: 0.09; }
-.radar-reg-muted rect { fill: #334155; opacity: 0.05; }
+.radar-continent-border {
+  fill: none;
+  stroke: #cbd5e1;
+  stroke-width: 2.3;
+  stroke-dasharray: 5 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.42;
+}
+.radar-borders-dim .radar-continent-border { opacity: 0.2; }
 .radar-europe-divide {
   fill: none;
   stroke: #14b8a6;
@@ -1580,6 +1588,7 @@ body.show-bg-labels .mcard-bg .mc-row .inf { height: 14px; font-size: 11px; }
   opacity: 0.55;
 }
 .radar-edge { stroke: #475569; stroke-width: 1.5; opacity: 0.65; }
+.radar-edge-inter { stroke: #94a3b8; stroke-dasharray: 4 3; opacity: 0.72; }
 .radar-edge-dim { opacity: 0.2; }
 .radar-sp-edge { stroke-width: 1.6; stroke-dasharray: 5 4; opacity: 0.7; }
 .radar-sp-us { stroke: var(--us); fill: var(--us-fill); }

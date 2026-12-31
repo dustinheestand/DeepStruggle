@@ -19,15 +19,25 @@ import {
   isRegionScoringLive,
 } from "./tactical";
 
-export const RADAR_X0 = 26;
+export const RADAR_X0 = 10;
 export const RADAR_Y0 = 26;
-export const RADAR_W = 948;
+export const RADAR_W = 998;
 export const RADAR_H = 604;
 
 export const LOUPE_SPAN_X = 225;
 export const LOUPE_SPAN_Y = 148;
 
 const COUNTRY_BY_NAME = new Map(MAP_METADATA.countries.map(c => [c.name, c]));
+
+/** Distinct per-continent tints (matching `map_view.ts` `REGION_STYLE`; none is US blue, USSR red, or BG purple). */
+const CONTINENT_COLOR: Readonly<Record<string, string>> = {
+  "Europe": "#94a3b8",
+  "Middle East": "#22d3ee",
+  "Asia": "#fb923c",
+  "Africa": "#facc15",
+  "Central America": "#4ade80",
+  "South America": "#10b981",
+};
 
 /** Superpower anchor positions matching `map_view.ts`. */
 const SUPERPOWERS: ReadonlyArray<{ side: Side; key: "USA" | "USSR"; x: number; y: number }> = [
@@ -40,6 +50,23 @@ const EUROPE_DIVIDE_POINTS: ReadonlyArray<[number, number]> = [
   [515, 28], [515, 52], [504, 92], [438, 92], [421.5, 99], [422.5, 131.5],
   [456, 131.5], [456, 160], [445, 180], [456.6, 194], [456.6, 225.5],
   [545, 225.5], [545, 200], [555, 195], [582, 190],
+];
+
+/**
+ * Cartographic continent delimiter lines threading cleanly through the gaps between neighboring
+ * scoring regions (CA/SA, Europe/Africa, Europe/Middle East, Africa/Middle East, Middle East/Asia).
+ */
+const CONTINENT_BORDER_POLYLINES: ReadonlyArray<{ id: string; pts: ReadonlyArray<[number, number]> }> = [
+  // Central America <-> South America (between Costa Rica/Panama/Haiti/DR and Ecuador/Colombia/Venezuela)
+  { id: "ca-sa", pts: [[78, 408], [176, 408], [190, 396], [190, 366], [276, 366]] },
+  // Europe <-> Africa across the Mediterranean (between Spain/Italy and Morocco/Algeria/Tunisia)
+  { id: "eu-af", pts: [[318, 262], [386, 258], [454, 251], [468, 260], [468, 282]] },
+  // Europe <-> Middle East (between Greece/Turkey and Libya/Egypt/Israel/Lebanon/Syria)
+  { id: "eu-me", pts: [[468, 282], [518, 282], [518, 236], [626, 236]] },
+  // Africa <-> Middle East (between Tunisia/Saharan/Sudan/Ethiopia/Somalia and Libya/Egypt/Jordan/Saudi Arabia)
+  { id: "af-me", pts: [[468, 282], [451, 298], [450, 336], [568, 336], [573, 372], [638, 372]] },
+  // Middle East <-> Asia (between Syria/Iran/Saudi Arabia and Afghanistan/Pakistan)
+  { id: "me-as", pts: [[655, 224], [655, 354], [638, 372]] },
 ];
 
 function roundedPath(pts: ReadonlyArray<[number, number]>, radius: number): string {
@@ -60,6 +87,10 @@ function roundedPath(pts: ReadonlyArray<[number, number]>, radius: number): stri
 }
 
 const EUROPE_DIVIDE_PATH = roundedPath(EUROPE_DIVIDE_POINTS, 5);
+const CONTINENT_BORDER_PATHS = CONTINENT_BORDER_POLYLINES.map(b => ({
+  id: b.id,
+  d: roundedPath(b.pts, 8),
+}));
 
 interface Edge {
   aId: number;
@@ -70,6 +101,7 @@ interface Edge {
   by: number;
   regionA: string;
   regionB: string;
+  interRegion: boolean;
 }
 
 const EDGES: readonly Edge[] = (() => {
@@ -84,23 +116,62 @@ const EDGES: readonly Edge[] = (() => {
         ax: c.pos[0], ay: c.pos[1],
         bx: o.pos[0], by: o.pos[1],
         regionA: c.region, regionB: o.region,
+        interRegion: c.region !== o.region,
       });
     }
   }
   return out;
 })();
 
-const SP_EDGES: ReadonlyArray<{ side: Side; x1: number; y1: number; x2: number; y2: number; region: string }> = (() => {
-  const out: Array<{ side: Side; x1: number; y1: number; x2: number; y2: number; region: string }> = [];
+interface SuperpowerEdge {
+  side: Side;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  region: string;
+  pacific?: "west" | "east";
+}
+
+/**
+ * Superpower edges. USA <-> Japan wraps off the left/right edges across the Pacific (as on the
+ * physical board) instead of cutting across Africa and the Middle East.
+ */
+const SP_EDGES: readonly SuperpowerEdge[] = (() => {
+  const out: SuperpowerEdge[] = [];
+  const leftEdge = RADAR_X0 + 4;
+  const rightEdge = RADAR_X0 + RADAR_W - 4;
   for (const sp of SUPERPOWERS) {
     for (const c of MAP_METADATA.countries) {
-      if (c.pos && c.superpower_adjacent === sp.key) {
+      if (!c.pos || c.superpower_adjacent !== sp.key) continue;
+      if (c.name === "Japan" && sp.key === "USA") {
+        // West stub from USA to Pacific left edge, and east stub from Japan to Pacific right edge.
+        out.push({ side: "US", x1: sp.x, y1: sp.y, x2: leftEdge, y2: 248, region: "Asia", pacific: "west" });
+        out.push({ side: "US", x1: c.pos[0], y1: c.pos[1], x2: rightEdge, y2: 280, region: "Asia", pacific: "east" });
+      } else {
         out.push({ side: sp.side, x1: sp.x, y1: sp.y, x2: c.pos[0], y2: c.pos[1], region: c.region });
       }
     }
   }
   return out;
 })();
+
+function renderPacificChevrons(dim: boolean): string {
+  const op = dim ? 0.25 : 0.9;
+  const lx = RADAR_X0 + 6;
+  const rx = RADAR_X0 + RADAR_W - 6;
+  return `<g class="radar-pacific" opacity="${op}">
+    <polyline points="${lx + 7},241 ${lx},248 ${lx + 7},255" fill="none" stroke="#60a5fa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <polyline points="${rx - 7},273 ${rx},280 ${rx - 7},287" fill="none" stroke="#60a5fa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>`;
+}
+
+function renderContinentBorders(lensActive: boolean): string {
+  const cls = `radar-continent-borders${lensActive ? " radar-borders-dim" : ""}`;
+  return `<g class="${cls}">${CONTINENT_BORDER_PATHS.map(b =>
+    `<path class="radar-continent-border" data-border="${b.id}" d="${b.d}"/>`,
+  ).join("")}</g>`;
+}
 
 export interface RadarRenderOpts {
   shown: GameState;
@@ -138,8 +209,8 @@ export function nearestCountryAt(mx: number, my: number, maxDist = 48): number |
 /**
  * Compact label-free Global Tactical Radar (~360×225px in portrait).
  * Encodes control, partial uncontrolled presence, contested splits, overcontrol dots,
- * battleground frames, live scoring region contrast, last-turn pings, active alarm beacons,
- * and active Scan Lens highlights without a single text label.
+ * battleground frames, continent boundaries & tints, live scoring region contrast,
+ * last-turn pings, active alarm beacons, and active Scan Lens highlights without labels.
  */
 export function renderRadarSvg(opts: RadarRenderOpts): string {
   const { shown, me, targets, changed, contextTags, lens, selectedCountryId } = opts;
@@ -151,20 +222,22 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
     liveRegion.set(r.name, isRegionScoringLive(shown, r.slot, me));
   }
 
-  // Soft continent region silhouettes: live regions get a gentle emerald backdrop tint.
+  // Distinct per-continent silhouettes (brighter when live, softly muted when scored/unavailable).
   const regionBackdrops = REGIONS.map(r => {
     const isLive = liveRegion.get(r.name) ?? false;
+    const fill = CONTINENT_COLOR[r.name] ?? "#64748b";
+    const op = lensActive ? 0.04 : (isLive ? 0.14 : 0.055);
     const cs = MAP_METADATA.countries.filter(c => c.region === r.name && c.pos);
-    const rects = cs.map(c => `<rect x="${c.pos![0] - 26}" y="${c.pos![1] - 20}" width="52" height="40" rx="18"/>`).join("");
-    const cls = isLive && !lensActive ? "radar-reg-live" : "radar-reg-muted";
-    return `<g class="${cls}" data-radar-reg="${escapeHtml(r.name)}">${rects}</g>`;
+    const rects = cs.map(c => `<rect x="${c.pos![0] - 25}" y="${c.pos![1] - 19}" width="50" height="38" rx="16"/>`).join("");
+    return `<g class="radar-reg${isLive && !lensActive ? " radar-reg-live" : " radar-reg-muted"}" data-radar-reg="${escapeHtml(r.name)}" fill="${fill}" opacity="${op}">${rects}</g>`;
   }).join("");
 
   const edgeLines = EDGES.map(e => {
     const dim = lensActive
       ? !(lens.hits.has(e.aId) && lens.hits.has(e.bId))
       : !(liveRegion.get(e.regionA) || liveRegion.get(e.regionB));
-    return `<line class="radar-edge${dim ? " radar-edge-dim" : ""}" x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}"/>`;
+    const cls = `radar-edge${e.interRegion ? " radar-edge-inter" : ""}${dim ? " radar-edge-dim" : ""}`;
+    return `<line class="${cls}" x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}"/>`;
   }).join("");
 
   const spLines = SP_EDGES.map(e => {
@@ -176,7 +249,6 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
     `<circle class="radar-sp-dot radar-sp-${sp.side === "US" ? "us" : "ussr"}" cx="${sp.x}" cy="${sp.y}" r="8"/>`,
   ).join("");
 
-  // Draw non-BGs first so BGs and highlighted nodes sit cleanly on top.
   const ordered = [...MAP_METADATA.countries]
     .filter(c => c.pos)
     .sort((a, b) => {
@@ -212,7 +284,6 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
 
     const shapes: string[] = [];
 
-    // 1. Base fill & state encoding
     if (ctl === "US") {
       shapes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="#2563eb"/>`);
       if (controlMargin(node, c.id, "US") > 0) {
@@ -224,14 +295,12 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
         shapes.push(`<circle cx="${x + w - 5}" cy="${y + 5}" r="${bg ? 2.7 : 2.1}" fill="#fee2e2"/>`);
       }
     } else if (us > 0 && ussr > 0) {
-      // Contested: crisp vertical split blue | red
       shapes.push(`<rect x="${x}" y="${y}" width="${w / 2}" height="${h}" rx="${rx}" fill="#2563eb"/>`);
       shapes.push(`<rect x="${cx}" y="${y}" width="${w / 2}" height="${h}" rx="${rx}" fill="#dc2626"/>`);
       shapes.push(`<rect x="${cx - 2}" y="${y}" width="2" height="${h}" fill="#2563eb"/>`);
       shapes.push(`<rect x="${cx}" y="${y}" width="2" height="${h}" fill="#dc2626"/>`);
       shapes.push(`<line x1="${cx}" y1="${y + 1}" x2="${cx}" y2="${y + h - 1}" stroke="#f8fafc" stroke-width="1.3"/>`);
     } else if (us > 0 || ussr > 0) {
-      // Present but UNCONTROLLED: dark box + partial fill bar + colored outline (e.g. Canada 2/0!)
       const side: Side = us > 0 ? "US" : "USSR";
       const inf = side === "US" ? us : ussr;
       const frac = Math.min(0.78, Math.max(0.28, inf / Math.max(1, c.stability)));
@@ -242,11 +311,9 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
       shapes.push(`<rect x="${x + 2}" y="${y + h - 2 - fillH}" width="${w - 4}" height="${fillH}" rx="1.5" fill="${fillCol}" opacity="0.88"/>`);
       shapes.push(`<rect x="${x + 1}" y="${y + 1}" width="${w - 2}" height="${h - 2}" rx="${rx - 0.5}" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-dasharray="4 2"/>`);
     } else {
-      // Empty country
       shapes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="#0f172a"/>`);
     }
 
-    // 2. Outer structural border (purple BG frame vs muted non-BG border)
     if (bg) {
       const bgStroke = ctl === "NONE" && us === 0 && ussr === 0 ? "#c084fc" : "#a855f7";
       shapes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="none" stroke="${bgStroke}" stroke-width="2.9"/>`);
@@ -255,7 +322,6 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
       shapes.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="none" stroke="${bStroke}" stroke-width="${ctl === "NONE" ? 1.4 : 1.2}"/>`);
     }
 
-    // 3. Status rings (alarm beacon, last-turn change, legal target, lens hit, selected)
     if (hit) {
       const col = LENS_COLORS[hit.kind] ?? "#facc15";
       shapes.push(`<rect class="radar-ring-lens" x="${x - 4}" y="${y - 4}" width="${w + 8}" height="${h + 8}" rx="${rx + 3}" fill="none" stroke="${col}" stroke-width="3.4"/>`);
@@ -280,8 +346,10 @@ export function renderRadarSvg(opts: RadarRenderOpts): string {
 
   return `<svg class="radar-svg" viewBox="${RADAR_X0} ${RADAR_Y0} ${RADAR_W} ${RADAR_H}" role="img" aria-label="Global tactical map">
     ${regionBackdrops}
+    ${renderContinentBorders(lensActive)}
     <path class="radar-europe-divide" d="${EUROPE_DIVIDE_PATH}"/>
     <g class="radar-edges">${edgeLines}${spLines}</g>
+    ${renderPacificChevrons(lensActive || !liveRegion.get("Asia"))}
     <g class="radar-sp">${spDots}</g>
     <g class="radar-nodes">${nodes}</g>
   </svg>`;
@@ -304,7 +372,7 @@ export function renderLoupeSvg(opts: RadarRenderOpts, centerX: number, centerY: 
 
   const lines = EDGES
     .filter(e => inBox(e.ax, e.ay) || inBox(e.bx, e.by))
-    .map(e => `<line x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}" stroke="#475569" stroke-width="1.3" opacity="${lensActive ? 0.35 : 0.7}"/>`)
+    .map(e => `<line x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}" stroke="${e.interRegion ? "#94a3b8" : "#475569"}" stroke-width="1.3"${e.interRegion ? ' stroke-dasharray="3 2.5"' : ""} opacity="${lensActive ? 0.35 : 0.7}"/>`)
     .join("");
 
   const spLines = SP_EDGES
@@ -358,6 +426,7 @@ export function renderLoupeSvg(opts: RadarRenderOpts, centerX: number, centerY: 
   }).join("");
 
   return `<svg class="loupe-svg" viewBox="${vx.toFixed(1)} ${vy.toFixed(1)} ${LOUPE_SPAN_X} ${LOUPE_SPAN_Y}">
+    ${renderContinentBorders(lensActive)}
     <path class="radar-europe-divide" d="${EUROPE_DIVIDE_PATH}" opacity="0.6"/>
     ${lines}${spLines}${cards}
     <circle cx="${centerX.toFixed(1)}" cy="${centerY.toFixed(1)}" r="3" fill="none" stroke="#f59e0b" stroke-width="1.2" opacity="0.85"/>
@@ -381,17 +450,19 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
 
   const regionBackdrops = REGIONS.map(r => {
     const isLive = liveRegion.get(r.name) ?? false;
+    const fill = CONTINENT_COLOR[r.name] ?? "#64748b";
+    const op = lensActive ? 0.04 : (isLive ? 0.14 : 0.055);
     const cs = MAP_METADATA.countries.filter(c => c.region === r.name && c.pos);
-    const rects = cs.map(c => `<rect x="${c.pos![0] - 27}" y="${c.pos![1] - 21}" width="54" height="42" rx="18"/>`).join("");
-    const cls = isLive && !lensActive ? "radar-reg-live" : "radar-reg-muted";
-    return `<g class="${cls}">${rects}</g>`;
+    const rects = cs.map(c => `<rect x="${c.pos![0] - 26}" y="${c.pos![1] - 20}" width="52" height="40" rx="16"/>`).join("");
+    return `<g class="radar-reg${isLive && !lensActive ? " radar-reg-live" : " radar-reg-muted"}" fill="${fill}" opacity="${op}">${rects}</g>`;
   }).join("");
 
   const edges = EDGES.map(e => {
     const dim = lensActive
       ? !(lens.hits.has(e.aId) && lens.hits.has(e.bId))
       : !(liveRegion.get(e.regionA) || liveRegion.get(e.regionB));
-    return `<line class="radar-edge${dim ? " radar-edge-dim" : ""}" x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}"/>`;
+    const cls = `radar-edge${e.interRegion ? " radar-edge-inter" : ""}${dim ? " radar-edge-dim" : ""}`;
+    return `<line class="${cls}" x1="${e.ax}" y1="${e.ay}" x2="${e.bx}" y2="${e.by}"/>`;
   }).join("");
 
   const spLines = SP_EDGES.map(e => {
@@ -438,7 +509,7 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
     const bgFill = ctl === "US" ? "#1e3a8a" : ctl === "USSR" ? "#7f1d1d" : bg ? "#26184a" : "#0f172a";
     const borderCol = hit ? (LENS_COLORS[hit.kind] ?? "#facc15")
       : isLegal ? "#fbbf24"
-      : tag ? (tag.tone === "norad" ? "#60a5fa" : "#f59e0b")
+      : tag ? (tag.tone === "norad" ? "#60a5fa" : tag.tone === "warn" ? "#f59e0b" : "#38bdf8")
       : bg ? "#a855f7"
       : ctl === "US" ? "#60a5fa"
       : ctl === "USSR" ? "#f87171"
@@ -460,7 +531,6 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
       parts.push(`<rect x="${x + 3.5 + boxW}" y="${boxY}" width="${boxW}" height="${boxH}" rx="1.4" fill="${ctl === "USSR" ? "#dc2626" : "#0b1220"}"/>`);
       if (ussr > 0) parts.push(`<text x="${x + 3.5 + boxW + boxW / 2}" y="${boxY + boxH - 2}" text-anchor="middle" fill="${ctl === "USSR" ? "#fff" : "#f87171"}" font-size="${bg ? 8.5 : 7.4}" font-weight="800">${ussr}</text>`);
     } else {
-      // Pure label-free full-height influence cells (huge digits!) + tiny stability corner pip.
       const halfW = (w - 5) / 2;
       const cellH = h - 4;
       const cellY = y + 2;
@@ -472,7 +542,6 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
       if (us > 0) parts.push(`<text x="${x + 2 + halfW / 2}" y="${textY}" text-anchor="middle" fill="${ctl === "US" ? "#ffffff" : "#60a5fa"}" font-size="${fontBig}" font-weight="900">${us}</text>`);
       parts.push(`<rect x="${x + 3 + halfW}" y="${cellY}" width="${halfW}" height="${cellH}" rx="2" fill="${ctl === "USSR" ? "#dc2626" : "#0b1220"}" stroke="${ussrPartial ? "#f87171" : "none"}" stroke-width="${ussrPartial ? 1.1 : 0}" stroke-dasharray="${ussrPartial ? "3 1.5" : "none"}"/>`);
       if (ussr > 0) parts.push(`<text x="${x + 3 + halfW + halfW / 2}" y="${textY}" text-anchor="middle" fill="${ctl === "USSR" ? "#ffffff" : "#f87171"}" font-size="${fontBig}" font-weight="900">${ussr}</text>`);
-      // Tiny stability badge centered on top border so stability is visible without taking inner room.
       parts.push(`<rect x="${cx - 4.8}" y="${y - 4.2}" width="9.6" height="8" rx="2.5" fill="${bg ? "#7c3aed" : "#1e293b"}" stroke="${bg ? "#d8b4fe" : "#475569"}" stroke-width="0.7"/>`);
       parts.push(`<text x="${cx}" y="${y + 2}" text-anchor="middle" fill="#f8fafc" font-size="6.4" font-weight="800">${c.stability}</text>`);
     }
@@ -481,7 +550,7 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
       parts.push(`<circle cx="${x + w - 1}" cy="${y + 1}" r="3.2" fill="#22d3ee" stroke="#0b1220" stroke-width="1"/>`);
     }
     if (tag) {
-      const col = tag.tone === "norad" ? "#2563eb" : "#d97706";
+      const col = tag.tone === "norad" ? "#2563eb" : tag.tone === "warn" ? "#d97706" : "#0284c7";
       parts.push(`<rect x="${x}" y="${y + h - 1}" width="${w}" height="7.5" rx="2" fill="${col}"/>`);
       parts.push(`<text x="${cx}" y="${y + h + 4.8}" text-anchor="middle" fill="#ffffff" font-size="5.8" font-weight="900">${escapeHtml(tag.text)}</text>`);
     }
@@ -494,8 +563,10 @@ export function renderFullBoardSvg(opts: RadarRenderOpts): string {
 
   return `<svg class="fullboard-svg" viewBox="${RADAR_X0} ${RADAR_Y0} ${RADAR_W} ${RADAR_H}" role="img" aria-label="Full global board">
     ${regionBackdrops}
+    ${renderContinentBorders(lensActive)}
     <path class="radar-europe-divide" d="${EUROPE_DIVIDE_PATH}"/>
     <g class="radar-edges">${edges}${spLines}</g>
+    ${renderPacificChevrons(lensActive || !liveRegion.get("Asia"))}
     ${spNodes}
     <g class="fullboard-nodes">${nodes}</g>
   </svg>`;

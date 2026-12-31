@@ -2111,11 +2111,14 @@ def test_experimental_settings_alarms_bg_strips_and_pins_on_play_page(play_phone
 
 
 def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_phone: Any) -> None:
-    """Global Tactical Radar renders all 84 label-free nodes, supports hold-and-drag Magnifying
-    Loupe inspection, switches Scan Lenses (Fragile / Live cards / This turn) with clickable card
-    references, and expands to a full-screen numbers board with a Codes toggle."""
+    """Global Tactical Radar renders all 84 label-free nodes with continent borders and Pacific
+    US-Japan wrap, supports hold-and-drag Magnifying Loupe inspection, switches Scan Lenses
+    (player-actionable Fragile / Live cards / This turn) with clickable card references, surfaces
+    symmetric alerts, and expands to a full-screen numbers board with a Codes toggle."""
     cid = {c["name"]: c["id"] for c in json.loads(Path("rules/map.json").read_text())["countries"]}
     canada, uk, italy = cid["Canada"], cid["United Kingdom"], cid["Italy"]
+    zaire, angola, japan = cid["Zaire"], cid["Angola"], cid["Japan"]
+    nk, pakistan, afghanistan, australia = cid["North Korea"], cid["Pakistan"], cid["Afghanistan"], cid["Australia"]
 
     # Enable all experimental board aids via the Settings quick button.
     play_phone.click("[data-open-settings]")
@@ -2125,21 +2128,46 @@ def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_ph
 
     s = _us_action_round(7)
     save = s.to_save_dict()
-    save["persistent_effects"] = int(ts.EffectBits.NORAD_ACTIVE)
+    save["turn"] = 4
+    save["defcon"] = 3
+    save["persistent_effects"] = int(ts.EffectBits.NORAD_ACTIVE) | int(ts.EffectBits.US_JAPAN_PACT_ACTIVE)
     save["us_influence"][canada] = 2
     save["ussr_influence"][canada] = 0
     save["us_influence"][uk] = 4
     save["ussr_influence"][uk] = 0
     save["us_influence"][italy] = 2
     save["ussr_influence"][italy] = 2
+    # US adjacent to empty Angola via Zaire; USSR has no adjacency to Angola (clear SA/Botswana too).
+    save["us_influence"][zaire] = 1
+    save["ussr_influence"][zaire] = 0
+    for name in ("Angola", "South Africa", "Botswana"):
+        save["us_influence"][cid[name]] = 0
+        save["ussr_influence"][cid[name]] = 0
+    # Thin USSR Domination in Asia (2 BGs / 3 countries vs US 1 BG / 2 countries) -> symmetric Dom alerts!
+    for name in ("North Korea", "South Korea", "Japan", "Pakistan", "India", "Thailand", "Afghanistan", "Australia", "Vietnam", "Laos/Cambodia", "Burma", "Malaysia", "Indonesia", "Philippines", "Taiwan"):
+        save["us_influence"][cid[name]] = 0
+        save["ussr_influence"][cid[name]] = 0
+    save["ussr_influence"][nk] = 3
+    save["ussr_influence"][pakistan] = 2
+    save["ussr_influence"][afghanistan] = 2
+    save["us_influence"][japan] = 4
+    save["us_influence"][australia] = 4
     st = ts.state_from_save_dict(save)
-    # Put Special Relationship (#105) in draw deck so Live Cards lens highlights UK.
+    # Put Special Relationship (#105) & Asia Scoring (#1) in draw deck; put Decolonization (#30) in discard.
     st.set_card_location(105, ts.CardLocation.DRAW_DECK)
+    st.set_card_location(1, ts.CardLocation.DRAW_DECK)
+    st.set_card_location(30, ts.CardLocation.DISCARD_PILE)
     _load(play_phone, st)
 
-    # Radar renders all 84 countries with zero horizontal overflow.
+    # Symmetric Domination break alert for US while Asia Scoring is live.
+    assert "1 from breaking USSR Dom" in play_phone.locator(".alarms-strip").inner_text()
+
+    # Radar renders all 84 countries, 5 continent borders, Pacific US-Japan wrap (no cross-map chord), zero overflow.
     play_phone.wait_for_selector(".radar-card svg.radar-svg")
     assert play_phone.locator(".radar-svg .rnode").count() == 84
+    assert play_phone.locator(".radar-svg .radar-continent-border").count() == 5
+    assert play_phone.locator(".radar-svg .radar-pacific").count() == 1
+    assert 'x1="85" y1="230" x2="945" y2="280"' not in play_phone.locator(".radar-svg").inner_html()
     assert play_phone.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
     # Hold & drag on Canada opens the Magnifying Loupe showing CA + exact numbers, then hides on release.
@@ -2154,10 +2182,35 @@ def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_ph
     play_phone.mouse.up()
     assert play_phone.locator(".radar-loupe.hidden").count() == 1
 
-    # Switch to Fragile lens -> Canada and Italy highlighted (opacity 1), quiet countries dimmed.
+    # Switch to Fragile lens -> Canada, Italy, and US-adjacent Angola highlighted (opacity 1); safe Japan dimmed.
     play_phone.click("[data-radar-lens='fragile']")
     assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{canada}']").get_attribute("opacity") == "1"
     assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{italy}']").get_attribute("opacity") == "1"
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{angola}']").get_attribute("opacity") == "1"
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{japan}']").get_attribute("opacity") != "1"
+
+    # Switch view to USSR without Decolonization -> Angola dimmed & symmetric defend Dom alert shown.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.replayActive = true;
+      app.replayStep = 0;
+      app.replaySide = "USSR";
+      app.update(false);
+    }""")
+    assert "defend Dom" in play_phone.locator(".alarms-strip").inner_text()
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{angola}']").get_attribute("opacity") != "1"
+
+    # Give USSR Decolonization (#30) in hand -> Angola now lights up for USSR!
+    st.set_card_location(30, ts.hand_of(ts.Player.USSR))
+    _load(play_phone, st)
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{angola}']").get_attribute("opacity") == "1"
+
+    # Return to live US view for Live Cards & Full-Board assertions.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.replayActive = false;
+      app.update(false);
+    }""")
 
     # Switch to Live cards lens -> UK highlighted for Special Relationship; tapping UK opens lens focus.
     play_phone.click("[data-radar-lens='cards']")
@@ -2170,10 +2223,12 @@ def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_ph
     focus_text = play_phone.locator(".radar-focus").inner_text()
     assert "United Kingdom" in focus_text and "Special Relationship" in focus_text, focus_text
 
-    # Expand to full-screen label-free numbers board, toggle Codes, inspect country, and close.
+    # Expand to full-screen label-free numbers board, check borders & Pacific wrap, toggle Codes, inspect country, close.
     play_phone.click("[data-radar-expand]")
     play_phone.wait_for_selector("#play-fullboard:not(.hidden) svg.fullboard-svg")
     assert play_phone.locator("#play-fullboard .fb-node").count() == 84
+    assert play_phone.locator("#play-fullboard .radar-continent-border").count() == 5
+    assert play_phone.locator("#play-fullboard .radar-pacific").count() == 1
     assert "WG" not in (play_phone.locator("#play-fullboard svg.fullboard-svg").text_content() or "")
     play_phone.click("#play-fullboard [data-fb-codes]")
     assert "WG" in (play_phone.locator("#play-fullboard svg.fullboard-svg").text_content() or "")
