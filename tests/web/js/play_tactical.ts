@@ -1,0 +1,271 @@
+// Bundled by tests/web/test_play_tactical.py: unit tests for web/ui/src/play/tactical.ts and
+// web/ui/src/play/radar_map.ts under node.
+import { pathToFileURL } from "node:url";
+import { WasmEngine } from "../../../web/ui/src/engine/wasm_engine";
+import { GameSession } from "../../../web/ui/src/game/session";
+import { redactState } from "../../../web/ui/src/game/view";
+import { startOnlineGame } from "../../../web/ui/src/game/online_session";
+import { MAP_METADATA } from "../../../web/ui/src/metadata";
+import {
+  CANADA_ID,
+  PAKISTAN_ID,
+  TAIWAN_ID,
+  THAILAND_ID,
+  UK_ID,
+  adjacentPlayStep,
+  adjacentTurnStep,
+  chinaCardExposedIds,
+  computeLens,
+  computeStateAlarms,
+  conditionalEffectStatus,
+  countryContextTags,
+  promotedNonBgsForRegion,
+  turnBookmarks,
+  turnCountryDeltas,
+} from "../../../web/ui/src/play/tactical";
+import {
+  nearestCountryAt,
+  renderFullBoardSvg,
+  renderLoupeSvg,
+  renderRadarSvg,
+} from "../../../web/ui/src/play/radar_map";
+import { GameState } from "../../../web/ui/src/types";
+
+const engine = await WasmEngine.load(pathToFileURL(process.argv[2]).href);
+const session = new GameSession(engine);
+startOnlineGame(session, 4242);
+
+// Advance past Setup into Turn 1 Headline / AR1.
+let rng = 7;
+const rand = (n: number) => { rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0; return (rng >>> 8) % n; };
+for (let i = 0; i < 400 && !engine.isTerminal(); i++) {
+  const st = engine.display();
+  if (st.turn >= 2 && st.current_phase_name === "ACTION_ROUND") break;
+  const legal: number[] = [];
+  engine.mask(false).forEach((v, idx) => { if (v) legal.push(idx); });
+  if (!legal.length) break;
+  const err = session.applyFlat(legal[rand(legal.length)], false, 0, { source: "human", analysis: false });
+  if (err) throw new Error(err);
+}
+
+function setInf(state: GameState, name: string, us: number, ussr: number): void {
+  const meta = MAP_METADATA.countries.find(c => c.name === name)!;
+  const node = state.countries[name];
+  node.us_influence = us;
+  node.ussr_influence = ussr;
+  node.controlled_by = us - ussr >= meta.stability ? "US" : ussr - us >= meta.stability ? "USSR" : "NONE";
+}
+
+function freshBoard(): GameState {
+  const base = structuredClone(session.start!);
+  base.turn = 4;
+  base.action_round = 2;
+  base.current_phase_name = "ACTION_ROUND";
+  base.phasing_player = "US";
+  base.defcon = 3;
+  base.mil_ops = { US: 0, USSR: 0 };
+  base.flags = [];
+  base.china_card = { holder: "US", playable: false };
+  // Put all scoring cards in discard by default so tests isolate one condition at a time.
+  for (const cid of [1, 2, 3, 37, 38, 79, 81]) {
+    base.card_locations[String(cid)] = "DISCARD_PILE";
+  }
+  base.discard_pile = [1, 2, 3, 37, 38, 79, 81];
+  base.removed_pile = [];
+  base.unavailable_cards = [];
+  base.hands = { US: [], USSR: [] };
+  return base;
+}
+
+const checks: Record<string, boolean> = {};
+
+// 1. Quiet clean board has 0 alarms.
+{
+  const s = freshBoard();
+  const shown = redactState(s, "US");
+  const scores = engine.regionScores(s);
+  checks.quietBoardZeroAlarms = computeStateAlarms(shown, scores, "US").length === 0;
+}
+
+// 2. NORAD active + uncontrolled Canada (2/0) triggers US warn & USSR info, and clears once US controls Canada (4/0).
+{
+  const s = freshBoard();
+  s.flags = ["NORAD_ACTIVE"];
+  setInf(s, "Canada", 2, 0);
+  const usShown = redactState(s, "US");
+  const ussrShown = redactState(s, "USSR");
+  const scores = engine.regionScores(s);
+  const usAlarms = computeStateAlarms(usShown, scores, "US");
+  const ussrAlarms = computeStateAlarms(ussrShown, scores, "USSR");
+  const condUnarmed = conditionalEffectStatus("NORAD_ACTIVE", usShown);
+  const tagsUnarmed = countryContextTags(usShown, "US");
+  const promoted = promotedNonBgsForRegion("Europe", usShown, "US", new Set());
+
+  checks.noradUnarmedUsAlarm = usAlarms.some(a => a.id === "norad-canada" && a.tone === "warn" && a.label.includes("CA 2/0 (+2)"));
+  checks.noradUnarmedUssrAlarm = ussrAlarms.some(a => a.id === "norad-canada" && a.tone === "info");
+  checks.noradCondStatusUnarmed = condUnarmed?.unarmed === true && condUnarmed.label === "NORAD (needs CA +2)";
+  checks.noradCanadaTag = tagsUnarmed.get(CANADA_ID)?.text === "NORAD";
+  checks.noradCanadaPromoted = promoted.includes(CANADA_ID);
+
+  setInf(s, "Canada", 4, 0);
+  const usArmed = redactState(s, "US");
+  const condArmed = conditionalEffectStatus("NORAD_ACTIVE", usArmed);
+  checks.noradArmedClearsAlarm = computeStateAlarms(usArmed, engine.regionScores(s), "US").every(a => a.id !== "norad-canada");
+  checks.noradCondStatusArmed = condArmed?.unarmed === false && condArmed.label === "NORAD (armed)";
+  checks.noradArmedClearsTag = !countryContextTags(usArmed, "US").has(CANADA_ID);
+}
+
+// 3. Formosan Resolution + uncontrolled Taiwan.
+{
+  const s = freshBoard();
+  s.flags = ["FORMOSAN_RESOLUTION_ACTIVE"];
+  setInf(s, "Taiwan", 1, 0);
+  const shown = redactState(s, "US");
+  checks.formosanUnarmed = computeStateAlarms(shown, engine.regionScores(s), "US").some(a => a.id === "formosan-taiwan" && a.label.includes("+2"));
+  checks.formosanTag = countryContextTags(shown, "US").get(TAIWAN_ID)?.text === "Formosan";
+  setInf(s, "Taiwan", 3, 0);
+  checks.formosanArmedClears = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US").every(a => a.id !== "formosan-taiwan");
+}
+
+// 4. Late-turn Mil Ops shortfall: silent on AR2, fires on AR6 when short of DEFCON.
+{
+  const s = freshBoard();
+  s.turn = 2; // 6 ARs
+  s.defcon = 3;
+  s.mil_ops = { US: 1, USSR: 3 };
+  s.action_round = 2;
+  checks.milOpsSilentEarly = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US").every(a => a.id !== "mil-ops");
+  s.action_round = 5; // 2 ARs left
+  checks.milOpsWarnLate = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US").some(a => a.id === "mil-ops" && a.tone === "warn");
+  s.action_round = 6; // 1 AR left
+  checks.milOpsDangerLast = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US").some(a => a.id === "mil-ops" && a.tone === "danger");
+}
+
+// 5. Face-up opponent China Card exposure on un-overcontrolled Thailand & Pakistan.
+{
+  const s = freshBoard();
+  s.china_card = { holder: "USSR", playable: true };
+  setInf(s, "Thailand", 2, 0); // exact stab 2 -> exposed
+  setInf(s, "Vietnam", 0, 2);  // USSR within 2 hops (Vietnam -> Laos -> Thailand)
+  setInf(s, "Pakistan", 2, 0); // exact stab 2 -> exposed
+  setInf(s, "Afghanistan", 0, 1); // USSR adjacent to Pakistan
+  const shown = redactState(s, "US");
+  const exposed = chinaCardExposedIds(shown, "US");
+  checks.chinaCardDetectsThPk = exposed.includes(THAILAND_ID) && exposed.includes(PAKISTAN_ID);
+  checks.chinaCardAlarm = computeStateAlarms(shown, engine.regionScores(s), "US").some(a => a.id === "china-card-exposed");
+  checks.chinaCardTag = countryContextTags(shown, "US").get(THAILAND_ID)?.text === "CC";
+
+  // Overcontrolling both clears the exposure.
+  setInf(s, "Thailand", 3, 0);
+  setInf(s, "Pakistan", 3, 0);
+  checks.chinaCardOvercontrolClears = chinaCardExposedIds(redactState(s, "US"), "US").length === 0;
+
+  // Face-down China Card never fires even at exact stability.
+  setInf(s, "Thailand", 2, 0);
+  s.china_card = { holder: "USSR", playable: false };
+  checks.chinaCardFaceDownSilent = chinaCardExposedIds(redactState(s, "US"), "US").length === 0;
+}
+
+// 6. Live scoring cliff & hard cap <= 4 alarms.
+{
+  const s = freshBoard();
+  s.flags = ["NORAD_ACTIVE", "FORMOSAN_RESOLUTION_ACTIVE"];
+  setInf(s, "Canada", 2, 0);
+  setInf(s, "Taiwan", 0, 0);
+  s.turn = 2;
+  s.action_round = 6;
+  s.defcon = 3;
+  s.mil_ops = { US: 0, USSR: 3 };
+  s.china_card = { holder: "USSR", playable: true };
+  setInf(s, "Thailand", 2, 0);
+  setInf(s, "Laos/Cambodia", 0, 1);
+  // Make Europe Scoring live and give USSR all 5 BGs + extra country -> Europe Control danger!
+  s.discard_pile = s.discard_pile.filter(x => x !== 2);
+  s.card_locations["2"] = "DRAW_DECK";
+  for (const nm of ["West Germany", "France", "Italy", "East Germany", "Poland", "Austria"]) setInf(s, nm, 0, 5);
+  const alarms = computeStateAlarms(redactState(s, "US"), engine.regionScores(s), "US");
+  checks.europeControlTopAlarm = alarms[0]?.id === "ctrl-0" && alarms[0]?.tone === "danger";
+  checks.alarmsHardCapped = alarms.length <= 4;
+}
+
+// 7. Scan Lenses: Fragile + Live Cards (fog-of-war invariant: deck vs opp hand gives identical hits!).
+{
+  const sDeck = freshBoard();
+  sDeck.flags = ["NORAD_ACTIVE"];
+  setInf(sDeck, "Canada", 2, 0);
+  setInf(sDeck, "United Kingdom", 4, 0); // uncontrolled UK
+  setInf(sDeck, "Thailand", 2, 0);       // exact stability
+  setInf(sDeck, "Italy", 2, 2);          // contested BG
+  setInf(sDeck, "Iran", 0, 0);           // empty BG
+  // Special Relationship (#105) in draw deck vs USSR hidden hand must look identical to US.
+  sDeck.card_locations["105"] = "DRAW_DECK";
+  sDeck.card_locations["28"] = "DISCARD_PILE";
+  sDeck.discard_pile = [...sDeck.discard_pile, 28];
+
+  const sOppHand = structuredClone(sDeck);
+  sOppHand.card_locations["105"] = "HAND_USSR_UNKNOWN";
+  sOppHand.hands.USSR = [105];
+
+  const usDeck = redactState(sDeck, "US");
+  const usOpp = redactState(sOppHand, "US");
+
+  const fragile = computeLens("fragile", usDeck, "US", new Map());
+  checks.fragileHitsCanada = fragile.hits.has(CANADA_ID);
+  checks.fragileHitsThailand = fragile.hits.has(THAILAND_ID);
+  checks.fragileHitsEmptyBg = fragile.hits.has(MAP_METADATA.countries.find(c => c.name === "Iran")!.id);
+  checks.fragileHitsContestedBg = fragile.hits.has(MAP_METADATA.countries.find(c => c.name === "Italy")!.id);
+
+  const cardsDeck = computeLens("cards", usDeck, "US", new Map());
+  const cardsOpp = computeLens("cards", usOpp, "US", new Map());
+  checks.liveCardsHitsUkSpecialRel = cardsDeck.hits.get(UK_ID)?.reasons.some(r => r.cardId === 105) ?? false;
+  checks.liveCardsSkipsDiscardedSuez = !(cardsDeck.hits.get(UK_ID)?.reasons.some(r => r.cardId === 28) ?? false);
+  checks.liveCardsFogOfWarSafe = JSON.stringify([...cardsDeck.hits.entries()]) === JSON.stringify([...cardsOpp.hits.entries()]);
+}
+
+// 8. Radar, Loupe, and Full-Board SVG rendering & nearest-country hit testing.
+{
+  const s = freshBoard();
+  s.flags = ["NORAD_ACTIVE"];
+  setInf(s, "Canada", 2, 0);
+  setInf(s, "Italy", 2, 2);
+  setInf(s, "West Germany", 5, 0);
+  const shown = redactState(s, "US");
+  const opts = {
+    shown,
+    me: "US" as const,
+    targets: new Set([CANADA_ID]),
+    changed: new Set([CANADA_ID]),
+    contextTags: countryContextTags(shown, "US"),
+    lens: computeLens("board", shown, "US", new Map()),
+  };
+  const radarSvg = renderRadarSvg(opts);
+  const nodeMatches = radarSvg.match(/data-radar-id="/g) || [];
+  checks.radarRendersAll84Countries = nodeMatches.length === 84;
+  checks.radarDrawsPartialDash = radarSvg.includes('stroke-dasharray="4 2"');
+  checks.radarDrawsAlarmRing = radarSvg.includes("radar-ring-alarm");
+
+  const caPos = MAP_METADATA.countries.find(c => c.id === CANADA_ID)!.pos!;
+  checks.nearestFindsCanada = nearestCountryAt(caPos[0] + 2, caPos[1] - 1) === CANADA_ID;
+  const loupeSvg = renderLoupeSvg(opts, caPos[0], caPos[1]);
+  checks.loupeShowsCanadaAbbr = loupeSvg.includes(">CA<") && loupeSvg.includes(">2<");
+
+  const fullLabelFree = renderFullBoardSvg({ ...opts, showCodes: false });
+  const fullWithCodes = renderFullBoardSvg({ ...opts, showCodes: true });
+  checks.fullBoardAll84 = (fullLabelFree.match(/data-fb-country="/g) || []).length === 84;
+  checks.fullBoardLabelFreeHasNumbersNoCodes = fullLabelFree.includes(">5<") && !fullLabelFree.includes(">WG<");
+  checks.fullBoardCodesToggleAddsAbbr = fullWithCodes.includes(">WG<");
+}
+
+// 9. Turn bookmarks, play navigation, and turn deltas over real played session steps.
+{
+  const bms = turnBookmarks(session.start, session.steps);
+  const deltas = turnCountryDeltas(session.start, session.steps, session.steps.length, session.state().turn);
+  checks.turnBookmarksHasSetupAndT1 = bms.length >= 2 && bms[0].step === 0 && bms.some(b => b.turn === 1);
+  checks.adjacentTurnForwardAndBack = adjacentTurnStep(bms, 0, 1, session.steps.length) === bms[1].step
+    && adjacentTurnStep(bms, bms[1].step, -1, session.steps.length) === 0;
+  checks.adjacentPlayNav = adjacentPlayStep([5, 12, 20], 12, -1, 30) === 5
+    && adjacentPlayStep([5, 12, 20], 12, 1, 30) === 20;
+  checks.turnDeltasMap = deltas instanceof Map;
+}
+
+console.log(JSON.stringify({ checks }));

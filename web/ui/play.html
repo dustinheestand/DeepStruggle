@@ -25,6 +25,8 @@
         <button class="play-tab" data-tab="history" role="tab">History</button>
         <!-- Quick access to this game's private notes from any tab or region view. -->
         <button class="play-tab play-notes-btn" data-edit-notes aria-label="Notes" title="Notes">📝</button>
+        <!-- Quick access to display & experimental view toggles mid-game or in replay. -->
+        <button class="play-tab play-settings-btn" data-open-settings aria-label="Settings" title="Settings">⚙</button>
         <!-- Resign the game (a sheet asks first); shown during an online game only. -->
         <button class="play-tab play-resign" data-resign aria-label="Resign" hidden>⚑</button>
         <!-- This device's games (the start screen's list). -->
@@ -45,6 +47,12 @@
       <div id="decision-body" class="play-decision-body"></div>
       <div id="play-decision-cards" class="play-decision-cards"></div>
     </section>
+
+    <!-- Time-travel / replay scrubber bar (replaces the decision bar while inspecting past turns). -->
+    <section id="play-replay-bar" class="play-replay-bar hidden"></section>
+
+    <!-- Full-screen expandable global board overlay (pinch-zoom / landscape numbers view). -->
+    <div id="play-fullboard" class="play-fullboard hidden" role="dialog" aria-modal="true"></div>
 
     <!-- A bottom sheet: a card's text, the invite link, the start choices. -->
     <div id="play-sheet" class="play-sheet hidden" role="dialog" aria-modal="true">

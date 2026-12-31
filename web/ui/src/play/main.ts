@@ -22,7 +22,7 @@
 import "./play.css";
 import { WasmEngine } from "../engine/wasm_engine";
 import { GameSession } from "../game/session";
-import { GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
+import { ActionLogItem, GameState, MicroAction, RecentRoll, RegionScores, RegionalStatus } from "../types";
 import { ActionHud } from "../action_hud";
 import { ConfirmModalSpec, confirmModalHtml } from "../confirm_modal";
 import { cmcPayoffDecision } from "../game/cmc";
@@ -37,7 +37,10 @@ import {
 } from "../game/online";
 import { MAX_PLAYER_NOTE, ReviewMeta, RoomSnapshot, Seat, SeatNote, WireStep, normalizeDiscordWebhook, otherSeat } from "../game/online_protocol";
 import { loadLocalNote, practiceNoteKey, reconcileRemoteNote, roomNoteKey, saveLocalNote, syncTextareaValue } from "../game/notes";
-import { getShowBgBadge, initUiPrefs, onShowBgBadgeChange, setShowBgBadge } from "../ui_prefs";
+import {
+  PlayPrefKey, getPlayPref, getPlayPrefs, getShowBgBadge, initUiPrefs, onPlayPrefsChange,
+  onShowBgBadgeChange, setAllBoardAids, setPlayPref, setShowBgBadge,
+} from "../ui_prefs";
 import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
@@ -46,12 +49,20 @@ import { PLAY_ENDPOINT } from "../build_info";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { escapeHtml } from "../html";
 import { LogLine, cardSpan, isCardArg, isCountryArg, lineHtml, messageHtml, param, strParam } from "../game/log";
-import { groupLog } from "../game/log_view";
+import { groupLog, replayItems } from "../game/log_view";
 import { EFFECT_INFO_MAP, activeEffectFlags, effectRegions, effectText } from "../cards_view";
 import { spaceRaceBoxes } from "../tracks_view";
 import { SHORT_NAMES } from "../map_view";
 import { describeRoll } from "../roll_tray";
+import { ReplayFile, ReplayStep } from "../replay_controls";
 import { ABBR, MAP_W, SP_H, SP_W, regionMap } from "./region_map";
+import { RadarRenderOpts, renderRadarSvg } from "./radar_map";
+import { FullBoardController, bindRadarStage } from "./radar_ui";
+import {
+  ScanLens, StateAlarm, adjacentPlayStep, adjacentTurnStep, computeLens, computeStateAlarms,
+  conditionalEffectStatus, countryContextTags, isEffectiveBattleground, needToControl,
+  promotedNonBgsForRegion, turnBookmarks, turnCountryDeltas,
+} from "./tactical";
 import { cardDescription, cardName, countryName, initLanguage, Message, regionName, sideName, t } from "../i18n";
 import { endingLabel } from "../i18n/enums";
 import {
@@ -265,16 +276,61 @@ class PlayApp {
     // "cards" is what the grid was called at first.
     try { return ["grid", "cards"].includes(localStorage.getItem("ts.play.regionView") ?? "") ? "grid" : "map"; } catch { return "map"; }
   })();
+  /** Expandable full-screen global board overlay controller. */
+  private fullBoard!: FullBoardController;
+  /** Active Scan Lens on the Global Tactical Radar. */
+  private radarLens: ScanLens = "board";
+  /** Country currently focused in the Radar's inline lens callout. */
+  private radarFocusId: number | null = null;
+  /** Time-travel / replay scrubber state (works on live games, finished games, and loaded .tslog.json files). */
+  private replayActive = false;
+  private replayStep = 0;
+  private replaySide: Seat = "US";
+  private replayExternal: { title: string; start: GameState; steps: ReplayStep[]; logs: ActionLogItem[] } | null = null;
+  private initialStepParam: number | null = null;
+  private initialTurnParam: number | null = null;
+  private initialJumpApplied = false;
 
   async boot() {
     initUiPrefs();
     onShowBgBadgeChange(() => this.syncBgBadgeToggles());
+    onPlayPrefsChange(() => this.onPrefsChanged());
     const p = new URLSearchParams(location.search);
     this.room = p.get("room") || "";
     this.seat = p.get("seat") || "";
     this.invite = p.get("invite") || "";
+    const stepParam = p.get("step");
+    const turnParam = p.get("turn");
+    this.initialStepParam = stepParam !== null && /^\d+$/.test(stepParam) ? Number(stepParam) : null;
+    this.initialTurnParam = turnParam !== null && /^\d+$/.test(turnParam) ? Number(turnParam) : null;
     this.hud.online = true;   // no die to force here, and the hidden side is a person
     this.hud.influenceHtml = (us, ussr) => `<span class="hud-inf"><span class="us">${us}</span>/<span class="ussr">${ussr}</span></span>`;
+    this.fullBoard = new FullBoardController(document.getElementById("play-fullboard")!, {
+      getOpts: () => this.radarOpts(),
+      getDecisionPrompt: () => this.fullBoardPrompt(),
+      getLens: () => this.radarLens,
+      setLens: (lens) => {
+        this.radarLens = lens;
+        this.radarFocusId = null;
+        if (this.shown) this.renderMain();
+      },
+      canPin: () => getPlayPref("pins"),
+      isPinned: (id) => this.isPinned(id),
+      togglePin: (id) => this.togglePin(id),
+      onTarget: (id) => {
+        this.act({ decision_type: this.engine.layout.decision_types.POINT_NODE, primary_id: id, secondary_id: 0, flags: 0 });
+      },
+      onOpenRegion: (reg) => {
+        this.tab = "board";
+        this.region = reg;
+        this.renderTabs();
+        this.renderMain();
+      },
+      onShowCard: (cid) => this.showCard(cid),
+      onClose: () => {
+        if (this.shown) this.renderMain();
+      },
+    });
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL })
         .catch(e => console.warn("service worker:", e));
@@ -308,8 +364,54 @@ class PlayApp {
     return val;
   }
 
+  private settingsTogglesHtml(): string {
+    const prefs = getPlayPrefs();
+    const row = (key: PlayPrefKey, title: string, desc: string, extraAttr = "") => `<label class="pref-row">
+      <span class="pref-text">
+        <span class="pref-title">${title}</span>
+        <span class="play-dim pref-desc">${desc}</span>
+      </span>
+      <input type="checkbox" class="pref-check" data-play-pref="${key}"${extraAttr} ${prefs[key] ? "checked" : ""}>
+    </label>`;
+    return `<div class="pref-list">
+      ${row("radar", t("app:prefs.radarTitle"), t("app:prefs.radarDesc"))}
+      ${row("bgStrips", t("app:prefs.bgStripsTitle"), t("app:prefs.bgStripsDesc"))}
+      ${row("alarms", t("app:prefs.alarmsTitle"), t("app:prefs.alarmsDesc"))}
+      ${row("pins", t("app:prefs.pinsTitle"), t("app:prefs.pinsDesc"))}
+      ${row("bgBadge", t("app:prefs.bgBadgeTitle"), t("app:prefs.bgBadgeDesc"), " data-pref-bg-badge")}
+    </div>
+    <div class="pref-quick-row">
+      <button type="button" class="btn btn-secondary btn-pref-quick" data-prefs-all="1">${t("app:play.settingsEnableAll")}</button>
+      <button type="button" class="btn btn-secondary btn-pref-quick" data-prefs-all="0">${t("app:play.settingsDisableAll")}</button>
+    </div>`;
+  }
+
+  private openSettingsSheet() {
+    this.sheet(`<div class="settings-sheet">
+      <h2>⚙ ${escapeHtml(t("app:play.settingsTitle"))}</h2>
+      ${this.settingsTogglesHtml()}
+      <button type="button" class="btn btn-primary btn-big settings-done" data-close-sheet>${t("app:play.ok")}</button>
+    </div>`, "form");
+  }
+
+  private onPrefsChanged() {
+    const prefs = getPlayPrefs();
+    document.querySelectorAll<HTMLInputElement>("[data-play-pref]").forEach(el => {
+      const k = el.dataset.playPref as PlayPrefKey;
+      if (k in prefs) el.checked = prefs[k];
+    });
+    this.syncBgBadgeToggles();
+    if (this.shown) {
+      this.renderMain();
+      if (this.fullBoard?.open) this.fullBoard.render();
+    }
+  }
+
   private renderStart() {
     document.body.classList.add("play-starting");
+    this.replayActive = false;
+    this.replayExternal = null;
+    document.getElementById("play-replay-bar")?.classList.add("hidden");
     const online = PLAY_ENDPOINT
       ? `<h2>${t("app:play.friendTitle")}</h2>
          <p class="play-dim">${t("app:play.friendText")}</p>
@@ -325,26 +427,31 @@ class PlayApp {
            <button class="btn btn-secondary" data-notify>${t("app:play.notifyConfigure")}</button>
          </div>`
       : "";
-    const displaySection = `<h2>${t("app:prefs.displayTitle")}</h2>
-      <label class="pref-row">
-        <span class="pref-text">
-          <span class="pref-title">${t("app:prefs.bgBadgeTitle")}</span>
-          <span class="play-dim pref-desc">${t("app:prefs.bgBadgeDesc")}</span>
-        </span>
-        <input type="checkbox" class="pref-check" data-pref-bg-badge ${getShowBgBadge() ? "checked" : ""}>
-      </label>`;
+    const displaySection = `<h2>${t("app:prefs.displayTitle")}</h2>${this.settingsTogglesHtml()}`;
+    const replaySection = `<h2>${t("app:play.replaySectionTitle")}</h2>
+      <p class="play-dim">${t("app:play.replaySectionText")}</p>
+      <input type="file" accept=".json,.tslog.json,application/json" data-replay-file hidden>
+      <button type="button" class="btn btn-secondary btn-big" data-replay-open-file>${t("app:play.replayLoadBtn")}</button>`;
     this.main().innerHTML = `<div class="play-start">
       <h1>Twilight Struggle</h1>
       ${online}
       ${this.gamesHtml()}
       ${notifySection}
       ${displaySection}
+      ${replaySection}
       <h2>${t("app:play.practiceTitle")}</h2>
       <p class="play-dim">${t("app:play.practiceText")}</p>
       <button class="btn btn-secondary btn-big" data-start="practice">${t("app:play.practice")}</button>
       <p class="play-legend"><a class="play-dim" href="./?workbench">${t("app:play.workbench")}</a></p>
     </div>`;
     void this.fillGames();
+    const fileInput = this.main().querySelector<HTMLInputElement>("[data-replay-file]");
+    this.main().querySelector<HTMLButtonElement>("[data-replay-open-file]")?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", () => {
+      const f = fileInput.files?.[0];
+      if (f) void this.loadReplayFile(f);
+      fileInput.value = "";
+    });
     this.main().querySelectorAll<HTMLButtonElement>("[data-drop]").forEach(b => b.addEventListener("click", () =>
       void this.dropGame(b.dataset.drop!, b.dataset.over === "1")));
     this.main().querySelector<HTMLFormElement>("[data-paste]")?.addEventListener("submit", e => {
@@ -368,6 +475,7 @@ class PlayApp {
         this.loadCachedNote();
         startOnlineGame(this.session, Math.floor(Math.random() * 1_000_000));
         this.update();
+        this.main().scrollTop = 0;
         return;
       }
       b.disabled = true;
@@ -1056,6 +1164,7 @@ class PlayApp {
   }
 
   private canMove(): boolean {
+    if (this.replayActive) return false;
     if (this.practice) return true;
     const g = this.online;
     if (!g || g.seed === null || g.status === "desync" || g.abandoned || !this.full) return false;
@@ -1298,6 +1407,7 @@ class PlayApp {
          </div>`
       : `${revHtml ? `<div class="gameover-reviews">${revHtml}</div>` : ""}
          <div class="gameover-actions">
+           <button type="button" class="btn btn-secondary" data-replay-start>${escapeHtml(t("app:play.replayInspectBtn"))}</button>
            <button type="button" class="btn btn-secondary" data-download>${escapeHtml(t("app:play.download"))}</button>
            <button type="button" class="btn btn-primary btn-big" data-close-sheet>${escapeHtml(t("app:play.ok"))}</button>
          </div>`;
@@ -1479,12 +1589,275 @@ class PlayApp {
     this.update();
   }
 
+  // ---- replay / time-travel -------------------------------------------------------------------
+
+  private replaySource(): { start: GameState; steps: ReplayStep[]; logs: ActionLogItem[] } | null {
+    if (this.replayExternal) return this.replayExternal;
+    if (this.session?.start) {
+      return { start: this.session.start, steps: this.session.steps, logs: this.session.logs };
+    }
+    return null;
+  }
+
+  private activeTimeline(): { start: GameState; steps: ReplayStep[]; logs: ActionLogItem[] } | null {
+    const src = this.replaySource();
+    if (!src) return null;
+    if (!this.replayActive) return src;
+    const step = Math.max(0, Math.min(this.replayStep, src.steps.length));
+    return {
+      start: src.start,
+      steps: src.steps.slice(0, step),
+      logs: src.logs.filter(l => (l.step_index ?? 0) <= step),
+    };
+  }
+
+  private canSwitchReplayPerspective(): boolean {
+    if (this.replayExternal) return true;
+    if (this.practice) return true;
+    return this.over;
+  }
+
+  /** Enter time-travel / replay mode on the current game at `step` (defaults to the latest step). */
+  public enterReplay(step?: number) {
+    const src = this.replaySource();
+    if (!src || src.steps.length === 0) return;
+    if (this.sheetKind === "gameover" || this.sheetKind === "outcome") this.closeSheet();
+    this.replayActive = true;
+    this.replayStep = step === undefined ? src.steps.length : Math.max(0, Math.min(step, src.steps.length));
+    this.replaySide = this.canSwitchReplayPerspective() ? (this.viewSide || "US") : (this.me ?? this.viewSide);
+    this.radarFocusId = null;
+    this.update(false);
+  }
+
+  public exitReplay() {
+    if (this.replayExternal) {
+      this.replayExternal = null;
+      this.replayActive = false;
+      this.fullBoard?.hide();
+      this.renderStart();
+      return;
+    }
+    this.replayActive = false;
+    this.radarFocusId = null;
+    this.update(false);
+  }
+
+  public setReplayStep(step: number) {
+    const src = this.replaySource();
+    if (!src) return;
+    this.replayStep = Math.max(0, Math.min(step, src.steps.length));
+    this.radarFocusId = null;
+    this.update(false);
+  }
+
+  /** Load a `.tslog.json` replay object (from file upload or programmatic test call). */
+  public loadReplayData(raw: ReplayFile, title = "Replay"): string | null {
+    const steps = Array.isArray(raw?.steps) ? raw.steps.filter(s => s && s.state_snapshot) : [];
+    if (!steps.length) return "no steps found in replay";
+    let start: GameState;
+    const rawSeed = raw.metadata?.seed ?? (raw as unknown as { initial_state?: { seed?: number } }).initial_state?.seed ?? raw.seed;
+    if (typeof rawSeed === "number" && Number.isFinite(rawSeed)) {
+      const saved = this.engine.snapshot();
+      try {
+        this.engine.newGame(rawSeed);
+        start = this.engine.display();
+      } finally {
+        this.engine.restore(saved);
+      }
+    } else {
+      start = steps[0].state_snapshot;
+    }
+    const logs = replayItems(this.engine, steps);
+    this.replayExternal = { title, start, steps, logs };
+    this.replayActive = true;
+    this.replaySide = "US";
+    const bms = turnBookmarks(start, steps);
+    const t1 = bms.find(b => b.turn >= 1);
+    this.replayStep = t1 ? t1.step : steps.length;
+    this.tab = "board";
+    this.region = null;
+    this.radarFocusId = null;
+    document.body.classList.remove("play-starting");
+    this.update(false);
+    this.main().scrollTop = 0;
+    return null;
+  }
+
+  private async loadReplayFile(file: File) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as ReplayFile;
+      const err = this.loadReplayData(parsed, file.name);
+      if (err) this.toast(t("app:play.replayBadFile", { error: err }), 5000);
+    } catch (e) {
+      this.toast(t("app:play.replayBadFile", { error: e instanceof Error ? e.message : String(e) }), 5000);
+    }
+  }
+
+  private renderReplayBar() {
+    const bar = document.getElementById("play-replay-bar")!;
+    if (!this.replayActive || !this.shown) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    const src = this.replaySource();
+    if (!src) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const total = src.steps.length;
+    const step = this.replayStep;
+    const bms = turnBookmarks(src.start, src.steps);
+    let curBmStep = bms[0]?.step ?? 0;
+    for (const b of bms) {
+      if (b.step <= step) curBmStep = b.step;
+    }
+    const turnOpts = bms.map(b =>
+      `<option value="${b.step}"${b.step === curBmStep ? " selected" : ""}>${escapeHtml(b.label)}</option>`,
+    ).join("");
+    const canSwitch = this.canSwitchReplayPerspective();
+    const perspHtml = canSwitch
+      ? `<span class="replay-persp" role="group">
+          <span class="play-dim">${escapeHtml(t("app:play.replayPerspective"))}</span>
+          <button type="button" class="btn-persp${this.replaySide === "US" ? " active us" : ""}" data-replay-side="US">${escapeHtml(sideName("US"))}</button>
+          <button type="button" class="btn-persp${this.replaySide === "USSR" ? " active ussr" : ""}" data-replay-side="USSR">${escapeHtml(sideName("USSR"))}</button>
+        </span>`
+      : "";
+    const exitLabel = this.replayExternal ? t("app:play.replayExit") : t("app:play.replayLive");
+    bar.innerHTML = `<div class="replay-head">
+        <span class="replay-badge">${escapeHtml(t("app:play.replayBanner", { step, total }))}</span>
+        ${perspHtml}
+        <button type="button" class="btn btn-secondary btn-replay-exit" data-replay-exit>${escapeHtml(exitLabel)}</button>
+      </div>
+      <div class="replay-slider-row">
+        <select class="replay-turn-select" data-replay-turn-select aria-label="Jump to turn">${turnOpts}</select>
+        <input type="range" class="replay-slider" data-replay-slider min="0" max="${total}" value="${step}">
+      </div>
+      <div class="replay-nav">
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="t-"${step <= 0 ? " disabled" : ""}>${escapeHtml(t("app:play.replayPrevTurn"))}</button>
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="p-"${step <= 0 ? " disabled" : ""}>${escapeHtml(t("app:play.replayPrevPlay"))}</button>
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="s-"${step <= 0 ? " disabled" : ""}>−1</button>
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="s+"${step >= total ? " disabled" : ""}>+1</button>
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="p+"${step >= total ? " disabled" : ""}>${escapeHtml(t("app:play.replayNextPlay"))}</button>
+        <button type="button" class="btn btn-secondary btn-rnav" data-replay-nav="t+"${step >= total ? " disabled" : ""}>${escapeHtml(t("app:play.replayNextTurn"))}</button>
+      </div>`;
+    bar.classList.remove("hidden");
+  }
+
+  private stepReplayNav(cmd: string) {
+    const src = this.replaySource();
+    if (!src) return;
+    const total = src.steps.length;
+    if (cmd === "s-") return this.setReplayStep(this.replayStep - 1);
+    if (cmd === "s+") return this.setReplayStep(this.replayStep + 1);
+    if (cmd === "t-" || cmd === "t+") {
+      const bms = turnBookmarks(src.start, src.steps);
+      return this.setReplayStep(adjacentTurnStep(bms, this.replayStep, cmd === "t-" ? -1 : 1, total));
+    }
+    if (cmd === "p-" || cmd === "p+") {
+      const side = this.canSwitchReplayPerspective() ? this.replaySide : (this.me ?? this.viewSide);
+      const redacted = redactState({ ...src.start, action_logs: src.logs }, side).action_logs || [];
+      const playEnds = groupLog(redacted).map(e => {
+        for (let i = e.steps.length - 1; i >= 0; i--) {
+          if (e.steps[i] !== null && e.steps[i]! > 0) return e.steps[i]!;
+        }
+        return src.logs[e.last]?.step_index ?? 0;
+      });
+      return this.setReplayStep(adjacentPlayStep(playEnds, this.replayStep, cmd === "p-" ? -1 : 1, total));
+    }
+  }
+
+  // ---- pinned countries (private per-game watchlist) ------------------------------------------
+
+  private pinStorageKey(): string {
+    const id = this.replayExternal ? `replay.${this.replayExternal.title}` : (this.room || "practice");
+    return `ts.play.pins.${id}.${this.viewSide}`;
+  }
+
+  private loadPins(): number[] {
+    try {
+      const raw = JSON.parse(localStorage.getItem(this.pinStorageKey()) || "[]");
+      if (!Array.isArray(raw)) return [];
+      return raw.filter((x): x is number => typeof x === "number" && COUNTRY.has(x)).slice(0, 6);
+    } catch {
+      return [];
+    }
+  }
+
+  private savePins(ids: number[]) {
+    try {
+      const clean = [...new Set(ids)].filter(id => COUNTRY.has(id)).slice(0, 6);
+      if (clean.length) localStorage.setItem(this.pinStorageKey(), JSON.stringify(clean));
+      else localStorage.removeItem(this.pinStorageKey());
+    } catch { /* no storage */ }
+  }
+
+  private isPinned(id: number): boolean {
+    return this.loadPins().includes(id);
+  }
+
+  private togglePin(id: number) {
+    const cur = this.loadPins();
+    if (cur.includes(id)) {
+      this.savePins(cur.filter(x => x !== id));
+    } else {
+      if (cur.length >= 6) {
+        this.toast(t("app:play.pinFull"));
+        return;
+      }
+      this.savePins([...cur, id]);
+    }
+    if (this.shown) this.renderMain();
+  }
+
   // ---- drawing --------------------------------------------------------------------------------
 
   /** The position changed (or only the connection): redraw, and send what may be sent. */
   private update(push = true) {
+    if (this.replayActive) {
+      const src = this.replaySource();
+      if (!src) return;
+      const step = Math.max(0, Math.min(this.replayStep, src.steps.length));
+      this.replayStep = step;
+      const snap = step === 0 ? src.start : src.steps[step - 1].state_snapshot;
+      const sliceLogs = src.logs.filter(l => (l.step_index ?? 0) <= step);
+      const rawWithLogs: GameState = { ...snap, action_logs: sliceLogs };
+      const side = this.canSwitchReplayPerspective() ? this.replaySide : (this.me ?? this.viewSide);
+      this.viewSide = side;
+      const shown = redactState(rawWithLogs, side);
+      shown.last_turn = lastTurnOf(src.start, src.steps.slice(0, step), otherSeat(side));
+      this.shown = shown;
+      try {
+        this.scores = this.engine.regionScores(snap);
+      } catch {
+        this.scores = null;
+      }
+      this.renderTracks();
+      this.renderStatus();
+      this.renderTabs();
+      this.renderMain();
+      this.renderDecision();
+      this.renderReplayBar();
+      if (this.fullBoard?.open) this.fullBoard.render();
+      this.syncViewportHeight();
+      return;
+    }
     if (!this.session || (this.online && this.online.seed === null)) {
       this.renderStatus();
+      return;
+    }
+    if (!this.initialJumpApplied && this.session.steps.length > 0 && (this.initialStepParam !== null || this.initialTurnParam !== null)) {
+      this.initialJumpApplied = true;
+      let targetStep = this.session.steps.length;
+      if (this.initialStepParam !== null) {
+        targetStep = Math.max(0, Math.min(this.initialStepParam, this.session.steps.length));
+      } else if (this.initialTurnParam !== null) {
+        const bms = turnBookmarks(this.session.start, this.session.steps);
+        const match = bms.find(b => b.turn === this.initialTurnParam);
+        if (match) targetStep = match.step;
+      }
+      this.enterReplay(targetStep);
       return;
     }
     if (this.pendingHeadline && this.pendingHeadline.at !== this.session.steps.length) {
@@ -1520,6 +1893,8 @@ class PlayApp {
     this.renderTabs();
     this.renderMain();
     this.renderDecision();
+    this.renderReplayBar();
+    if (this.fullBoard?.open) this.fullBoard.render();
     if (push) this.online?.push();
     this.maybeInvite();
     this.maybeRequestReview();
@@ -1585,6 +1960,19 @@ class PlayApp {
 
   private renderStatus() {
     const el = document.getElementById("play-status")!;
+    if (this.replayActive) {
+      const src = this.replaySource();
+      const total = src?.steps.length ?? 0;
+      const sideTag = `<span class="${sideCls(this.viewSide)}">${escapeHtml(sideName(this.viewSide))}</span>`;
+      const label = this.replayExternal
+        ? `${escapeHtml(this.replayExternal.title)} · ${t("app:play.replayPerspective")} ${sideTag}`
+        : `${t("app:play.replayBanner", { step: this.replayStep, total })} · ${t("app:play.replayPerspective")} ${sideTag}`;
+      el.innerHTML = label;
+      el.classList.remove("mine");
+      el.dataset.status = "replay";
+      document.title = this.baseTitle;
+      return;
+    }
     const g = this.online;
     let mine = false;
     let text = "";
@@ -1844,7 +2232,25 @@ class PlayApp {
   private renderMain() {
     if (this.tab === "hand") this.main().innerHTML = this.handHtml();
     else if (this.tab === "history") this.main().innerHTML = this.historyHtml();
-    else this.main().innerHTML = this.noradWaitingHtml() + (this.region ? this.regionHtml(this.region) : this.boardHtml());
+    else {
+      this.main().innerHTML = this.noradWaitingHtml() + (this.region ? this.regionHtml(this.region) : this.boardHtml());
+      if (!this.region && getPlayPref("radar")) {
+        const stage = this.main().querySelector<HTMLElement>(".radar-stage");
+        if (stage) {
+          bindRadarStage(stage, () => this.radarOpts(), {
+            onTapRegion: (reg) => {
+              this.region = reg;
+              this.renderMain();
+              this.main().scrollTop = 0;
+            },
+            onSelectCountry: (id) => {
+              this.radarFocusId = this.radarFocusId === id ? null : id;
+              this.renderMain();
+            },
+          });
+        }
+      }
+    }
   }
 
   // ---- board ----------------------------------------------------------------------------------
@@ -1907,7 +2313,207 @@ class PlayApp {
     const info = EFFECT_INFO_MAP[flag], text = effectText(flag, this.shown, { inRegion });
     if (!info || !text) return "";
     const cls = info.side === "US" || info.side === "USSR" ? `chip-${sideCls(info.side)}` : info.side === "BOTH" ? "chip-both" : "";
-    return `<button type="button" class="chip chip-effect ${cls}" data-effect="${escapeHtml(flag)}">${escapeHtml(text.name)}</button>`;
+    const cond = this.shown && getPlayPref("alarms") ? conditionalEffectStatus(flag, this.shown) : null;
+    const label = cond ? cond.label : text.name;
+    const extraCls = cond?.unarmed ? " chip-unarmed" : "";
+    return `<button type="button" class="chip chip-effect ${cls}${extraCls}" data-effect="${escapeHtml(flag)}">${escapeHtml(label)}</button>`;
+  }
+
+  private radarOpts(): RadarRenderOpts | null {
+    if (!this.shown) return null;
+    const tl = this.activeTimeline();
+    const deltas = tl ? turnCountryDeltas(tl.start, tl.steps, tl.steps.length, this.shown.turn) : new Map();
+    const lens = computeLens(this.radarLens, this.shown, this.viewSide, deltas);
+    const contextTags = getPlayPref("alarms") ? countryContextTags(this.shown, this.viewSide) : new Map();
+    const changed = new Set((this.shown.last_turn?.countries || []).map(c => c.id));
+    return {
+      shown: this.shown,
+      me: this.viewSide,
+      targets: this.targets(),
+      changed,
+      contextTags,
+      lens,
+      selectedCountryId: this.radarFocusId,
+    };
+  }
+
+  private fullBoardPrompt(): string {
+    if (!this.shown || !this.isPointDecision()) return "";
+    const ctx = this.shown.decision_context;
+    const L = this.engine.layout;
+    if (cmcPayoffDecision(this.shown)) return t("app:play.cmcCancelShort");
+    if (ctx.resolving_card === NORAD_CARD_ID) return t("app:play.noradAddShort");
+    if (ctx.op_mode === L.op_modes.COUP) return `${t("app:play.coup")} (${ctx.pending_ops_value || 0} Ops)`;
+    if (ctx.op_mode === L.op_modes.REALIGN) return `${t("app:play.realign")} (${ctx.pending_ops_value || 0} Ops)`;
+    if (ctx.resolving_card) return cardName(ctx.resolving_card, ctx.resolving_card_name || this.engine.cardName(ctx.resolving_card));
+    return `+1 Influence (${ctx.pending_ops_value || 0} Ops)`;
+  }
+
+  private pinsStripHtml(): string {
+    if (!getPlayPref("pins") || !this.shown) return "";
+    const pins = this.loadPins();
+    if (!pins.length) return "";
+    const byId = countriesById(this.shown);
+    const chips = pins.map(id => {
+      const meta = COUNTRY.get(id);
+      if (!meta) return "";
+      const n = byId.get(id);
+      const us = n?.us_influence ?? 0, ussr = n?.ussr_influence ?? 0;
+      const ctl = n?.controlled_by ?? "NONE";
+      const abbr = escapeHtml(ABBR[meta.name] ?? meta.name);
+      const need = ctl !== this.viewSide ? needToControl(n, id, this.viewSide) : 0;
+      const ctlCls = ctl === "US" ? "pin-us" : ctl === "USSR" ? "pin-ussr" : (us > 0 || ussr > 0) ? "pin-partial" : "";
+      return `<span class="pin-chip ${ctlCls}">
+        <button type="button" class="pin-chip-main" data-info="${id}">
+          <span class="pin-abbr">${meta.battleground ? '<span class="bg-star">★</span>' : ""}${abbr}</span>
+          <span class="pin-inf"><span class="us">${us}</span>/<span class="ussr">${ussr}</span></span>
+          ${need > 0 ? `<span class="pin-need">+${need}</span>` : ""}
+        </button>
+        <button type="button" class="pin-chip-x" data-pin-remove="${id}" aria-label="${escapeHtml(t("app:play.pinUnpin"))}">✕</button>
+      </span>`;
+    }).join("");
+    return `<div class="pins-strip">
+      <span class="pins-label">📌 ${escapeHtml(t("app:play.pinsTitle"))}</span>
+      <div class="pins-list">${chips}</div>
+    </div>`;
+  }
+
+  private alarmsStripHtml(): string {
+    if (!getPlayPref("alarms") || !this.shown) return "";
+    const alarms: StateAlarm[] = computeStateAlarms(this.shown, this.scores, this.viewSide);
+    if (!alarms.length) return "";
+    const items = alarms.map(a => {
+      const targetAttr = a.countryId !== undefined
+        ? `data-alarm-country="${a.countryId}"${a.region ? ` data-alarm-region="${escapeHtml(a.region)}"` : ""}`
+        : a.region ? `data-region="${escapeHtml(a.region)}"` : "";
+      return `<button type="button" class="alarm-pill alarm-${a.tone}" ${targetAttr} title="${escapeHtml(a.detail)}">${escapeHtml(a.label)}</button>`;
+    }).join("");
+    return `<div class="alarms-strip" role="region" aria-label="${escapeHtml(t("app:play.alarmsTitle"))}">
+      <span class="alarms-label">⚠ ${escapeHtml(t("app:play.alarmsTitle"))}</span>
+      <div class="alarms-list">${items}</div>
+    </div>`;
+  }
+
+  private radarFocusHtml(opts: RadarRenderOpts): string {
+    if (this.radarFocusId === null || opts.lens.lens === "board") return "";
+    const meta = COUNTRY.get(this.radarFocusId);
+    if (!meta) return "";
+    const byId = countriesById(opts.shown);
+    const n = byId.get(meta.id);
+    const us = n?.us_influence ?? 0, ussr = n?.ussr_influence ?? 0;
+    const ctl = n?.controlled_by ?? "NONE";
+    const hit = opts.lens.hits.get(meta.id);
+    const reasonsHtml = hit?.reasons.length
+      ? `<div class="radar-focus-reasons">${hit.reasons.map(r => {
+          if (r.cardId && CARD.has(r.cardId)) {
+            const c = CARD.get(r.cardId)!;
+            const span = cardSpan(r.cardId, cardName(r.cardId, c.name));
+            const rest = r.text.includes(": ") ? escapeHtml(r.text.slice(r.text.indexOf(": ") + 2)) : escapeHtml(r.text);
+            return `<div>${span}: ${rest}</div>`;
+          }
+          return `<div>${escapeHtml(r.text)}</div>`;
+        }).join("")}</div>`
+      : `<div class="radar-focus-reasons play-dim">${escapeHtml(t("app:play.lensNone"))}</div>`;
+    return `<div class="radar-focus">
+      <div class="radar-focus-head">
+        <span class="radar-focus-name">${meta.battleground ? '<span class="bg-star">★</span> ' : ""}${escapeHtml(countryName(meta.id, meta.name))} <span class="play-dim">(${meta.stability})</span></span>
+        <span class="radar-focus-inf"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr}</span></span>
+        <button type="button" class="btn btn-secondary btn-radar-open" data-region="${escapeHtml(meta.region)}">${escapeHtml(regionName(meta.region))} →</button>
+      </div>
+      ${reasonsHtml}
+    </div>`;
+  }
+
+  private radarCardHtml(): string {
+    if (!getPlayPref("radar")) return "";
+    const opts = this.radarOpts();
+    if (!opts) return "";
+    const lenses: Array<{ id: ScanLens; label: string }> = [
+      { id: "board", label: t("app:play.lensBoard") },
+      { id: "fragile", label: t("app:play.lensFragile") },
+      { id: "cards", label: t("app:play.lensCards") },
+      { id: "turn", label: t("app:play.lensTurn") },
+    ];
+    const lensBtns = lenses.map(l =>
+      `<button type="button" class="radar-lens-btn${this.radarLens === l.id ? " active" : ""}" data-radar-lens="${l.id}">${escapeHtml(l.label)}</button>`,
+    ).join("");
+    const statusLine = this.radarLens === "board"
+      ? `<span class="radar-hint play-dim">${escapeHtml(t("app:play.radarHint"))}</span>`
+      : opts.lens.count > 0
+        ? `<span class="radar-hint radar-hint-lit">${escapeHtml(t("app:play.lensCount", { count: opts.lens.count }))}</span>`
+        : `<span class="radar-hint play-dim">${escapeHtml(t("app:play.lensNone"))}</span>`;
+    return `<div class="radar-card">
+      <div class="radar-head">
+        <span class="radar-title">${escapeHtml(t("app:play.radarTitle"))}</span>
+        ${statusLine}
+        <button type="button" class="btn btn-secondary btn-radar-expand" data-radar-expand>⤢ ${escapeHtml(t("app:play.radarExpand"))}</button>
+      </div>
+      <div class="radar-stage">
+        ${renderRadarSvg(opts)}
+        <div class="radar-loupe hidden" aria-hidden="true"></div>
+      </div>
+      <div class="radar-lenses" role="group">${lensBtns}</div>
+      ${this.radarFocusHtml(opts)}
+    </div>`;
+  }
+
+  private bgStripsHtml(
+    counts: Map<number, { us: Count; ussr: Count }>,
+    targets: Set<number>,
+    changed: Set<number>,
+    byRegion: Map<string, string[]>,
+    seaRemoved: boolean,
+  ): string {
+    const s = this.shown!;
+    const byId = countriesById(s);
+    const ctxTags = getPlayPref("alarms") ? countryContextTags(s, this.viewSide) : new Map();
+    const renderPill = (id: number, promoted: boolean): string => {
+      const meta = COUNTRY.get(id)!;
+      const n = byId.get(id);
+      const us = n?.us_influence ?? 0, ussr = n?.ussr_influence ?? 0;
+      const ctl = n?.controlled_by ?? "NONE";
+      const bg = isEffectiveBattleground(s, byId, id);
+      const legal = targets.has(id);
+      const abbr = escapeHtml(ABBR[meta.name] ?? meta.name);
+      const tag = ctxTags.get(id);
+      const stateCls = ctl === "US" ? "bpill-us"
+        : ctl === "USSR" ? "bpill-ussr"
+        : us > 0 && ussr > 0 ? "bpill-contested"
+        : us > 0 ? "bpill-part-us"
+        : ussr > 0 ? "bpill-part-ussr"
+        : "bpill-empty";
+      const elemTag = legal ? "button" : "div";
+      return `<${elemTag} class="bpill ${stateCls}${bg ? " bpill-bg" : ""}${promoted ? " bpill-promoted" : ""}${legal ? " bpill-legal" : ""}" data-info="${id}"${legal ? ` data-target="${id}"` : ""} title="${escapeHtml(countryName(id, meta.name))} (${meta.stability})">
+        <span class="bpill-top"><span class="bpill-abbr">${abbr}</span>${changed.has(id) ? '<span class="bpill-moved">●</span>' : ""}${tag ? `<span class="bpill-tag bpill-tag-${tag.tone}">${escapeHtml(tag.text)}</span>` : ""}</span>
+        <span class="bpill-nums"><span class="us">${us || "·"}</span><span class="bpill-sep">/</span><span class="ussr">${ussr || "·"}</span></span>
+      </${elemTag}>`;
+    };
+    return `<div class="rstrips">${REGIONS.map(r => {
+      const c = counts.get(r.slot)!;
+      const regCs = MAP_METADATA.countries.filter(x => x.region === r.name);
+      const legal = regCs.filter(x => targets.has(x.id)).length;
+      const moved = regCs.some(x => changed.has(x.id));
+      const sea = r.slot === 1 && !seaRemoved ? counts.get(SE_ASIA.slot) : undefined;
+      const tileEffects = (byRegion.get(r.name) || []).map(f => this.effectChipHtml(f, true)).join("");
+      const bgIds = regCs.filter(x => isEffectiveBattleground(s, byId, x.id)).map(x => x.id);
+      const promotedIds = promotedNonBgsForRegion(r.name, s, this.viewSide, changed);
+      const pillsHtml = bgIds.map(id => renderPill(id, false)).join("")
+        + (promotedIds.length ? `<span class="rstrip-sep" aria-hidden="true"></span>${promotedIds.map(id => renderPill(id, true)).join("")}` : "");
+      return `<div class="rstrip ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}" role="button" tabindex="0">
+        <div class="rstrip-head">
+          <span class="tile-name">${escapeHtml(regionName(r.name))}</span>
+          ${moved ? `<span class="tile-moved" title="${t("app:play.movedTitle")}">●</span>` : ""}
+          <span class="rstrip-counts">${this.countsHtml(c.us, c.ussr)}</span>
+          <span class="rstrip-stand">${this.standingHtml(r.slot)}</span>
+          <span class="rstrip-net">${this.netHtml(r.slot)}</span>
+          ${this.whereHtml(r.slot)}
+          ${legal ? `<span class="tile-legal-n">${t("app:play.targets", { n: legal })}</span>` : ""}
+        </div>
+        ${sea ? `<div class="tile-line tile-sea">${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)}</div>` : ""}
+        ${tileEffects ? `<div class="tile-effects">${tileEffects}</div>` : ""}
+        <div class="rstrip-bgs">${pillsHtml}</div>
+      </div>`;
+    }).join("")}</div>`;
   }
 
   private boardHtml(): string {
@@ -1931,29 +2537,34 @@ class PlayApp {
       }
     }
     const seaRemoved = isSeaScoringRemoved(this.shown);
-    const tiles = REGIONS.map(r => {
-      const c = counts.get(r.slot)!;
-      const ids = MAP_METADATA.countries.filter(x => x.region === r.name).map(x => x.id);
-      const legal = ids.filter(id => targets.has(id)).length;
-      const moved = ids.some(id => changed.has(id));
-      const sea = r.slot === 1 && !seaRemoved ? counts.get(SE_ASIA.slot) : undefined;
-      const tileEffects = (byRegion.get(r.name) || []).map(f => this.effectChipHtml(f, true)).join("");
-      return `<div class="tile ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}" role="button" tabindex="0">
-        <div class="tile-head"><span class="tile-name">${escapeHtml(regionName(r.name))}</span>
-          ${moved ? `<span class="tile-moved" title="${t("app:play.movedTitle")}">●</span>` : ""}
-          ${legal ? `<span class="tile-legal-n">${t("app:play.targets", { n: legal })}</span>` : ""}</div>
-        <div class="tile-counts">${this.countsHtml(c.us, c.ussr)}</div>
-        <div class="tile-line">${this.standingHtml(r.slot)} <span class="tile-net">${this.netHtml(r.slot)}</span></div>
-        ${sea ? `<div class="tile-line tile-sea">${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)}</div>` : ""}
-        <div class="tile-line">${t("app:play.scoringCard")} ${this.whereHtml(r.slot)}</div>
-        ${tileEffects ? `<div class="tile-effects">${tileEffects}</div>` : ""}
-      </div>`;
-    }).join("");
+    const regionsBlock = getPlayPref("bgStrips")
+      ? this.bgStripsHtml(counts, targets, changed, byRegion, seaRemoved)
+      : `<div class="tiles">${REGIONS.map(r => {
+          const c = counts.get(r.slot)!;
+          const ids = MAP_METADATA.countries.filter(x => x.region === r.name).map(x => x.id);
+          const legal = ids.filter(id => targets.has(id)).length;
+          const moved = ids.some(id => changed.has(id));
+          const sea = r.slot === 1 && !seaRemoved ? counts.get(SE_ASIA.slot) : undefined;
+          const tileEffects = (byRegion.get(r.name) || []).map(f => this.effectChipHtml(f, true)).join("");
+          return `<div class="tile ${legal ? "tile-legal" : ""}" data-region="${escapeHtml(r.name)}" role="button" tabindex="0">
+            <div class="tile-head"><span class="tile-name">${escapeHtml(regionName(r.name))}</span>
+              ${moved ? `<span class="tile-moved" title="${t("app:play.movedTitle")}">●</span>` : ""}
+              ${legal ? `<span class="tile-legal-n">${t("app:play.targets", { n: legal })}</span>` : ""}</div>
+            <div class="tile-counts">${this.countsHtml(c.us, c.ussr)}</div>
+            <div class="tile-line">${this.standingHtml(r.slot)} <span class="tile-net">${this.netHtml(r.slot)}</span></div>
+            ${sea ? `<div class="tile-line tile-sea">${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)}</div>` : ""}
+            <div class="tile-line">${t("app:play.scoringCard")} ${this.whereHtml(r.slot)}</div>
+            ${tileEffects ? `<div class="tile-effects">${tileEffects}</div>` : ""}
+          </div>`;
+        }).join("")}</div>`;
     const effects = globalFlags.map(f => this.effectChipHtml(f)).join("");
-    return `${this.notesCardHtml()}
+    return `${this.replayExternal ? "" : this.notesCardHtml()}
+      ${this.pinsStripHtml()}
+      ${this.alarmsStripHtml()}
       ${this.whatHappenedHtml()}
+      ${this.radarCardHtml()}
       ${this.spaceHtml()}
-      <div class="tiles">${tiles}</div>
+      ${regionsBlock}
       ${effects ? `<div class="effects"><div class="play-label">${t("app:play.effects")}</div>${effects}</div>` : ""}
       <p class="play-legend play-dim">${t("app:play.legend")}</p>`;
   }
@@ -2040,7 +2651,7 @@ class PlayApp {
 
   /** A country as a card: name (battlegrounds purple), stability, both Influence boxes. A target's
    *  whole card is its button (a long press opens its details); any other card opens its details. */
-  private countryCardHtml(id: number, o: { legal: boolean; verb: string; changed: boolean; byId: ReturnType<typeof countriesById> }): string {
+  private countryCardHtml(id: number, o: { legal: boolean; verb: string; changed: boolean; byId: ReturnType<typeof countriesById>; ctxTag?: { text: string; tone: string } }): string {
     const meta = COUNTRY.get(id)!;
     const n = o.byId.get(id);
     const us = n?.us_influence ?? 0, ussr = n?.ussr_influence ?? 0;
@@ -2049,8 +2660,9 @@ class PlayApp {
     const tag = o.legal ? "button" : "div";
     const bgStar = meta.battleground ? `<span class="bg-star" aria-hidden="true">★</span>` : "";
     const bgPill = meta.battleground ? `<span class="bg-pill">BG</span>` : "";
+    const ctxPill = o.ctxTag ? `<span class="ctx-tag ctx-tag-${o.ctxTag.tone}">${escapeHtml(o.ctxTag.text)}</span>` : "";
     return `<${tag} class="ccard ${o.legal ? "ccard-legal" : ""} ctl-${sideCls(ctl) || "none"} ${meta.battleground ? "ccard-bg" : ""}" data-info="${id}"${o.legal ? ` data-target="${id}"` : ""}>
-      <div class="ccard-head">${bgStar}<span class="ccard-name">${name}</span>${bgPill}${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
+      <div class="ccard-head">${bgStar}<span class="ccard-name">${name}</span>${bgPill}${ctxPill}${o.changed ? `<span class="tile-moved">●</span>` : ""}${o.legal ? `<span class="ccard-act">${o.verb}</span>` : ""}</div>
       <div class="ccard-row"><span class="stab">${meta.stability}</span>
         <span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></div>
     </${tag}>`;
@@ -2075,6 +2687,23 @@ class PlayApp {
     const neighbours = meta.neighbours.map(nm => ids.get(nm)).filter((x): x is number => x !== undefined);
     const changed = new Set((s.last_turn?.countries || []).map(c => c.id));
     const superpower = meta.superpower_adjacent === "USA" ? "US" : meta.superpower_adjacent === "USSR" ? "USSR" : "";
+    const pinBtn = getPlayPref("pins")
+      ? `<button type="button" class="btn btn-secondary country-pin-btn${this.isPinned(id) ? " on" : ""}" data-pin-toggle="${id}">${escapeHtml(this.isPinned(id) ? t("app:play.pinWatching") : t("app:play.pinWatch"))}</button>`
+      : "";
+    const opts = this.radarOpts();
+    const hit = opts && opts.lens.lens !== "board" ? opts.lens.hits.get(id) : undefined;
+    const lensHtml = hit?.reasons.length
+      ? `<div class="country-lens-notes">${hit.reasons.map(r => {
+          if (r.cardId && CARD.has(r.cardId)) {
+            const c = CARD.get(r.cardId)!;
+            const span = cardSpan(r.cardId, cardName(r.cardId, c.name));
+            const rest = r.text.includes(": ") ? escapeHtml(r.text.slice(r.text.indexOf(": ") + 2)) : escapeHtml(r.text);
+            return `<div>${span}: ${rest}</div>`;
+          }
+          return `<div>${escapeHtml(r.text)}</div>`;
+        }).join("")}</div>`
+      : "";
+    const showJumpRegion = !this.region || meta.region !== this.region;
     this.sheet(`<div class="country-sheet">
       <h2>${meta.battleground ? `<span class="bg">★</span> ` : ""}${escapeHtml(countryName(id, meta.name))}</h2>
       <p class="play-dim">${escapeHtml(where)} · ${t("app:play.stability", { n: meta.stability })}${meta.battleground ? ` · ${t("app:play.battleground")}` : ""}</p>
@@ -2082,9 +2711,11 @@ class PlayApp {
         <span>${ctl === "NONE" ? t("app:play.uncontrolled") : t("app:play.controlledBy", { side: `<span class="${sideCls(ctl)}">${sideName(ctl)}</span>` })}</span></div>
       <p>${t("app:play.toControl")} <span class="us">${sideName("US")} +${need(us, ussr)}</span> · <span class="ussr">${sideName("USSR")} +${need(ussr, us)}</span></p>
       ${superpower ? `<p>${t("app:play.besideSuperpower", { side: `<span class="${sideCls(superpower)}">${sideName(superpower)}</span>` })}</p>` : ""}
+      ${lensHtml}
+      ${pinBtn}
       <div class="play-label">${t("app:play.neighbours", { n: neighbours.length })}</div>
       <div class="ccards">${neighbours.map(nid => this.countryCardHtml(nid, { legal: false, verb: "", changed: changed.has(nid), byId })).join("")}</div>
-      ${this.region && meta.region !== this.region ? `<button type="button" class="btn btn-secondary country-go-region" data-region="${escapeHtml(meta.region)}">${escapeHtml(t("app:play.openRegion", { region: regionName(meta.region) }))}</button>` : ""}
+      ${showJumpRegion ? `<button type="button" class="btn btn-secondary country-go-region" data-region="${escapeHtml(meta.region)}">${escapeHtml(t("app:play.openRegion", { region: regionName(meta.region) }))}</button>` : ""}
     </div>`);
   }
 
@@ -2130,8 +2761,9 @@ class PlayApp {
       const seaLine = sea ? `<div class="tile-line"><span class="sea-key"></span>${escapeHtml(regionName(SE_ASIA.name))} ${this.countsHtml(sea.us, sea.ussr)} ${this.netHtml(SE_ASIA.slot)} ${this.whereHtml(SE_ASIA.slot)} · ${this.valuesHtml(SE_ASIA.slot)}</div>` : "";
       return head + seaLine + this.regionMapHtml(region, targets, verb, new Set(changed.keys()), byId);
     }
+    const ctxTags = getPlayPref("alarms") ? countryContextTags(s, this.viewSide) : new Map();
     const groups = regionCountries(region).map(g => {
-      const cards = g.ids.map(id => this.countryCardHtml(id, { legal: targets.has(id), verb, changed: changed.has(id), byId })).join("");
+      const cards = g.ids.map(id => this.countryCardHtml(id, { legal: targets.has(id), verb, changed: changed.has(id), byId, ctxTag: ctxTags.get(id) })).join("");
       const sea = g.group && !seaRemoved ? counts?.get(SE_ASIA.slot) : undefined;
       return `${g.group ? `<div class="play-label">${escapeHtml(regionName(g.group))}${sea ? ` ${this.countsHtml(sea.us, sea.ussr)} <span class="play-dim">${this.valuesHtml(SE_ASIA.slot)}</span>` : ""}</div>` : ""}<div class="ccards">${cards}</div>`;
     }).join("");
@@ -2166,6 +2798,7 @@ class PlayApp {
       : "";
     const powers = m.superpowers.map(sp =>
       `<span class="sp-node sp-${sideCls(sp.side)}" style="left:${sp.x}px;top:${sp.y}px">${escapeHtml(sideName(sp.side))}</span>`).join("");
+    const ctxTags = this.shown && getPlayPref("alarms") ? countryContextTags(this.shown, this.viewSide) : new Map();
     const cards = m.spots.map(p => {
       const meta = COUNTRY.get(p.id)!;
       const n = byId.get(p.id);
@@ -2176,7 +2809,10 @@ class PlayApp {
       const full = escapeHtml(countryName(p.id, meta.name));
       const bgBar = meta.battleground ? `<span class="mc-bg-bar"><span class="bg-pill">★ BG</span></span>` : "";
       const bgStar = meta.battleground ? `<span class="mc-bg-star" aria-hidden="true">★</span>` : "";
-      return `<${tag} class="mcard ${legal ? "mcard-legal" : ""} ${meta.battleground ? "mcard-bg" : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px" title="${legal ? `${escapeHtml(verb)}: ` : ""}${full}" data-info="${p.id}"${legal ? ` data-target="${p.id}"` : ""}>
+      const ctx = ctxTags.get(p.id);
+      const ctxBadge = ctx ? `<span class="mc-ctx-tag ctx-tag-${ctx.tone}">${escapeHtml(ctx.text)}</span>` : "";
+      return `<${tag} class="mcard ${legal ? "mcard-legal" : ""} ${meta.battleground ? "mcard-bg" : ""}${ctx ? ` mcard-ctx-${ctx.tone}` : ""}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px" title="${legal ? `${escapeHtml(verb)}: ` : ""}${full}" data-info="${p.id}"${legal ? ` data-target="${p.id}"` : ""}>
+        ${ctxBadge}
         ${bgBar}
         <span class="mc-head">${bgStar}<span class="mc-name">${escapeHtml(ABBR[meta.name] ?? meta.name)}</span>${changed.has(p.id) ? `<span class="mc-moved">●</span>` : ""}<span class="mc-stab">${meta.stability}</span></span>
         <span class="mc-row"><span class="inf us ${ctl === "US" ? "ctl" : ""}">${us || ""}</span><span class="inf ussr ${ctl === "USSR" ? "ctl" : ""}">${ussr || ""}</span></span>
@@ -2283,8 +2919,9 @@ class PlayApp {
   // ---- history --------------------------------------------------------------------------------
 
   private entries(): HistoryEntry[] {
-    if (!this.shown || !this.session.start) return [];
-    return history(this.engine, this.session.start, this.session.steps, this.shown.action_logs || []);
+    const tl = this.activeTimeline();
+    if (!this.shown || !tl) return [];
+    return history(this.engine, tl.start, tl.steps, this.shown.action_logs || []);
   }
 
   private upshotHtml(u: Upshot): string {
@@ -2346,12 +2983,15 @@ class PlayApp {
       : `${this.upshotHtml(h.upshot)}
          ${this.ridersHtml(h.parts.flatMap(p => p.riders || []))}
          ${open ? `<div class="entry-lines">${e.lines.map(l => `<div>${lineHtml(l)}</div>`).join("")}</div>` : this.factsHtml(e)}`;
+    const viewHere = open && this.tab === "history" && h.step > 0
+      ? `<div class="entry-actions"><button type="button" class="btn btn-secondary btn-view-here" data-replay-goto="${h.step}">${escapeHtml(t("app:play.replayViewHere"))}</button></div>`
+      : "";
     return `<div class="entry ${sideCls(e.player) ? `entry-${sideCls(e.player)}` : "entry-system"} ${entryPending ? "entry-pending" : ""}" data-entry="${i}">
       <div class="entry-head"><span class="entry-when">${when}</span>
         ${sideCls(e.player) ? `<span class="entry-side ${sideCls(e.player)}">${sideName(e.player)}</span>` : ""}
         <span class="entry-title">${messageHtml(e.title)}</span>
         ${entryPending ? `<span class="chip">${t("app:play.notSent")}</span>` : ""}</div>
-      ${body}
+      ${body}${viewHere}
     </div>`;
   }
 
@@ -2447,9 +3087,11 @@ class PlayApp {
 
   private historyHtml(): string {
     const list = this.entries();
-    if (!list.length) return `<p class="play-dim">${t("app:play.noHistory")}</p>`;
-    return `<p class="play-dim play-legend">${t("app:play.historyHint")}</p>` +
-      list.map((h, i) => this.entryHtml(h, i, this.expanded.has(i))).reverse().join("");
+    const src = this.replaySource();
+    const canScrub = !this.replayActive && !!src && src.steps.length > 0;
+    const head = `<div class="history-bar"><span class="play-dim play-legend">${t("app:play.historyHint")}</span>${canScrub ? `<button type="button" class="btn btn-secondary btn-scrub-open" data-replay-start>${escapeHtml(t("app:play.replayScrubBtn"))}</button>` : ""}</div>`;
+    if (!list.length) return head + `<p class="play-dim">${t("app:play.noHistory")}</p>`;
+    return head + list.map((h, i) => this.entryHtml(h, i, this.expanded.has(i))).reverse().join("");
   }
 
   private get happenedKey(): string {
@@ -2465,6 +3107,7 @@ class PlayApp {
 
   /** The other side's plays (or parts of plays) since your last move, on the board, until you move again or dismiss them. */
   private whatHappenedHtml(): string {
+    if (this.replayActive) return "";
     const me = this.me;
     if (!me || !this.shown) return "";
     const list = this.entries();
@@ -2487,6 +3130,11 @@ class PlayApp {
   private lastDecisionKey = "";
 
   private renderDecision() {
+    const bar = document.getElementById("play-decision")!;
+    if (this.replayActive) {
+      bar.classList.add("idle");
+      return;
+    }
     const s = this.shown!;
     const L = this.engine.layout;
     const ph = this.pendingHeadline?.at === this.session.steps.length ? this.pendingHeadline : null;
@@ -2516,6 +3164,7 @@ class PlayApp {
     let html = "";
     if (over) {
       html += `<button class="btn btn-secondary" data-show-result>${t("app:play.result")}</button>`;
+      html += `<button class="btn btn-secondary" data-replay-start>${t("app:play.replayScrubBtn")}</button>`;
       if (this.online && !this.practice) {
         html += this.reviewsLinksHtml(this.room, this.seat, this.online.reviews, true);
       }
@@ -2528,7 +3177,6 @@ class PlayApp {
       if (!mine || s.is_terminal || this.simHeadline()) html += `<button class="btn btn-primary" data-send>${t("app:play.send")}</button>`;
     }
     commit.innerHTML = html;
-    const bar = document.getElementById("play-decision")!;
     const toggle = document.getElementById("play-collapse")!;
     const open = mine && !over;
     toggle.hidden = !open;
@@ -2672,9 +3320,15 @@ class PlayApp {
       new ResizeObserver(() => this.syncViewportHeight()).observe(document.documentElement);
     }
     document.addEventListener("keydown", e => {
-      if (e.key === "Escape" && this.sheetKind) {
-        this.closeSheet();
-        return;
+      if (e.key === "Escape") {
+        if (this.sheetKind) {
+          this.closeSheet();
+          return;
+        }
+        if (this.fullBoard?.open) {
+          this.fullBoard.hide();
+          return;
+        }
       }
       if (e.key !== "Enter" && e.key !== " ") return;
       const el = e.target as HTMLElement | null;
@@ -2728,14 +3382,103 @@ class PlayApp {
     document.getElementById("play-sheet-close")!.addEventListener("click", () => this.closeSheet());
     document.getElementById("play-sheet")!.addEventListener("click", e => { if (e.target === e.currentTarget) this.closeSheet(); });
     document.addEventListener("change", e => {
-      const el = e.target as HTMLInputElement;
-      if (el.matches("[data-pref-bg-badge]")) setShowBgBadge(el.checked);
+      const el = e.target as HTMLElement;
+      if (el instanceof HTMLInputElement && el.matches("[data-play-pref]")) {
+        setPlayPref(el.dataset.playPref as PlayPrefKey, el.checked);
+        return;
+      }
+      if (el instanceof HTMLInputElement && el.matches("[data-pref-bg-badge]")) {
+        setShowBgBadge(el.checked);
+        return;
+      }
+      if (el instanceof HTMLSelectElement && el.matches("[data-replay-turn-select]")) {
+        this.setReplayStep(Number(el.value));
+      }
+    });
+    document.addEventListener("input", e => {
+      const el = e.target as HTMLElement;
+      if (el instanceof HTMLInputElement && el.matches("[data-replay-slider]")) {
+        this.setReplayStep(Number(el.value));
+      }
     });
     // Everything drawn from state is redrawn often: one listener on the document.
     document.addEventListener("click", e => {
       const el = e.target as HTMLElement;
+      // Full-board overlay handles its own clicks.
+      if (el.closest("#play-fullboard")) return;
+      if (el.closest("[data-open-settings]")) return this.openSettingsSheet();
+      const allPrefs = el.closest<HTMLElement>("[data-prefs-all]");
+      if (allPrefs) {
+        setAllBoardAids(allPrefs.dataset.prefsAll === "1");
+        return;
+      }
+      const pinToggle = el.closest<HTMLElement>("[data-pin-toggle]");
+      if (pinToggle) {
+        const id = Number(pinToggle.dataset.pinToggle);
+        this.togglePin(id);
+        this.showCountry(id);
+        return;
+      }
+      const pinRemove = el.closest<HTMLElement>("[data-pin-remove]");
+      if (pinRemove) {
+        e.stopPropagation();
+        this.togglePin(Number(pinRemove.dataset.pinRemove));
+        return;
+      }
+      const alarmCountry = el.closest<HTMLElement>("[data-alarm-country]");
+      if (alarmCountry) {
+        const cid = Number(alarmCountry.dataset.alarmCountry);
+        const reg = alarmCountry.dataset.alarmRegion;
+        if (reg) {
+          this.region = reg;
+          this.renderMain();
+          this.main().scrollTop = 0;
+        } else {
+          this.showCountry(cid);
+        }
+        return;
+      }
+      const radarLensBtn = el.closest<HTMLElement>("[data-radar-lens]");
+      if (radarLensBtn) {
+        this.radarLens = radarLensBtn.dataset.radarLens as ScanLens;
+        this.radarFocusId = null;
+        this.renderMain();
+        return;
+      }
+      if (el.closest("[data-radar-expand]")) {
+        this.fullBoard.show();
+        return;
+      }
+      const replayGoto = el.closest<HTMLElement>("[data-replay-goto]");
+      if (replayGoto) {
+        e.stopPropagation();
+        this.tab = "board";
+        this.region = null;
+        this.enterReplay(Number(replayGoto.dataset.replayGoto));
+        return;
+      }
+      if (el.closest("[data-replay-start]")) {
+        this.enterReplay();
+        return;
+      }
+      if (el.closest("[data-replay-exit]")) {
+        this.exitReplay();
+        return;
+      }
+      const replaySide = el.closest<HTMLElement>("[data-replay-side]");
+      if (replaySide && this.canSwitchReplayPerspective()) {
+        this.replaySide = replaySide.dataset.replaySide === "USSR" ? "USSR" : "US";
+        this.update(false);
+        return;
+      }
+      const replayNav = el.closest<HTMLElement>("[data-replay-nav]");
+      if (replayNav) {
+        this.stepReplayNav(replayNav.dataset.replayNav!);
+        return;
+      }
       const info = el.closest<HTMLElement>("[data-info]");
       if (info && (!info.dataset.target || info.closest("#play-sheet"))) {
+        e.stopPropagation();
         this.showCountry(Number(info.dataset.info));
         return;
       }

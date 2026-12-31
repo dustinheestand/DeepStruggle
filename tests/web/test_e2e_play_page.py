@@ -2017,6 +2017,252 @@ def test_nonlocal_effect_warnings_traps_modifiers_and_riders(play_phone: Any) ->
     assert play_phone.locator("#decision-body .hud-modifiers").count() == 0
 
 
+def test_experimental_settings_alarms_bg_strips_and_pins_on_play_page(play_phone: Any) -> None:
+    """Experimental board aids sit behind Settings toggles and stay off by default.
+    Enabling State alarms, Battleground strips, and Pinned countries surfaces unarmed NORAD/Canada,
+    late-turn Mil Ops deficits, face-up China Card exposure, inline BG numbers, promoted active
+    non-BGs, inline region-map context tags, and live pinned country chips."""
+    cid = {c["name"]: c["id"] for c in json.loads(Path("rules/map.json").read_text())["countries"]}
+    canada, thailand, vietnam, italy = cid["Canada"], cid["Thailand"], cid["Vietnam"], cid["Italy"]
+
+    # Default state: classic 2x3 tiles, no radar / strips / alarms / pins.
+    assert play_phone.locator(".tiles .tile").count() == 6
+    assert play_phone.locator(".radar-card").count() == 0
+    assert play_phone.locator(".rstrips").count() == 0
+    assert play_phone.locator(".alarms-strip").count() == 0
+
+    # Open mid-game Settings sheet via ⚙ and enable alarms, bgStrips, and pins.
+    play_phone.click("[data-open-settings]")
+    play_phone.wait_for_selector(".settings-sheet")
+    play_phone.click(".settings-sheet input[data-play-pref='alarms']")
+    play_phone.click(".settings-sheet input[data-play-pref='bgStrips']")
+    play_phone.click(".settings-sheet input[data-play-pref='pins']")
+    play_phone.click(".settings-sheet [data-close-sheet]")
+
+    # Build a US AR6 state: NORAD active with uncontrolled Canada 2/0, Mil Ops 0/3, USSR face-up China Card
+    # near exact-stability Thailand 2/0, and contested Italy 2/2.
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 2
+    save["action_round"] = 6
+    save["defcon"] = 3
+    save["mil_ops_us"] = 0
+    save["mil_ops_ussr"] = 3
+    save["china_card_holder"] = int(ts.Player.USSR)
+    save["china_card_playable"] = 1
+    save["persistent_effects"] = int(ts.EffectBits.NORAD_ACTIVE)
+    save["us_influence"][canada] = 2
+    save["ussr_influence"][canada] = 0
+    save["us_influence"][thailand] = 2
+    save["ussr_influence"][thailand] = 0
+    save["us_influence"][vietnam] = 0
+    save["ussr_influence"][vietnam] = 2
+    save["us_influence"][italy] = 2
+    save["ussr_influence"][italy] = 2
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    # Layer 1 State Alarms strip surfaces all three right-now structural issues.
+    alarms_text = play_phone.locator(".alarms-strip").inner_text()
+    assert "NORAD unarmed" in alarms_text and "CA 2/0 (+2)" in alarms_text, alarms_text
+    assert "Mil Ops 0/3" in alarms_text, alarms_text
+    assert "China Card live" in alarms_text and "TH" in alarms_text, alarms_text
+
+    # Global NORAD effect chip upgrades to amber unarmed status.
+    norad_chip = play_phone.locator(".effects .chip-effect[data-effect='NORAD_ACTIVE']")
+    assert "NORAD (needs CA +2)" in norad_chip.inner_text()
+    assert "chip-unarmed" in (norad_chip.get_attribute("class") or "")
+
+    # 6-Band Battleground Strips replace 2x3 tiles with inline BG numbers + promoted Canada (NORAD) & CC tag.
+    assert play_phone.locator(".rstrips .rstrip").count() == 6
+    eu_strip = play_phone.locator(".rstrip[data-region='Europe']")
+    assert eu_strip.locator(f".bpill[data-info='{italy}']").count() == 1
+    assert "bpill-contested" in (eu_strip.locator(f".bpill[data-info='{italy}']").get_attribute("class") or "")
+    ca_pill = eu_strip.locator(f".bpill[data-info='{canada}']")
+    assert ca_pill.count() == 1 and "NORAD" in ca_pill.inner_text()
+    th_pill = play_phone.locator(f".rstrip[data-region='Asia'] .bpill[data-info='{thailand}']")
+    assert th_pill.count() == 1 and "CC" in th_pill.inner_text()
+
+    # Zero horizontal overflow at 390px phone width.
+    assert play_phone.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Tapping the NORAD alarm jumps straight to Europe's map where Canada carries the inline NORAD badge.
+    play_phone.click(".alarm-pill:has-text('NORAD unarmed')")
+    play_phone.wait_for_selector(".rmap")
+    assert "NORAD" in play_phone.locator(f".mcard[data-info='{canada}'] .mc-ctx-tag").inner_text()
+
+    # Pin Canada from its detail sheet, verify live chip on Board, then unpin.
+    play_phone.click(f".mcard[data-info='{canada}']")
+    play_phone.wait_for_selector(".country-sheet [data-pin-toggle]")
+    play_phone.click(".country-sheet [data-pin-toggle]")
+    assert "Watching" in play_phone.locator(".country-sheet [data-pin-toggle]").inner_text()
+    play_phone.click("#play-sheet-close")
+    play_phone.click("[data-back]")
+    play_phone.wait_for_selector(".pins-strip")
+    pin_text = play_phone.locator(".pins-strip").inner_text()
+    assert "CA" in pin_text and "2/0" in pin_text and "+2" in pin_text, pin_text
+    play_phone.click(f".pins-strip [data-pin-remove='{canada}']")
+    assert play_phone.locator(".pins-strip").count() == 0
+
+    # Controlling Canada (4/0) clears the NORAD alarm and flips the effect chip to armed.
+    save["us_influence"][canada] = 4
+    _load(play_phone, ts.state_from_save_dict(save))
+    assert play_phone.locator(".alarm-pill:has-text('NORAD unarmed')").count() == 0
+    assert "NORAD (armed)" in play_phone.locator(".effects .chip-effect[data-effect='NORAD_ACTIVE']").inner_text()
+
+
+def test_global_radar_loupe_lenses_and_expandable_fullboard_on_play_page(play_phone: Any) -> None:
+    """Global Tactical Radar renders all 84 label-free nodes, supports hold-and-drag Magnifying
+    Loupe inspection, switches Scan Lenses (Fragile / Live cards / This turn) with clickable card
+    references, and expands to a full-screen numbers board with a Codes toggle."""
+    cid = {c["name"]: c["id"] for c in json.loads(Path("rules/map.json").read_text())["countries"]}
+    canada, uk, italy = cid["Canada"], cid["United Kingdom"], cid["Italy"]
+
+    # Enable all experimental board aids via the Settings quick button.
+    play_phone.click("[data-open-settings]")
+    play_phone.wait_for_selector(".settings-sheet")
+    play_phone.click(".settings-sheet [data-prefs-all='1']")
+    play_phone.click(".settings-sheet [data-close-sheet]")
+
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["persistent_effects"] = int(ts.EffectBits.NORAD_ACTIVE)
+    save["us_influence"][canada] = 2
+    save["ussr_influence"][canada] = 0
+    save["us_influence"][uk] = 4
+    save["ussr_influence"][uk] = 0
+    save["us_influence"][italy] = 2
+    save["ussr_influence"][italy] = 2
+    st = ts.state_from_save_dict(save)
+    # Put Special Relationship (#105) in draw deck so Live Cards lens highlights UK.
+    st.set_card_location(105, ts.CardLocation.DRAW_DECK)
+    _load(play_phone, st)
+
+    # Radar renders all 84 countries with zero horizontal overflow.
+    play_phone.wait_for_selector(".radar-card svg.radar-svg")
+    assert play_phone.locator(".radar-svg .rnode").count() == 84
+    assert play_phone.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+    # Hold & drag on Canada opens the Magnifying Loupe showing CA + exact numbers, then hides on release.
+    ca_box = play_phone.locator(f".radar-svg .rnode[data-radar-id='{canada}']").bounding_box()
+    assert ca_box is not None
+    cx, cy = ca_box["x"] + ca_box["width"] / 2, ca_box["y"] + ca_box["height"] / 2
+    play_phone.mouse.move(cx, cy)
+    play_phone.mouse.down()
+    play_phone.wait_for_timeout(240)
+    assert play_phone.locator(".radar-loupe:not(.hidden) svg.loupe-svg").count() == 1
+    assert "Canada" in play_phone.locator(".radar-loupe .loupe-head").inner_text()
+    play_phone.mouse.up()
+    assert play_phone.locator(".radar-loupe.hidden").count() == 1
+
+    # Switch to Fragile lens -> Canada and Italy highlighted (opacity 1), quiet countries dimmed.
+    play_phone.click("[data-radar-lens='fragile']")
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{canada}']").get_attribute("opacity") == "1"
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{italy}']").get_attribute("opacity") == "1"
+
+    # Switch to Live cards lens -> UK highlighted for Special Relationship; tapping UK opens lens focus.
+    play_phone.click("[data-radar-lens='cards']")
+    play_phone.locator(".radar-card").scroll_into_view_if_needed()
+    assert play_phone.locator(f".radar-svg .rnode[data-radar-id='{uk}']").get_attribute("opacity") == "1"
+    uk_box = play_phone.locator(f".radar-svg .rnode[data-radar-id='{uk}']").bounding_box()
+    assert uk_box is not None
+    play_phone.mouse.click(uk_box["x"] + uk_box["width"] / 2, uk_box["y"] + uk_box["height"] / 2)
+    play_phone.wait_for_selector(".radar-focus")
+    focus_text = play_phone.locator(".radar-focus").inner_text()
+    assert "United Kingdom" in focus_text and "Special Relationship" in focus_text, focus_text
+
+    # Expand to full-screen label-free numbers board, toggle Codes, inspect country, and close.
+    play_phone.click("[data-radar-expand]")
+    play_phone.wait_for_selector("#play-fullboard:not(.hidden) svg.fullboard-svg")
+    assert play_phone.locator("#play-fullboard .fb-node").count() == 84
+    assert "WG" not in (play_phone.locator("#play-fullboard svg.fullboard-svg").text_content() or "")
+    play_phone.click("#play-fullboard [data-fb-codes]")
+    assert "WG" in (play_phone.locator("#play-fullboard svg.fullboard-svg").text_content() or "")
+    play_phone.click(f"#play-fullboard .fb-node[data-fb-country='{uk}']")
+    play_phone.wait_for_selector("#play-fullboard .fullboard-focus")
+    assert "United Kingdom" in play_phone.locator("#play-fullboard .fullboard-focus").inner_text()
+    # Landscape rotation keeps full-screen board cleanly within viewport.
+    play_phone.set_viewport_size({"width": 780, "height": 390})
+    assert play_phone.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    play_phone.click("#play-fullboard [data-fb-close]")
+    assert play_phone.locator("#play-fullboard.hidden").count() == 1
+
+
+def test_replay_turn_scrubber_and_tslog_loader_on_play_page(browser: Any, site: str) -> None:
+    """Players can scrub any past turn/play inside an open game (via History or the scrubber bar)
+    AND load a downloaded .tslog.json file from the start screen to test experimental views across turns."""
+    ctx = browser.new_context(viewport={"width": 390, "height": 780}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    try:
+        page.goto(f"{site}/play.html")
+        page.wait_for_selector("[data-replay-open-file]")
+        # Start screen exposes experimental settings toggles and replay loader.
+        assert page.locator(".play-start input[data-play-pref='radar']").count() == 1
+        assert page.locator(".play-start input[data-play-pref='bgStrips']").count() == 1
+        assert page.locator(".play-start input[data-play-pref='alarms']").count() == 1
+        assert page.locator(".play-start input[data-play-pref='pins']").count() == 1
+
+        # Start practice, enable Radar + BG Strips, and play forward into Turn 2 via engine steps.
+        page.click("[data-start='practice']")
+        page.wait_for_selector(".tiles .tile")
+        page.evaluate("""() => {
+            const app = window.__play;
+            const s = app.session;
+            let x = 123;
+            const rand = (n) => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return (x >>> 8) % n; };
+            for (let i = 0; i < 450 && !app.engine.isTerminal(); i++) {
+                const d = app.engine.display();
+                if (d.turn >= 2 && d.current_phase_name === 'ACTION_ROUND') break;
+                const legal = [];
+                app.engine.mask(false).forEach((v, idx) => { if (v) legal.push(idx); });
+                if (!legal.length) break;
+                s.applyFlat(legal[rand(legal.length)], false, 0, { source: 'human', analysis: false });
+            }
+            app.update(false);
+        }""")
+        page.click("[data-open-settings]")
+        page.click(".settings-sheet [data-prefs-all='1']")
+        page.click(".settings-sheet [data-close-sheet]")
+        page.wait_for_selector(".radar-card")
+        page.wait_for_selector(".rstrips")
+
+        # Open History, expand an entry, and jump directly to that play via "View board here".
+        page.click("button.play-tab[data-tab='history']")
+        page.wait_for_selector(".btn-scrub-open")
+        page.locator(".entry .entry-when").nth(1).click()
+        page.wait_for_selector(".btn-view-here")
+        page.click(".btn-view-here")
+
+        # Replay scrubber replaces decision bar and supports turn/play/perspective navigation.
+        page.wait_for_selector("#play-replay-bar:not(.hidden)")
+        assert page.locator("#play-decision.idle").count() == 1
+        step_before = int(page.locator("[data-replay-slider]").input_value())
+        page.click("[data-replay-nav='t-']")
+        step_prev = int(page.locator("[data-replay-slider]").input_value())
+        assert step_prev < step_before
+        page.click("[data-replay-side='USSR']")
+        assert "USSR" in page.locator("#play-status").inner_text()
+        assert page.locator(".radar-svg .rnode").count() == 84
+
+        # Return cleanly to live game.
+        page.click("[data-replay-exit]")
+        assert page.locator("#play-replay-bar.hidden").count() == 1
+
+        # Export replay JSON and load it as an external .tslog.json replay.
+        replay_json = page.evaluate("() => JSON.stringify(window.__play.session.replay())")
+        err = page.evaluate("(txt) => window.__play.loadReplayData(JSON.parse(txt), 'test_game.tslog.json')", replay_json)
+        assert err is None, err
+        page.wait_for_selector("#play-replay-bar:not(.hidden)")
+        assert "test_game.tslog.json" in page.locator("#play-status").inner_text()
+        assert page.locator("[data-replay-turn-select] option").count() >= 2
+        assert page.locator(".radar-svg .rnode").count() == 84
+        # Exit external replay returns to Start screen.
+        page.click("[data-replay-exit]")
+        page.wait_for_selector("[data-replay-open-file]")
+    finally:
+        ctx.close()
+
+
+
 
 
 
