@@ -1411,4 +1411,43 @@ def test_cuban_missile_crisis_prompts_coup_warnings_and_online_confirm(play_phon
     assert "USSR: 3 → 1" in cuba_pay and "LOSES CONTROL" in cuba_pay.upper(), cuba_pay
 
 
+def test_unseen_scoring_card_pops_against_discarded_in_overview(play_phone: Any) -> None:
+    """In the play.html region overview, 'unseen' scoring cards visually pop (bold emerald badge)
+    while 'discarded' stays muted dim text."""
+    asia_scoring, europe_scoring, mideast_scoring = 1, 2, 3
+    s = _us_action_round(7)
+    s.set_card_location(asia_scoring, ts.CardLocation.DRAW_DECK)        # unseen
+    s.set_card_location(europe_scoring, ts.CardLocation.DISCARD_PILE)   # discarded
+    s.set_card_location(mideast_scoring, ts.hand_of(ts.Player.US))      # in your hand
+    _load(play_phone, s)
+
+    def style_of(region: str, cls: str) -> Dict[str, Any]:
+        loc = play_phone.locator(f".tile[data-region='{region}'] .tile-line:not(.tile-sea) .where.{cls}")
+        assert loc.count() == 1, (region, cls)
+        return loc.evaluate("""el => {
+            const cs = getComputedStyle(el);
+            return {
+                text: el.textContent,
+                color: cs.color,
+                weight: Number(cs.fontWeight),
+                bg: cs.backgroundColor,
+                borderWidth: parseFloat(cs.borderTopWidth),
+            };
+        }""")
+
+    unseen = style_of("Asia", "where-unseen")
+    discard = style_of("Europe", "where-discard")
+    in_hand = style_of("Middle East", "where-hand")
+
+    assert unseen["text"] == "unseen", unseen
+    assert discard["text"] == "discarded", discard
+    assert in_hand["text"] == "in your hand", in_hand
+    assert unseen["color"] != discard["color"], (unseen, discard)
+    assert unseen["color"] != in_hand["color"], (unseen, in_hand)
+    assert unseen["weight"] >= 700 and unseen["weight"] > discard["weight"], (unseen, discard)
+    assert unseen["bg"] != "rgba(0, 0, 0, 0)" and unseen["borderWidth"] >= 1, unseen
+    assert discard["bg"] == "rgba(0, 0, 0, 0)", discard
+
+
+
 
