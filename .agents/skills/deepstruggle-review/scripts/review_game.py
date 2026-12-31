@@ -670,8 +670,8 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .theme-btn{padding:3px 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:600;color:var(--ink);background:var(--pill-bg);border:1px solid var(--line);cursor:pointer;white-space:nowrap;flex-shrink:0}
 .theme-btn:hover{background:var(--pill-hover);border-color:var(--line-hi)}
 h1{font-size:22px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px;padding-top:12px;border-top:2px solid var(--sep)}
-.mute{color:var(--mute)}table{border-collapse:collapse;width:100%;margin:6px 0}th,td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-weight:600;color:var(--mute);font-size:12px}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.mute{color:var(--mute)}.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:6px 0}table{border-collapse:collapse;width:100%;margin:6px 0}.tbl-wrap table{margin:0}th,td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:12px;vertical-align:bottom;line-height:1.25;white-space:normal}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.n{white-space:nowrap}th.n,td.n.wrap{white-space:normal}.nw{white-space:nowrap}
 .r{color:var(--ussr);font-weight:600}.u{color:var(--us);font-weight:600}
 .ar{border:1px solid var(--line);border-radius:6px;margin:10px 0;padding:8px 12px;background:var(--card)}.ar.big{border-left:4px solid var(--warn-accent)}.ar.opp{background:var(--soft);padding:6px 12px;font-size:13px}
 .head{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline}.head b{font-size:14px}.pill{font-size:12px;padding:1px 7px;border-radius:9px;background:var(--pill-bg);color:var(--ink)}.pill.warn{background:var(--warn-bg);color:var(--warn-ink)}.pill.ok{background:var(--ok-bg);color:var(--ok-ink)}
@@ -681,7 +681,7 @@ tr.you td{background:var(--row-hi)}tr.best td:first-child{font-weight:600}tr.rea
 .pos{color:var(--ok);font-weight:600}.neg{color:var(--ussr);font-weight:600}
 .luck-sub{display:block;font-size:10.5px;color:var(--mute);font-weight:400;line-height:1.25}
 th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);text-decoration:underline}
-@media (max-width:640px){body{padding:12px;font-size:13.5px}h1{font-size:19px}h2{font-size:16px}table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}th,td{padding:3px 6px}}
+@media (max-width:640px){body{padding:10px 8px;font-size:13.5px}h1{font-size:19px}h2{font-size:16px}.tbl-wrap table{font-size:12.5px}.tbl-wrap th{font-size:10.5px;padding:3px 4px}.tbl-wrap td{padding:3px 4px}}
 @media print{
   :root{
     color-scheme:light;
@@ -692,7 +692,7 @@ th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);te
     --us:#1f5fbf;--us-ink:#174a96;--us-bg:#ffffff;--us-bd:#b4c9ea;
     --score-ink:#6d5310;--score-bg:#fff4d6;--score-bd:#d8b45a;--star:inherit;
     --warn-ink:#7a4b00;--warn-bg:#ffe9c7;--warn-accent:#c77700;
-    --ok-ink:#1d5c26;--ok-bg:#e4f4e6;
+    --ok:#1a6334;--ok-ink:#1d5c26;--ok-bg:#e4f4e6;
   }
   .theme-btn{display:none}
 }
@@ -728,8 +728,8 @@ def board_html(view: Dict[str, Any], side: str) -> str:
         rows.append(f'<tr><td>{r["region"]}</td><td>{r["ussr"]} / {r["us"]}</td><td class="n">{r["vp"]:+d}</td>'
                     f'<td class="n"><span class="r">{r["ussr_bg"]}</span> – <span class="u">{r["us_bg"]}</span></td>'
                     f'<td class="n"><span class="r">{r["ussr_c"]}</span> – <span class="u">{r["us_c"]}</span></td><td class="small">{", ".join(inf) or "—"}</td></tr>')
-    return head + ('<table><tr><th>Region</th><th>USSR / US</th><th class="n">VP if scored</th><th class="n">BG ctrl</th><th class="n">Ctrl</th>'
-                   '<th>Influence (<span class="r">USSR</span>/<span class="u">US</span>, <b>bold</b> = battleground)</th></tr>' + "".join(rows) + "</table>")
+    return head + ('<div class="tbl-wrap"><table><tr><th>Region</th><th>USSR / US</th><th class="n">VP if scored</th><th class="n">BG ctrl</th><th class="n">Ctrl</th>'
+                   '<th>Influence (<span class="r">USSR</span>/<span class="u">US</span>, <b>bold</b> = battleground)</th></tr>' + "".join(rows) + "</table></div>")
 
 
 def _fmt_prior(r: Dict[str, Any]) -> str:
@@ -757,9 +757,9 @@ def options_html(e: Dict[str, Any]) -> str:
         prior_td = f'<td class="n">{_fmt_prior(r)}</td>' if has_prior else ""
         rows.append(f'<tr class="{cls}"><td>{name}{tag}</td>{prior_td}<td class="n">{r["win"]:.1f}%</td><td class="n">{diff}</td><td class="n">{sdiff}</td></tr>')
     prior_th = '<th class="n" title="Network policy probability and rank on the first move before rollouts">Prior</th>' if has_prior else ""
-    return (f'<table><tr><th>Line (the model\'s candidates, each finished its way, and yours)</th>{prior_th}<th class="n">Win chance</th>'
+    return (f'<div class="tbl-wrap"><table><tr><th>Line (the model\'s candidates, each finished its way, and yours)</th>{prior_th}<th class="n">Win chance</th>'
             '<th class="n">vs model</th><th class="n" title="Log-odds difference scaled by 25 so it matches percentage points near 50%">50%-eq</th></tr>'
-            + "".join(rows) + "</table>")
+            + "".join(rows) + "</table></div>")
 
 
 def dice_html(o: Dict[str, Any], chunk: Dict[str, Any]) -> str:
@@ -792,7 +792,7 @@ def dice_html(o: Dict[str, Any], chunk: Dict[str, Any]) -> str:
             rows.append(f'<tr{cls}><td class="n">{g["n"]}/36</td><td>{html.escape(eff)}{" ← rolled" if hit else ""}</td><td class="n">{g["win"]:.1f}%</td></tr>')
         head = '<tr><th class="n">Chance</th><th>Result</th><th class="n">Win chance</th></tr>'
     return (f'<div class="small"><b>{title}</b> <span class="mute">(average over rolls {o["mean"]:.1f}%)</span></div>'
-            f'<table style="max-width:460px">{head}{"".join(rows)}</table>')
+            f'<div class="tbl-wrap"><table style="max-width:460px">{head}{"".join(rows)}</table></div>')
 
 
 def games_html(g: Dict[str, Any], side: str) -> str:
@@ -818,9 +818,9 @@ def games_html(g: Dict[str, Any], side: str) -> str:
     f = s.get("forced")
     if f:
         pr = s["pairs"]
-        out.append("<table style='max-width:640px'><tr><th>Your side's setup, then the reviewer plays on</th><th class='n'>Wins</th><th class='n'>Average VP lead</th></tr>"
+        out.append("<div class='tbl-wrap'><table style='max-width:640px'><tr><th>Your side's setup, then the reviewer plays on</th><th class='n'>Wins</th><th class='n'>Average VP lead</th></tr>"
                    f"<tr><td>The reviewer's: {html.escape(s['model_setups'][0][0])}</td><td class='n'>{own['won']} of {own['n']}</td><td class='n'>{own['vp']:+.1f}</td></tr>"
-                   f"<tr class='you'><td>Yours: {html.escape(s['your_setup'])}</td><td class='n'>{f['won']} of {f['n']}</td><td class='n'>{f['vp']:+.1f}</td></tr></table>"
+                   f"<tr class='you'><td>Yours: {html.escape(s['your_setup'])}</td><td class='n'>{f['won']} of {f['n']}</td><td class='n'>{f['vp']:+.1f}</td></tr></table></div>"
                    f"<p class='small mute'>Game k of one set shares its searchers' seeds with game k of the other. Both won {pr['both_won']}, both lost {pr['both_lost']}; "
                    f"only the reviewer's setup won {pr['only_model']}, only yours {pr['only_yours']}. "
                    + (f"With no real difference, a split at least this uneven happens about {pr['p'] * 100:.0f}% of the time.</p>"
@@ -1057,13 +1057,13 @@ def luck_html(
         rows.append(_sum_row("Combined luck (cards + dice)", _comb_tot(s), _comb_tot(os_), tr_cls="you", bold=True))
 
         out.append(
-            "<table style='max-width:780px'>"
+            "<div class='tbl-wrap'><table style='max-width:780px'>"
             f"<tr><th>Component</th>"
             f"<th class='n'>Your view (<span class='{side_cls}'>{side}</span>)</th>"
             f"<th class='n'><span class='{opp_cls}'>{opp_side}</span> view</th>"
             f"<th class='n' title='(Your view − {opp_side} view) / 2'>Net (avg)</th></tr>"
             + "".join(rows)
-            + "</table>"
+            + "</table></div>"
         )
     else:
         rows = [
@@ -1102,9 +1102,9 @@ def luck_html(
             f"<tr class='you'><td><b>Combined luck (cards + dice)</b></td><td class='n'><b>{_fmt_signed(_comb_tot(s))}</b></td></tr>"
         )
         out.append(
-            "<table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
+            "<div class='tbl-wrap'><table style='max-width:600px'><tr><th>Component</th><th class='n'>Raw win-% pts</th></tr>"
             + "".join(rows)
-            + "</table>"
+            + "</table></div>"
         )
 
     # 2. Turn-by-turn breakdown
@@ -1164,7 +1164,7 @@ def luck_html(
             )
             t_rows.append(f"<tr>{cells}</tr>")
         out.append(
-            f"<table>{t_head}{''.join(t_rows)}</table>"
+            f"<div class='tbl-wrap'><table>{t_head}{''.join(t_rows)}</table></div>"
             f"<div class='xs mute' style='margin-top:-2px;margin-bottom:8px'>"
             f"Component cells show <b>Net (avg)</b> on top and <code>{side} / {opp_side}</code> views underneath (hover for details).</div>"
         )
@@ -1193,7 +1193,7 @@ def luck_html(
             tot = float(row.get("total_with_reveal", row["total_own"]))
             cells += f"<td class='n'>{_fmt_signed(row['dice'])}</td><td class='n'><b>{_fmt_signed(tot)}</b></td>"
             t_rows.append(f"<tr>{cells}</tr>")
-        out.append(f"<table style='max-width:720px'>{t_head}{''.join(t_rows)}</table>")
+        out.append(f"<div class='tbl-wrap'><table style='max-width:720px'>{t_head}{''.join(t_rows)}</table></div>")
 
     # 3. Biggest individual swings
     swings: List[Dict[str, Any]] = []
@@ -1326,8 +1326,8 @@ def luck_html(
         if swings:
             s_rows = []
             for sw in swings[:20]:
-                win_s = f"{sw['before']:.1f}% → {sw['after']:.1f}%" if sw["before"] is not None else "—"
-                win_cls = "n" if sw["before"] is not None else "n mute"
+                win_s = f"<span class='nw'>{sw['before']:.1f}%</span> <span class='nw'>→ {sw['after']:.1f}%</span>" if sw["before"] is not None else "—"
+                win_cls = "n wrap" if sw["before"] is not None else "n mute"
                 s_rows.append(
                     f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
                     f"<td>{html.escape(sw['desc'])}</td>"
@@ -1338,12 +1338,12 @@ def luck_html(
                 )
             out.append(
                 "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
-                f"<table><tr><th>When</th><th>Event</th><th class='n'>Your win %</th>"
+                f"<div class='tbl-wrap'><table><tr><th>When</th><th>Event</th><th class='n'>Your win %</th>"
                 f"<th class='n'>Your view (<span class='{side_cls}'>{side}</span>)</th>"
                 f"<th class='n'><span class='{opp_cls}'>{opp_side}</span> view</th>"
                 f"<th class='n' title='(Your view − {opp_side} view) / 2'>Net (avg)</th></tr>"
                 + "".join(s_rows)
-                + "</table>"
+                + "</table></div>"
             )
     else:
         for d in luck["deals"]:
@@ -1416,14 +1416,14 @@ def luck_html(
                 s_rows.append(
                     f"<tr><td><a href='{sw['href']}'>{html.escape(sw['when'])}</a></td>"
                     f"<td>{html.escape(sw['desc'])}</td>"
-                    f"<td class='n'>{sw['before']:.1f}% → {sw['after']:.1f}%</td>"
+                    f"<td class='n wrap'><span class='nw'>{sw['before']:.1f}%</span> <span class='nw'>→ {sw['after']:.1f}%</span></td>"
                     f"<td class='n'><b>{_fmt_signed(sw['luck'])}</b></td></tr>"
                 )
             out.append(
                 "<div class='small' style='margin-top:8px'><b>Biggest individual luck swings</b></div>"
-                "<table><tr><th>When</th><th>Event</th><th class='n'>Win %</th><th class='n'>Luck</th></tr>"
+                "<div class='tbl-wrap'><table><tr><th>When</th><th>Event</th><th class='n'>Win %</th><th class='n'>Luck</th></tr>"
                 + "".join(s_rows)
-                + "</table>"
+                + "</table></div>"
             )
     return "".join(out)
 
@@ -1473,7 +1473,7 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
                  key=lambda c: (-scaled_gap(c["eval"]), -c["eval"]["gap"]))
     if big:
         out.append(f"<h2 style='border:0;margin-top:12px'>Where the model disagreed ({BIG_GAP:g}+ raw or {BIG_SCALED:g}+ scaled)</h2>"
-                   "<table id='disagreements'><thead><tr><th>When</th><th>You</th><th>Model plays</th><th class='n'>Win %</th>"
+                   "<div class='tbl-wrap'><table id='disagreements'><thead><tr><th>When</th><th>You</th><th>Model plays</th><th class='n'>Win %</th>"
                    "<th class='n sort-th' data-sort='raw' title='Sort by raw win-percentage gap'>Raw gap</th>"
                    "<th class='n sort-th active' data-sort='scaled' title='Sort by 50%-equivalent log-odds gap'>Scaled (50%-eq) ▾</th></tr></thead><tbody>")
         for c in big:
@@ -1484,9 +1484,9 @@ def render(data: Dict[str, Any], meta: Dict[str, Any], cards: Dict[int, Any], re
             out.append(f"<tr data-raw='{e['gap']:.6f}' data-scaled='{sc:.6f}'>"
                        f"<td><a href='#s{c['step']}'>T{c['turn']} {ar_name(c)}</a></td><td>{html.escape(label(you['card'], you['text']))}</td>"
                        f"<td>{html.escape(label(best['card'], best['text']))}</td>"
-                       f"<td class='n'>{e['you_win']:.1f}% → {e['best_win']:.1f}%</td>"
+                       f"<td class='n wrap'><span class='nw'>{e['you_win']:.1f}%</span> <span class='nw'>→ {e['best_win']:.1f}%</span></td>"
                        f"<td class='n'>{e['gap']:.1f}</td><td class='n'>{sc:.1f}</td></tr>")
-        out.append("</tbody></table>"
+        out.append("</tbody></table></div>"
                    "<script>(function(){const t=document.getElementById('disagreements');if(!t)return;"
                    "const hs=t.querySelectorAll('th.sort-th'),tb=t.tBodies[0];"
                    "hs.forEach(h=>h.addEventListener('click',()=>{const k=h.dataset.sort;"

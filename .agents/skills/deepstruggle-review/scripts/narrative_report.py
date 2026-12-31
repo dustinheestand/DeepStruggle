@@ -2359,14 +2359,20 @@ h3{font-size:15px;margin:14px 0 6px}
 .theme-btn{margin-left:auto;padding:3px 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:600;color:var(--ink);background:var(--pill-bg);border:1px solid var(--line);cursor:pointer;white-space:nowrap}
 .theme-btn:hover{background:var(--pill-hover);border-color:var(--line-hi)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 15px;margin:12px 0;box-shadow:var(--shadow)}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:6px 0}
 table{border-collapse:collapse;width:100%;margin:6px 0}
+.tbl-wrap table{margin:0}
 th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-weight:600;color:var(--mute);font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;background:var(--soft)}
-td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+th{font-weight:600;color:var(--mute);font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;background:var(--soft);vertical-align:bottom;line-height:1.25;white-space:normal}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+td.n{white-space:nowrap}
+th.n,td.n.wrap{white-space:normal}
+.nw{white-space:nowrap}
 tr.you td{background:var(--row-hi)}tr.best td:first-child{font-weight:600}tr.real td{background:var(--row-hi);font-weight:600}
 th.sort-th{cursor:pointer;user-select:none}th.sort-th.active{color:var(--ink);text-decoration:underline}
 
 .pill{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--pill-bg);color:var(--ink);white-space:nowrap}
+.play .pill{white-space:normal;border-radius:10px}
 .pill.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-bd)}
 a.pill.warn:hover{background:var(--warn-bg-hi);text-decoration:none}
 .pill.ok{background:var(--ok-bg);color:var(--ok-ink);border:1px solid var(--ok-bd)}
@@ -2479,7 +2485,15 @@ summary:hover{color:var(--ink)}
   body{padding:12px 12px 48px}
   .nav{margin:0 -12px 12px;padding:8px 12px}
   .split,.fork-vs{grid-template-columns:1fr}
-  table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  th,td{padding:4px 5px}
+}
+@media (max-width:640px){
+  body{padding:10px 8px 48px}
+  .nav{margin:0 -8px 12px;padding:8px 8px}
+  .card{padding:10px 10px}
+  .tbl-wrap table{font-size:12.5px}
+  .tbl-wrap th{font-size:10.5px;padding:4px 4px}
+  .tbl-wrap td{padding:4px 4px}
 }
 @media print{
   :root{
@@ -3152,11 +3166,11 @@ def _render_full_board_table(view: Dict[str, Any], countries: Dict[str, Any]) ->
             f'<td class="small">{", ".join(inf_bits) or "—"}</td></tr>'
         )
     return (
-        '<table><tr><th>Region</th><th class="n"><span class="u">US</span>/<span class="r">USSR</span> (bg-total)</th>'
+        '<div class="tbl-wrap"><table><tr><th>Region</th><th class="n"><span class="u">US</span>/<span class="r">USSR</span> (bg-total)</th>'
         '<th>Standing (<span class="u">US</span>/<span class="r">USSR</span>)</th><th class="n">Score</th>'
         '<th>Influence (<span class="u">US</span>/<span class="r">USSR</span>, <b>bold</b> = BG)</th></tr>'
         + "".join(rows)
-        + "</table>"
+        + "</table></div>"
     )
 
 
@@ -3397,7 +3411,7 @@ def _render_outcome_comparison(
             )
         rows.append(f"<tr><td><b>{html.escape(r)}</b></td>" + "".join(rcells) + "</tr>")
 
-    return f'<div class="eot-card"><h3>{html.escape(title)}</h3><table>{th}{"".join(rows)}</table></div>'
+    return f'<div class="eot-card"><h3>{html.escape(title)}</h3><div class="tbl-wrap"><table>{th}{"".join(rows)}</table></div></div>'
 
 
 def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries: Dict[str, Any]) -> str:
@@ -3505,7 +3519,7 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         )
         eot_diff = float(l1["eot_win"]) - float(act["eot_win"])
         eot_cls = "pos" if eot_diff >= 2.0 else ("neg" if eot_diff <= -2.0 else "mute")
-        eot_s = f"{_fmt_pct(act['eot_win'])} <span class='{eot_cls}'>(model {_fmt_pct(l1['eot_win'])})</span>"
+        eot_s = f"<span class='nw'>{_fmt_pct(act['eot_win'])}</span> <span class='nw {eot_cls}'>(model {_fmt_pct(l1['eot_win'])})</span>"
         sc_summary = ", ".join(
             f"{sc['region']} ({sc['vp_delta']:+d})" for sc in act["scorings_played"]
         )
@@ -3515,8 +3529,8 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
         arc_rows.append(
             f"<tr><td><b><a href='#t{t}'>T{t}</a></b></td>"
             f"<td>{regs_html}</td>"
-            f"<td class='n'>{vp0:+d} → <b>{vp1:+d}</b></td>"
-            f"<td class='n'>{eot_s}</td>"
+            f"<td class='n wrap'><span class='nw'>{vp0:+d}</span> <span class='nw'>→ <b>{vp1:+d}</b></span></td>"
+            f"<td class='n wrap'>{eot_s}</td>"
             f"<td class='n'{luck_tip}><span class='{luck_cls}'>{_fmt_signed(luck_val)}</span></td>"
             f"<td>{big_badge}</td>"
             f"<td class='small mute'>{html.escape(notes)}</td></tr>"
@@ -3528,10 +3542,10 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
     )
     out.append(
         "<div class='card'><h3 style='margin-top:0'>Game arc at a glance</h3>"
-        "<table><tr><th>Turn</th><th>Focus regions</th><th class='n'>VP</th>"
+        "<div class='tbl-wrap'><table><tr><th>Turn</th><th>Focus regions</th><th class='n'>VP</th>"
         f"<th class='n'>End-of-turn Win%</th>{luck_hdr}<th>Disagreements</th><th>Headline &amp; scorings</th></tr>"
         + "".join(arc_rows)
-        + "</table></div>"
+        + "</table></div></div>"
     )
 
     # Map every fork step_id -> fork anchor
@@ -3561,16 +3575,16 @@ def render_narrative_html(doc: Dict[str, Any], cards: Dict[int, Any], countries:
                 f"<td><a href='{href}'><b>T{c['turn']} {review_game.ar_name(c)}</b></a>{line_tag}</td>"
                 f"<td>{html.escape(_clean_un_label(review_game.label(you['card'], you['text']), cards_by_name))}</td>"
                 f"<td>{html.escape(_clean_un_label(review_game.label(best['card'], best['text']), cards_by_name))}</td>"
-                f"<td class='n'>{e['you_win']:.1f}% → {e['best_win']:.1f}%</td>"
+                f"<td class='n wrap'><span class='nw'>{e['you_win']:.1f}%</span> <span class='nw'>→ {e['best_win']:.1f}%</span></td>"
                 f"<td class='n'>{e['gap']:.1f}</td><td class='n'><b>{sc:.1f}</b></td></tr>"
             )
         out.append(
             "<div class='card'><h3 style='margin-top:0'>Strongest disagreements (click to jump to sample line)</h3>"
-            "<table id='disagreements'><thead><tr><th>When</th><th>You played</th><th>Model prefers</th>"
+            "<div class='tbl-wrap'><table id='disagreements'><thead><tr><th>When</th><th>You played</th><th>Model prefers</th>"
             "<th class='n'>Win %</th><th class='n sort-th' data-sort='raw'>Raw gap</th>"
             "<th class='n sort-th active' data-sort='scaled'>50%-eq ▾</th></tr></thead><tbody>"
             + "".join(rows_d)
-            + "</tbody></table></div>"
+            + "</tbody></table></div></div>"
         )
     out.append("</div>")
 
