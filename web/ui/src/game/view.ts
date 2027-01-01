@@ -32,6 +32,17 @@ export type ViewMode = "DEV" | "US" | "USSR";
 /** The location a player's view gives a card in the draw deck or the other side's unseen hand. */
 export const UNSEEN = "UNSEEN";
 
+/** Whether any card left `UNSEEN` in a player's redacted view (a draw, a peek, or the other hand
+ *  revealed). Cards the player already held (`HAND_<me>_*`) are never `UNSEEN`, so playing or
+ *  showing your own card to the opponent does not trigger this. */
+export function revealed(
+  beforeLocations: Record<string, string> | undefined,
+  afterLocations: Record<string, string> | undefined,
+): boolean {
+  const a = beforeLocations || {}, b = afterLocations || {};
+  return Object.entries(a).some(([id, loc]) => loc === UNSEEN && b[id] !== undefined && b[id] !== UNSEEN);
+}
+
 export function viewFromParam(s: string | null): ViewMode {
   const v = (s || "").toUpperCase();
   return v === "US" || v === "USSR" ? v : "DEV";

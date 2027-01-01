@@ -17,10 +17,11 @@ import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, simultaneousHeadlineDecision, startOnlineGame,
   validateSimultaneousHeadline, viewForSimultaneousHeadline,
 } from "../../../web/ui/src/game/online_session";
+import { onlineUndoTarget, stepBlocksOnlineUndo, stepInfoExposure } from "../../../web/ui/src/game/online_undo";
 import { redactState } from "../../../web/ui/src/game/view";
 import {
   NOTIFY_DELAY_MS, NOTIFY_PROBE_MS, REVIEW_PENDING_TTL_MS, RoomData, RoomIndexEntry, applyHeadline, applyMove,
-  applyNote, handleNotifyProbeReply, headlineFor, isPendingNotifyValid, noteFor, notifyBody, onlineOf,
+  applyNote, applyUndo, handleNotifyProbeReply, headlineFor, isPendingNotifyValid, noteFor, notifyBody, onlineOf,
   parseClientMessage, presenceOf, recordReviewUpload, reviewRequestDecision, rewindRoom, roomIndexEntry, roomUpdated,
   schedulePendingNotify, seatOf, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "../../../web/play_worker/src/room";
@@ -82,10 +83,29 @@ class MemoryRelay {
               }
               return;
             }
+            if (msg.t === "undo") {
+              const r = applyUndo(this.data, msg, side);
+              if (r.kind === "refused") {
+                this.deliver(sock, {
+                  t: "error",
+                  why: r.why,
+                  code: "undo_refused",
+                  ...(r.opponentMoved ? { by: otherSeat(side) } : {}),
+                });
+                this.deliver(sock, syncMessage(this.data, side, this.seen()));
+              } else {
+                for (const o of this.sockets) if (o.open) this.deliver(o, syncMessage(this.data, o.side, this.seen(), r.by));
+              }
+              return;
+            }
             if (msg.t === "headline") {
               const r = applyHeadline(this.data, msg, side);
-              if (r.kind === "stale") this.deliver(sock, syncMessage(this.data, side, this.seen()));
-              else if (r.kind === "bad") throw new Error(r.why);
+              if (r.kind === "stale") {
+                if (r.rewoundBy) {
+                  this.deliver(sock, { t: "error", why: `${r.rewoundBy} undid their last turn!`, code: "opponent_undid", by: r.rewoundBy });
+                }
+                this.deliver(sock, syncMessage(this.data, side, this.seen()));
+              } else if (r.kind === "bad") throw new Error(r.why);
               else if (r.kind === "resolved") {
                 for (const o of this.sockets) if (o.open) this.deliver(o, r.message);
               } else {
@@ -102,8 +122,12 @@ class MemoryRelay {
             }
             if (msg.t !== "move") return;
             const r = applyMove(this.data, msg, side);
-            if (r.kind === "stale") this.deliver(sock, syncMessage(this.data, side, this.seen()));
-            else if (r.kind === "bad") throw new Error(r.why);
+            if (r.kind === "stale") {
+              if (r.rewoundBy) {
+                this.deliver(sock, { t: "error", why: `${r.rewoundBy} undid their last turn!`, code: "opponent_undid", by: r.rewoundBy });
+              }
+              this.deliver(sock, syncMessage(this.data, side, this.seen()));
+            } else if (r.kind === "bad") throw new Error(r.why);
             else {
               if (msg.next && msg.next.side !== side) {
                 this.data.notifiedAt = this.data.steps.length;
@@ -124,9 +148,9 @@ class MemoryRelay {
   }
 
   /** POST /rewind, as the Durable Object does it: the list taken back, each page sent it. */
-  rewind(to: number, from: number): string | null {
-    const why = rewindRoom(this.data, to, from);
-    if (!why) for (const o of this.sockets) if (o.open) this.deliver(o, syncMessage(this.data, o.side, this.seen()));
+  rewind(to: number, from: number, by?: Seat): string | null {
+    const why = rewindRoom(this.data, to, from, by);
+    if (!why) for (const o of this.sockets) if (o.open) this.deliver(o, syncMessage(this.data, o.side, this.seen(), by));
     return why;
   }
 
@@ -147,12 +171,18 @@ interface Page {
   starts: number;
   liveEvents: LiveMovesEvent[];
   noteEvents: Array<{ note: SeatNote | null; fromSync: boolean }>;
+  opponentUndidEvents: Array<{ by: Seat; hadLocalWork: boolean }>;
+  rejectedByUndoEvents: Seat[];
+  undoRefusedEvents: Array<{ why: string; by?: Seat }>;
 }
 
 async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Page> {
   const engine = await WasmEngine.load(base);
   const session = new GameSession(engine);
-  const p: Page = { side, engine, session, game: null as unknown as OnlineGame, starts: 0, liveEvents: [], noteEvents: [] };
+  const p: Page = {
+    side, engine, session, game: null as unknown as OnlineGame, starts: 0, liveEvents: [], noteEvents: [],
+    opponentUndidEvents: [], rejectedByUndoEvents: [], undoRefusedEvents: [],
+  };
   p.game = new OnlineGame(relay.connect(secret), {
     steps: () => sessionSteps(session),
     start: (seed) => { p.starts++; startOnlineGame(session, seed); },
@@ -160,6 +190,9 @@ async function page(relay: MemoryRelay, secret: string, side: Seat): Promise<Pag
     changed: () => {},
     liveMoves: (ev) => { p.liveEvents.push(ev); },
     noteChanged: (note, fromSync) => { p.noteEvents.push({ note, fromSync }); },
+    opponentUndid: (by, info) => { p.opponentUndidEvents.push({ by, hadLocalWork: info.hadLocalWork }); },
+    moveRejectedByUndo: (by) => { p.rejectedByUndoEvents.push(by); },
+    undoRefused: (why, by) => { p.undoRefusedEvents.push({ why, by }); },
     next: () => {
       const full = session.state();
       if (isSimultaneousHeadline(full)) {
@@ -807,6 +840,409 @@ const tsAfterMove = liveCheckGame.updated === liveUpdatedTime;
 capturedHandler!.message({ t: "abandoned", by: "USSR", at: "2026-12-15T11:00:00.000Z", forfeit: true });
 const tsAfterResign = liveCheckGame.updated === "2026-12-15T11:00:00.000Z";
 
+// ---- online undo: info-exposure rules, relay applyUndo, and race handling -------------------------
+const undoProbe = await WasmEngine.load(base);
+function makeUndoSession(seed: number): { engine: WasmEngine; session: GameSession } {
+  const session = new GameSession(undoProbe);
+  startOnlineGame(session, seed);
+  return { engine: undoProbe, session };
+}
+
+function loadCustomState(
+  session: GameSession,
+  mutate: (save: Record<string, unknown>) => void,
+): void {
+  startOnlineGame(session, 101);
+  const save = JSON.parse(session.engine.saveJson()) as Record<string, unknown>;
+  mutate(save);
+  session.loadPosition(JSON.stringify(save), "");
+  for (const pl of [1, -1]) session.engine.seat(pl, session.engine.currentRules);
+}
+
+// 1. Live online undo over MemoryRelay: step undo, multi-device same-seat silence, race both ways,
+//    offline race, waiting simultaneous headline undo, and headline race.
+const uRelay = new MemoryRelay(98121, probe.fingerprint);
+const uUs = await page(uRelay, "us-secret", "US");
+const uUs2 = await page(uRelay, "us-secret", "US");
+const uUssr = await page(uRelay, "ussr-secret", "USSR");
+uUs.game.start();
+uUs2.game.start();
+uUssr.game.start();
+uRelay.pump();
+
+// Complete USSR setup (6 steps) and US setup (7 steps) so USSR commits a turn and US can observe.
+const stepOnce = (p: Page) => {
+  const legal: number[] = [];
+  p.engine.mask(false).forEach((v, i) => { if (v) legal.push(i); });
+  const why = p.session.applyFlat(legal[0], false, 0, { source: "human", analysis: false });
+  if (why) throw new Error(why);
+};
+while (decider(uUssr.engine) === "USSR") stepOnce(uUssr);
+uUssr.game.push();
+uRelay.pump();
+// USSR finished setup (6 steps, no info exposed) -> now US's turn; USSR can undo step 6, US cannot!
+const ussrCanUndoAfterSetup =
+  onlineUndoTarget(uUssr.engine, uUssr.session, uUssr.session.state(), "USSR", uUssr.game.headline)?.kind === "step" &&
+  onlineUndoTarget(uUs.engine, uUs.session, uUs.session.state(), "US", uUs.game.headline) === null &&
+  uUssr.game.canRequestUndo();
+
+// USSR undoes its last setup step: US gets opponentUndid, both sync to 5 steps (USSR's turn again).
+const setupLen = uRelay.data.steps.length;
+const undoSentOk = uUssr.game.sendUndo(setupLen, setupLen - 1, false);
+uRelay.pump();
+const liveStepUndoOk = undoSentOk &&
+  uRelay.data.steps.length === setupLen - 1 &&
+  uUs.session.steps.length === setupLen - 1 &&
+  uUssr.session.steps.length === setupLen - 1 &&
+  decider(uUssr.engine) === "USSR" &&
+  uUs.opponentUndidEvents.length === 1 && uUs.opponentUndidEvents[0].by === "USSR" &&
+  uUssr.opponentUndidEvents.length === 0;
+
+// USSR finishes setup again; now simulate TRUE RACE 1: USSR's undo arrives BEFORE US's in-flight move!
+stepOnce(uUssr);
+uUssr.game.push();
+uRelay.pump();
+uUs.opponentUndidEvents.length = 0;
+uUs.rejectedByUndoEvents.length = 0;
+const preRaceLen = uRelay.data.steps.length;
+// Queue USSR undo FIRST, then US moves locally and queues move BEFORE pumping the relay.
+const raceUndoQueued = uUssr.game.sendUndo(preRaceLen, preRaceLen - 1, false);
+stepOnce(uUs);
+uUs.game.push();
+uRelay.pump();
+const raceUndoWinsOk = raceUndoQueued &&
+  uRelay.data.steps.length === preRaceLen - 1 &&
+  uUs.session.steps.length === preRaceLen - 1 &&
+  uUs.rejectedByUndoEvents.includes("USSR") &&
+  uUs.opponentUndidEvents.some(e => e.by === "USSR" && e.hadLocalWork);
+
+// USSR finishes setup again; now simulate TRUE RACE 2: US's move arrives BEFORE USSR's in-flight undo!
+stepOnce(uUssr);
+uUssr.game.push();
+uRelay.pump();
+uUssr.undoRefusedEvents.length = 0;
+const preRace2Len = uRelay.data.steps.length;
+stepOnce(uUs);
+uUs.game.push();
+// USSR has not pumped US's move yet, so USSR still sees preRace2Len and sends undo.
+const race2UndoQueued = uUssr.game.sendUndo(preRace2Len, preRace2Len - 1, false);
+uRelay.pump();
+const raceMoveWinsOk = race2UndoQueued &&
+  uRelay.data.steps.length === preRace2Len + 1 &&
+  uUssr.session.steps.length === preRace2Len + 1 &&
+  !uUssr.game.undoPending &&
+  uUssr.undoRefusedEvents.length === 1 && uUssr.undoRefusedEvents[0].by === "US";
+
+// Multi-device same seat: US device 1 undoes its own setup step -> US device 2 syncs silently!
+uUs2.opponentUndidEvents.length = 0;
+const usStepBefore = uRelay.data.steps.length;
+uUs.game.sendUndo(usStepBefore, usStepBefore - 1, false);
+uRelay.pump();
+const sameSeatSilentOk = uRelay.data.steps.length === usStepBefore - 1 &&
+  uUs2.session.steps.length === usStepBefore - 1 &&
+  uUs2.opponentUndidEvents.length === 0;
+
+// Offline race: US finishes setup -> Turn 1 Headline; USSR disconnects, makes a headline offline while
+// US undoes its last setup step online -> USSR reconnects and is told US undid!
+while (decider(uUs.engine) === "US" && !isSimultaneousHeadline(uUs.session.state())) stepOnce(uUs);
+uUs.game.push();
+uRelay.pump();
+const hlAt = uRelay.data.steps.length;
+const ussrHlDec = simultaneousHeadlineDecision(uUssr.engine, uUssr.session.state(), "USSR")!;
+const ussrHlCard = (ussrHlDec.legal_actions.valid_ids || [])[0];
+const ussrHlStep: WireStep = [uUssr.engine.layout.decision_types.SELECT_CARD, ussrHlCard, 0, 0];
+const usHlDec = simultaneousHeadlineDecision(uUs.engine, uUs.session.state(), "US")!;
+const usHlCard = (usHlDec.legal_actions.valid_ids || [])[0];
+const usHlStep: WireStep = [uUs.engine.layout.decision_types.SELECT_CARD, usHlCard, 0, 0];
+
+uUssr.opponentUndidEvents.length = 0;
+uUssr.game.stop();
+uRelay.pump();
+uUssr.game.sendHeadline(hlAt, ussrHlStep); // queued offline
+uUs.game.sendUndo(hlAt, hlAt - 1, false);
+uRelay.pump();
+uUssr.game.start();
+uRelay.pump();
+const offlineRaceNotifiesOk = uRelay.data.steps.length === hlAt - 1 &&
+  uUssr.session.steps.length === hlAt - 1 &&
+  uUssr.opponentUndidEvents.some(e => e.by === "US" && e.hadLocalWork);
+
+// Re-finish US setup -> test simultaneous headline undo, step-undo refusal when opponent picked
+// headline, and simultaneous headline race!
+stepOnce(uUs);
+uUs.game.push();
+uRelay.pump();
+
+// US commits headline -> US can undo waiting headline; after undo, headline is cleared!
+uUs.game.sendHeadline(hlAt, usHlStep);
+uRelay.pump();
+const hlTarget = onlineUndoTarget(uUs.engine, uUs.session, uUs.session.state(), "US", uUs.game.headline);
+const hlUndoTargetOk = hlTarget?.kind === "headline" && hlTarget.at === hlAt;
+uUs.game.sendUndo(hlAt, hlAt, true);
+uRelay.pump();
+const hlUndoClearedOk = uRelay.data.headline === undefined && uUs.game.headline === null && uUssr.game.headline === null;
+
+// USSR commits headline -> US's last setup step is NO LONGER undoable (both client & relay refuse)!
+uUssr.game.sendHeadline(hlAt, ussrHlStep);
+uRelay.pump();
+const oppHeadlineBlocksStepUndoClient =
+  onlineUndoTarget(uUs.engine, uUs.session, uUs.session.state(), "US", uUs.game.headline) === null;
+const oppHeadlineBlocksStepUndoRelay =
+  applyUndo(structuredClone(uRelay.data), { t: "undo", from: hlAt, to: hlAt - 1, rewinds: uRelay.data.rewinds ?? 0 }, "US").kind === "refused";
+
+// US commits headline -> both headlines resolve -> neither side can undo past the reveal!
+uUs.game.sendHeadline(hlAt, usHlStep);
+uRelay.pump();
+const postHeadlineRevealBlocked =
+  uRelay.data.steps.length === hlAt + 2 &&
+  onlineUndoTarget(uUs.engine, uUs.session, uUs.session.state(), "US", uUs.game.headline) === null &&
+  onlineUndoTarget(uUssr.engine, uUssr.session, uUssr.session.state(), "USSR", uUssr.game.headline) === null;
+
+// 2. Unit tests of `stepInfoExposure` / `stepBlocksOnlineUndo` across Twilight Struggle cards:
+//    - Olympic Games boycott (deterministic, no info exposed) -> UNDOABLE!
+//    - Olympic Games participate (die roll) -> BLOCKED!
+//    - Showing own hand/card to opponent (USSR triggering CIA Created -> US sees USSR hand) -> UNDOABLE!
+//    - Seeing opponent's unseen hand (US triggering CIA Created -> US sees USSR hand) -> BLOCKED!
+//    - Five Year Plan random discard (even when USSR plays it on USSR's own hand!) -> BLOCKED!
+//    - Grain Sales random draw (even when USSR plays it on USSR's own hand!) -> BLOCKED!
+//    - Cambridge Five by USSR when US has hidden cards and 0 scoring cards -> BLOCKED!
+//    - Cambridge Five by US (own hand already known) -> UNDOABLE!
+//    - Simultaneous headline reveal even when opponent's card was ALREADY known in hand -> BLOCKED!
+//    - Space Race Box 4 holder committing headline after seeing opponent's face-up headline -> UNDOABLE!
+//    - Committed terminal game (e.g. DEFCON 1 suicide) -> BLOCKED!
+const { session: usess } = makeUndoSession(101);
+const L = undoProbe.layout;
+const PHASE_HEADLINE = 1;
+const PHASE_ACTION_ROUND = 2;
+const LOC_HAND_US_UNKNOWN = 2;
+const LOC_HAND_US_KNOWN = 3;
+const LOC_HAND_USSR_UNKNOWN = 4;
+const LOC_DISCARD_PILE = 6;
+
+// 2a. Olympic Games (#20): US Boycott (Branch 1) -> undoable; US Participate (Branch 0) -> blocked (die roll).
+loadCustomState(usess, (save) => {
+  save.turn = 3;
+  save.current_phase = PHASE_HEADLINE;
+  save.headline_stage = 2;
+  save.defcon = 4;
+  (save.ctx_stack as Record<string, unknown>[])[0] = {
+    ...(save.ctx_stack as Record<string, unknown>[])[0],
+    decision_player: 1, // US
+    decision_type: L.decision_types.CHOOSE_BRANCH,
+    resolving_card: L.card_ids.OLYMPIC_GAMES,
+    pending_op_card: L.card_ids.OLYMPIC_GAMES,
+    remaining_steps: 1,
+    allow_early_stop: 0,
+  };
+});
+const olympBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.CHOOSE_BRANCH, primary_id: 1, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("olympic boycott refused");
+}
+const olympBoycottUndoable = !stepBlocksOnlineUndo(undoProbe, olympBefore, usess.state(), usess.steps[0], usess.logs, "US") &&
+  onlineUndoTarget(undoProbe, usess, usess.state(), "US", null)?.kind === "step";
+usess.undo(false);
+if (usess.apply({ decision_type: L.decision_types.CHOOSE_BRANCH, primary_id: 0, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("olympic participate refused");
+}
+const olympParticipateBlocked = stepBlocksOnlineUndo(undoProbe, olympBefore, usess.state(), usess.steps[0], usess.logs, "US");
+
+// 2b. CIA Created (#26): USSR plays it for Event-first (shows USSR's own hand to US) -> UNDOABLE by USSR!
+//     US plays it for Event (reveals USSR's unseen hand to US) -> BLOCKED for US!
+const CIA_ID = 26;
+const CONTAINMENT_ID = 25;
+const setupCardMode = (playerVal: 1 | -1, cardIdNum: number, extra?: (save: Record<string, unknown>) => void) => {
+  loadCustomState(usess, (save) => {
+    save.turn = 1;
+    save.action_round = 2;
+    save.current_phase = PHASE_ACTION_ROUND;
+    save.phasing_player = playerVal;
+    save.defcon = 4;
+    const locs = save.card_locations as number[];
+    locs[cardIdNum] = playerVal === 1 ? LOC_HAND_US_UNKNOWN : LOC_HAND_USSR_UNKNOWN;
+    locs[CONTAINMENT_ID] = playerVal === 1 ? LOC_HAND_USSR_UNKNOWN : LOC_HAND_US_UNKNOWN;
+    (save.ctx_stack as Record<string, unknown>[])[0] = {
+      ...(save.ctx_stack as Record<string, unknown>[])[0],
+      decision_player: playerVal,
+      decision_type: L.decision_types.SELECT_PLAY_MODE,
+      pending_op_card: cardIdNum,
+      resolving_card: 0,
+      remaining_steps: 1,
+      allow_early_stop: 0,
+    };
+    extra?.(save);
+  });
+};
+
+setupCardMode(-1, CIA_ID);
+const ciaUssrBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR CIA event refused");
+}
+const ownRevealToOppUndoable = !stepBlocksOnlineUndo(undoProbe, ciaUssrBefore, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+setupCardMode(1, CIA_ID);
+const ciaUsBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("US CIA event refused");
+}
+const oppHandRevealBlocked = stepBlocksOnlineUndo(undoProbe, ciaUsBefore, usess.state(), usess.steps[0], usess.logs, "US");
+// Spending CIA's 1 Op AFTER seeing USSR's hand IS undoable right back to after CIA, never past CIA!
+if (usess.apply({ decision_type: L.decision_types.SELECT_OP_MODE, primary_id: L.op_modes.INFLUENCE, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("US CIA op mode refused");
+}
+const postRevealStepUndoable = onlineUndoTarget(undoProbe, usess, usess.state(), "US", null)?.from === 2;
+
+// 2c. Five Year Plan (#5): USSR triggers Event-first (randomly discards from USSR's OWN hand) -> BLOCKED!
+setupCardMode(-1, L.card_ids.FIVE_YEAR_PLAN, (save) => {
+  const locs = save.card_locations as number[];
+  locs[24] = LOC_HAND_USSR_UNKNOWN; // Indo-Pakistani War in USSR hand
+  locs[15] = LOC_HAND_USSR_UNKNOWN; // Nasser in USSR hand
+});
+const fypBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR FYP event refused");
+}
+const fypOwnRandomDiscardBlocked = stepInfoExposure(undoProbe, fypBefore, usess.state(), usess.steps[0], usess.logs, "USSR").randomDiscard &&
+  stepBlocksOnlineUndo(undoProbe, fypBefore, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+// 2d. Grain Sales (#67): USSR triggers Event-first (randomly draws from USSR's OWN hand) -> BLOCKED!
+setupCardMode(-1, L.card_ids.GRAIN_SALES_TO_SOVIETS, (save) => {
+  const locs = save.card_locations as number[];
+  locs[15] = LOC_HAND_USSR_UNKNOWN;
+  locs[24] = LOC_HAND_USSR_UNKNOWN;
+});
+const gsBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR Grain Sales event refused");
+}
+const grainSalesOwnRandomDrawBlocked = stepInfoExposure(undoProbe, gsBefore, usess.state(), usess.steps[0], usess.logs, "USSR").randomDraw &&
+  stepBlocksOnlineUndo(undoProbe, gsBefore, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+// 2e. Cambridge Five (#104): USSR triggers when US has hidden non-scoring cards (0 scoring cards) -> BLOCKED!
+//     US triggers Cambridge Five (own hand) -> UNDOABLE!
+const CAMBRIDGE_FIVE = 104;
+setupCardMode(-1, CAMBRIDGE_FIVE, (save) => {
+  const locs = save.card_locations as number[];
+  // Ensure US holds only non-scoring unseen cards (no scoring cards in US hand).
+  for (let cid = 1; cid <= 110; cid++) {
+    if (locs[cid] === LOC_HAND_US_UNKNOWN || locs[cid] === LOC_HAND_US_KNOWN) locs[cid] = LOC_DISCARD_PILE;
+  }
+  locs[CONTAINMENT_ID] = LOC_HAND_US_UNKNOWN;
+});
+const c5UssrBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR Cambridge Five event refused");
+}
+const cambridgeZeroScoringBlocked = stepInfoExposure(undoProbe, c5UssrBefore, usess.state(), usess.steps[0], usess.logs, "USSR").handInspection &&
+  stepBlocksOnlineUndo(undoProbe, c5UssrBefore, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+setupCardMode(1, CAMBRIDGE_FIVE, (save) => {
+  const locs = save.card_locations as number[];
+  for (let cid = 1; cid <= 110; cid++) {
+    if (locs[cid] === LOC_HAND_US_UNKNOWN || locs[cid] === LOC_HAND_US_KNOWN) locs[cid] = LOC_DISCARD_PILE;
+  }
+  locs[CAMBRIDGE_FIVE] = LOC_HAND_US_UNKNOWN;
+  locs[CONTAINMENT_ID] = LOC_HAND_US_UNKNOWN;
+});
+const c5UsBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_PLAY_MODE, primary_id: L.resolutions.EVENT, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("US Cambridge Five event refused");
+}
+const cambridgeByUsUndoable = !stepBlocksOnlineUndo(undoProbe, c5UsBefore, usess.state(), usess.steps[0], usess.logs, "US");
+
+// 2f. Simultaneous headline reveal when opponent's card was ALREADY HAND_US_KNOWN -> STILL BLOCKED!
+//     Vs Space Race Box 4 holder committing headline after seeing face-up headline -> UNDOABLE!
+const MARSHALL_ID = 23;
+const NATO_ID = 21;
+loadCustomState(usess, (save) => {
+  save.turn = 2;
+  save.current_phase = PHASE_HEADLINE;
+  save.headline_stage = 0;
+  save.headline_us_card = MARSHALL_ID;
+  save.headline_ussr_card = 0;
+  save.us_space_track = 0;
+  save.ussr_space_track = 0;
+  const locs = save.card_locations as number[];
+  locs[MARSHALL_ID] = LOC_HAND_US_KNOWN; // already known to USSR!
+  locs[CONTAINMENT_ID] = LOC_HAND_USSR_UNKNOWN;
+  (save.ctx_stack as Record<string, unknown>[])[0] = {
+    ...(save.ctx_stack as Record<string, unknown>[])[0],
+    decision_player: -1, // USSR
+    decision_type: L.decision_types.SELECT_CARD,
+    resolving_card: 0,
+    remaining_steps: 1,
+  };
+});
+const hlKnownBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_CARD, primary_id: CONTAINMENT_ID, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR headline commit refused");
+}
+const knownOppHeadlineStillBlocked = stepInfoExposure(undoProbe, hlKnownBefore, usess.state(), usess.steps[0], usess.logs, "USSR").headlineReveal &&
+  stepBlocksOnlineUndo(undoProbe, hlKnownBefore, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+// Same position, but USSR holds Space Race Box 4 (Man in Earth Orbit): US's headline was ALREADY face up!
+loadCustomState(usess, (save) => {
+  save.turn = 2;
+  save.current_phase = PHASE_HEADLINE;
+  save.headline_stage = 0;
+  save.headline_us_card = MARSHALL_ID;
+  save.headline_ussr_card = 0;
+  save.us_space_track = 0;
+  save.ussr_space_track = 4;
+  const locs = save.card_locations as number[];
+  locs[MARSHALL_ID] = LOC_HAND_US_KNOWN;
+  locs[NATO_ID] = LOC_HAND_USSR_UNKNOWN; // USSR headlines NATO (deterministic!)
+  (save.ctx_stack as Record<string, unknown>[])[0] = {
+    ...(save.ctx_stack as Record<string, unknown>[])[0],
+    decision_player: -1,
+    decision_type: L.decision_types.SELECT_CARD,
+    resolving_card: 0,
+    remaining_steps: 1,
+  };
+});
+const hlBox4Before = usess.state();
+if (usess.apply({ decision_type: L.decision_types.SELECT_CARD, primary_id: NATO_ID, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("USSR box4 headline commit refused");
+}
+const box4SecondHeadlineUndoable = !stepBlocksOnlineUndo(undoProbe, hlBox4Before, usess.state(), usess.steps[0], usess.logs, "USSR");
+
+// 2g. Committed terminal game (DEFCON 2 Olympic Boycott -> DEFCON 1 loss) -> BLOCKED!
+loadCustomState(usess, (save) => {
+  save.turn = 3;
+  save.current_phase = PHASE_HEADLINE;
+  save.headline_stage = 2;
+  save.defcon = 2;
+  (save.ctx_stack as Record<string, unknown>[])[0] = {
+    ...(save.ctx_stack as Record<string, unknown>[])[0],
+    decision_player: 1,
+    decision_type: L.decision_types.CHOOSE_BRANCH,
+    resolving_card: L.card_ids.OLYMPIC_GAMES,
+    pending_op_card: L.card_ids.OLYMPIC_GAMES,
+    remaining_steps: 1,
+    allow_early_stop: 0,
+  };
+});
+const termBefore = usess.state();
+if (usess.apply({ decision_type: L.decision_types.CHOOSE_BRANCH, primary_id: 1, secondary_id: 0, flags: 0 }, 0)) {
+  throw new Error("terminal boycott refused");
+}
+const committedTerminalBlocked = usess.state().is_terminal &&
+  stepBlocksOnlineUndo(undoProbe, termBefore, usess.state(), usess.steps[0], usess.logs, "US") &&
+  onlineUndoTarget(undoProbe, usess, usess.state(), "US", null) === null;
+
+// Relay parseClientMessage validation for `undo` and pending-notify cancellation on undo.
+const undoParseOk =
+  parseClientMessage(JSON.stringify({ t: "undo", from: 5, to: 4, rewinds: 0 }))?.t === "undo" &&
+  parseClientMessage(JSON.stringify({ t: "undo", from: 5, to: 5, rewinds: 0, headline: true }))?.t === "undo" &&
+  parseClientMessage(JSON.stringify({ t: "undo", from: 5, to: 5, rewinds: 0 })) === null &&
+  parseClientMessage(JSON.stringify({ t: "undo", from: 5, to: 4, rewinds: 0, headline: true })) === null &&
+  parseClientMessage(JSON.stringify({ t: "undo", from: 5, to: -1, rewinds: 0 })) === null;
+const rUndoNotify = makeNotifyRoom();
+schedulePendingNotify(rUndoNotify, { side: "US", body: "Your move" }, t0);
+const undoClearsNotify = applyUndo(rUndoNotify, { t: "undo", from: 1, to: 0, rewinds: 0 }, "USSR").kind === "undone" &&
+  rUndoNotify.pendingNotify === undefined && rUndoNotify.lastRewind?.by === "USSR";
+
 const steps = relay.data.steps as WireStep[];
 Object.assign(checks, {
   game_over: us.engine.isTerminal() && ussr.engine.isTerminal(),
@@ -854,5 +1290,20 @@ Object.assign(checks, {
   notes_cursor_adjust: cursorAdjustOk,
   updated_snapshot_and_sync: snapUpdatedOk && syncUpdatedOk,
   updated_online_lifecycle: tsAfterConnect && tsStableOnRevisit && tsSyncInit && tsAfterMove && tsAfterResign,
+  undo_after_setup: ussrCanUndoAfterSetup && liveStepUndoOk,
+  undo_race_undo_wins: raceUndoWinsOk,
+  undo_race_move_wins: raceMoveWinsOk,
+  undo_same_seat_silent: sameSeatSilentOk,
+  undo_offline_race_notifies: offlineRaceNotifiesOk,
+  undo_sim_headline_cancel: hlUndoTargetOk && hlUndoClearedOk,
+  undo_opp_headline_blocks_step: oppHeadlineBlocksStepUndoClient && oppHeadlineBlocksStepUndoRelay,
+  undo_post_headline_reveal_blocked: postHeadlineRevealBlocked,
+  undo_olympics_boycott_vs_participate: olympBoycottUndoable && olympParticipateBlocked,
+  undo_own_reveal_to_opp_allowed: ownRevealToOppUndoable && oppHandRevealBlocked && postRevealStepUndoable,
+  undo_fyp_grain_sales_blocked: fypOwnRandomDiscardBlocked && grainSalesOwnRandomDrawBlocked,
+  undo_cambridge_five_asymmetric: cambridgeZeroScoringBlocked && cambridgeByUsUndoable,
+  undo_known_headline_vs_box4: knownOppHeadlineStillBlocked && box4SecondHeadlineUndoable,
+  undo_terminal_blocked: committedTerminalBlocked,
+  undo_parse_and_notify_clear: undoParseOk && undoClearsNotify,
 });
 console.log(JSON.stringify({ checks, steps: steps.length, moves, result: us.session.result, movedWhileAway, movedOffline }));

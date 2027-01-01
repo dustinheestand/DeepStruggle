@@ -173,6 +173,8 @@
     "friendText": "Each of you sees only your own hand. Send your friend the invite link; the game waits while either of you is away.",
     "asUs": "I play the US",
     "asUssr": "I play the USSR",
+    "undo": "⟲ Undo",
+    "undoTitle": "Undo your last step (while no new info has been revealed and opponent has not moved)",
     "invite": "Invite link",
     "download": "Download game",
     "inviteTitle": "Invite your friend",

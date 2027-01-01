@@ -65,6 +65,12 @@ export interface OnlineHost {
   inFront?(): boolean;
   /** This seat's private scratchpad note arrived from the relay (`fromSync` on connect/reconnect). */
   noteChanged?(note: SeatNote | null, fromSync: boolean): void;
+  /** The other seat undid committed step(s) or a pending headline (live or while this page was away). */
+  opponentUndid?(by: Seat, info: { hadLocalWork: boolean }): void;
+  /** A move or headline submitted by this seat was rejected because the opponent undid their last turn. */
+  moveRejectedByUndo?(by: Seat): void;
+  /** This seat's own undo request was refused by the relay (e.g., opponent already moved). */
+  undoRefused?(why: string, by?: Seat): void;
 }
 
 export type OnlineStatus = "connecting" | "online" | "offline" | "desync";
@@ -120,6 +126,10 @@ export class OnlineGame {
   private connected = false;
   /** The relay has, or has been sent, this page's steps up to here. */
   private sent = 0;
+  /** The relay has acknowledged (via sync or moves echo) steps up to here. */
+  private acked = 0;
+  /** An undo request is currently in flight to the relay. */
+  undoPending = false;
   /** The rewind count of the relay's list this page's list was last brought into line with. */
   private rewinds = 0;
   private retries = 0;
@@ -136,6 +146,7 @@ export class OnlineGame {
   stop(): void {
     this.stopped = true;
     this.inFlightNotes = [];
+    this.undoPending = false;
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     const link = this.link;
     this.link = null;   // closed by us: no retry
@@ -190,6 +201,32 @@ export class OnlineGame {
     }
     const { at, step, next } = this.queuedHeadline;
     this.link.send({ t: "headline", at, step, rewinds: this.rewinds, ...(next ? { next } : {}) });
+  }
+
+  /** Whether this page is cleanly synced with the relay and ready to send a committed undo request. */
+  canRequestUndo(): boolean {
+    if (!this.connected || !this.link || this.status !== "online" || this.abandoned || this.undoPending) return false;
+    if (this.queuedHeadline !== null) return false;
+    const len = this.host.steps().length;
+    return this.acked === len && this.sent === len;
+  }
+
+  /** Ask the relay to take back committed steps `from` -> `to` (or our waiting simultaneous headline
+   *  when `headline` is true). Returns false if not currently synced or another undo is in flight. */
+  sendUndo(from: number, to: number, headline = false): boolean {
+    if (!this.canRequestUndo() || !this.link) return false;
+    if (from !== this.host.steps().length) return false;
+    if (headline ? to !== from : to < 0 || to >= from) return false;
+    this.undoPending = true;
+    this.link.send({
+      t: "undo",
+      from,
+      to,
+      rewinds: this.rewinds,
+      ...(headline ? { headline: true } : {}),
+    });
+    this.host.changed();
+    return true;
   }
 
   /** Save this seat's private scratchpad note on the relay (queued until reconnect if offline). */
@@ -253,6 +290,7 @@ export class OnlineGame {
         if (!current()) return;
         this.connected = false;
         this.inFlightNotes = [];
+        this.undoPending = false;
         this.link = null;
         if (this.status !== "desync") this.status = "offline";
         this.setPresence({ US: false, USSR: false });
@@ -358,11 +396,26 @@ export class OnlineGame {
     }
     if (m.t === "error") {
       console.warn("play relay:", m.why);
+      if (m.code === "opponent_undid" && m.by) {
+        this.host.moveRejectedByUndo?.(m.by);
+        return;
+      }
+      if (m.code === "undo_refused" || this.undoPending) {
+        this.undoPending = false;
+        this.host.changed();
+        this.host.undoRefused?.(m.why, m.by);
+        return;
+      }
       return;
     }
     if (m.t === "sync") {
+      const wasSyncedBefore = this.seed !== null;
+      const hadQueuedHeadline = this.queuedHeadline !== null;
+      const preSyncLen = this.host.steps().length;
+      const hadLocalWork = wasSyncedBefore && (this.sent > this.acked || preSyncLen > this.acked || hadQueuedHeadline);
       this.connected = true;
       this.inFlightNotes = [];
+      this.undoPending = false;
       this.status = "online";
       this.error = "";
       this.setPresence(m.online, m.seen);
@@ -382,7 +435,7 @@ export class OnlineGame {
       }
       // Taken back since this page's list was made: steps beyond the relay's are the ones taken
       // back, not moves to send, so the page starts over from the relay's list.
-      const rewound = (m.rewinds ?? 0) !== this.rewinds;
+      const rewound = wasSyncedBefore && (m.rewinds ?? 0) !== this.rewinds;
       this.rewinds = m.rewinds ?? 0;
       let r = reconcile(this.host.steps(), m.steps);
       if (rewound && r.kind === "push") r = { kind: "rebuild" };
@@ -395,6 +448,7 @@ export class OnlineGame {
         if (why) return this.fail(why);
       }
       this.sent = m.steps.length;
+      this.acked = m.steps.length;
       const localLen = this.host.steps().length;
       this.headline = m.headline && m.headline.at === localLen ? m.headline : null;
       if (this.queuedHeadline) {
@@ -406,6 +460,9 @@ export class OnlineGame {
       }
       this.host.noteChanged?.(this.note, true);
       this.host.changed();
+      if (rewound && m.rewoundBy && m.rewoundBy !== this.side) {
+        this.host.opponentUndid?.(m.rewoundBy, { hadLocalWork });
+      }
       this.push();
       this.pushHeadline();
       if (this.inFlightNotes.length === 0) this.pushNote();
@@ -428,6 +485,7 @@ export class OnlineGame {
       if (why) return this.fail(why);
     }
     this.sent = Math.max(this.sent, m.at + m.steps.length);
+    this.acked = Math.max(this.acked, m.at + m.steps.length);
     this.updated = m.updated ?? new Date().toISOString();
     this.host.changed();
     if (rest.length) {

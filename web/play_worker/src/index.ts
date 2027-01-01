@@ -27,11 +27,11 @@ import { DurableObject } from "cloudflare:workers";
 import {
   AbandonRequest, CreateRoomRequest, CreateRoomResponse, DiscordRequest, DiscordTestRequest, NtfyRequest,
   PushKeyResponse, PushPayload, PushTestRequest, PushTestResponse, RewindRequest, SEAT_NAMES, Seat, ServerMessage,
-  SubscribeRequest, UnsubscribeRequest,
+  SubscribeRequest, UnsubscribeRequest, otherSeat,
 } from "../../ui/src/game/online_protocol";
 import {
   DiscordTarget, MAX_INDEX_ENTRIES, NtfyTarget, RoomData, RoomIndexEntry, addPushTarget, applyHeadline, applyMove,
-  applyNote, handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf,
+  applyNote, applyUndo, handleNotifyProbeReply, headlineFor, notifyBody, onlineOf, parseClientMessage, presenceOf,
   recordReviewUpload, removePushTarget, reviewRequestDecision, rewindRoom, roomIndexEntry, schedulePendingNotify,
   seatOf, setDiscordTarget, setNtfyTarget, snapshot, stepPendingNotifyAlarm, syncMessage, upsertRoomIndex,
 } from "./room";
@@ -642,7 +642,7 @@ export class Room extends DurableObject<Env> {
     const side = d ? seatOf(d, secret) : null;
     if (!d || !side) return "no such room or seat";
     const hadPending = !!d.pendingNotify;
-    const why = rewindRoom(d, to, from);
+    const why = rewindRoom(d, to, from, side);
     if (why) return why;
     if (hadPending) this.clearProbeTags();
     d.updated = new Date().toISOString();
@@ -650,7 +650,7 @@ export class Room extends DurableObject<Env> {
     await this.syncIndex(d);
     await this.syncAlarm(null, hadPending);
     const seen = this.seen();
-    for (const s of this.sockets()) this.send(s.ws, syncMessage(d, s.a.side, seen));
+    for (const s of this.sockets()) this.send(s.ws, syncMessage(d, s.a.side, seen, side));
     return null;
   }
 
@@ -849,9 +849,35 @@ export class Room extends DurableObject<Env> {
       }
       return;
     }
+    if (msg.t === "undo") {
+      const hadPending = !!d.pendingNotify;
+      const r = applyUndo(d, msg, a.side);
+      if (r.kind === "refused") {
+        this.send(ws, {
+          t: "error",
+          why: r.why,
+          code: "undo_refused",
+          ...(r.opponentMoved ? { by: otherSeat(a.side) } : {}),
+        });
+        this.send(ws, syncMessage(d, a.side, this.seen()));
+        return;
+      }
+      if (hadPending) this.clearProbeTags();
+      const now = new Date().toISOString();
+      d.updated = now;
+      await this.save();
+      await this.syncIndex(d);
+      await this.syncAlarm(null, hadPending);
+      const seen = this.seen();
+      for (const s of this.sockets()) this.send(s.ws, syncMessage(d, s.a.side, seen, r.by));
+      return;
+    }
     if (msg.t === "headline") {
       const r = applyHeadline(d, msg, a.side);
       if (r.kind === "stale") {
+        if (r.rewoundBy) {
+          this.send(ws, { t: "error", why: `${r.rewoundBy} undid their last turn!`, code: "opponent_undid", by: r.rewoundBy });
+        }
         this.send(ws, syncMessage(d, a.side, this.seen()));
         return;
       }
@@ -887,6 +913,9 @@ export class Room extends DurableObject<Env> {
     }
     const r = applyMove(d, msg, a.side);
     if (r.kind === "stale") {
+      if (r.rewoundBy) {
+        this.send(ws, { t: "error", why: `${r.rewoundBy} undid their last turn!`, code: "opponent_undid", by: r.rewoundBy });
+      }
       this.send(ws, syncMessage(d, a.side, this.seen()));
       return;
     }

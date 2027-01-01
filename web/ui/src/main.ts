@@ -46,6 +46,7 @@ import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
 } from "./game/online_session";
+import { onlineUndoTarget } from "./game/online_undo";
 import { escapeHtml, num } from "./html";
 import { bindLanguageSelects, cardName, initLanguage, onLanguageChange, sideName, t } from "./i18n";
 
@@ -144,6 +145,9 @@ export class TSApp {
   private invitedOnce = false;
   /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
   private reviewRequested = false;
+  /** Captured before a rewind rebuilds the session so we know whether to alert the player. */
+  private prevOnlineWasMyTurn = false;
+  private onlineToastTimer: number | null = null;
   /** Private game notes (synced per seat via the relay online, stored per game id locally). */
   private noteKey: string | null = null;
   private noteText = "";
@@ -1610,10 +1614,35 @@ export class TSApp {
     }
     this.refresh();
   }
+  private onlineToast(msg: string, ms = 4500) {
+    let el = document.getElementById("online-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "online-toast";
+      el.className = "online-toast";
+      el.setAttribute("role", "alert");
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.add("show");
+    if (this.onlineToastTimer !== null) window.clearTimeout(this.onlineToastTimer);
+    this.onlineToastTimer = window.setTimeout(() => el!.classList.remove("show"), ms);
+  }
+
+  private undoOnline() {
+    const g = this.online;
+    if (!g || !this.engine || !this.session || !this.liveState || g.abandoned) return;
+    const target = onlineUndoTarget(this.engine, this.session, this.liveState, g.side, g.headline);
+    if (!target || !(g.canRequestUndo?.() ?? false)) return;
+    if (target.kind === "headline") g.sendUndo(target.at, target.at, true);
+    else g.sendUndo(target.from, target.to, false);
+  }
+
   /**
    * A game against a friend (game/online.ts): the room's seed and steps come from the play relay,
-   * the board is this side's view only, and there is no model, no take-back, no forced die and no
-   * debug tool -- each page plays the steps the other makes. The board stays empty until the relay
+   * the board is this side's view only, and there is no model, no forced die and no debug tool --
+   * each page plays the steps the other makes (and may undo its own last step while no new info
+   * has been exposed to it and the opponent has not acted). The board stays empty until the relay
    * answers: the seed, and with it the deal, is the room's.
    */
   private startOnline() {
@@ -1633,6 +1662,12 @@ export class TSApp {
     this.online = new OnlineGame(webSocketConnect(roomSocketUrl(PLAY_ENDPOINT, this.onlineRoom, this.onlineSeat)), {
       steps: () => sessionSteps(session),
       start: (seed, side) => {
+        const p = engine.decisionPlayer();
+        const prevMover: Seat | null = p > 0 ? "US" : p < 0 ? "USSR" : null;
+        this.prevOnlineWasMyTurn = this.liveState !== null && (
+          (isSimultaneousHeadline(this.liveState) && !(this.online?.headline?.at === session.steps.length && this.online.headline.mine))
+          || prevMover === side
+        );
         startOnlineGame(session, seed);
         this.wasOver = false;
         this.loadCachedNote(side);
@@ -1643,6 +1678,20 @@ export class TSApp {
         return applyWireSteps(session, steps);
       },
       noteChanged: (note, fromSync) => this.onRemoteNote(note, fromSync),
+      opponentUndid: (by, { hadLocalWork }) => {
+        const shouldNotify = hadLocalWork || this.prevOnlineWasMyTurn;
+        this.prevOnlineWasMyTurn = false;
+        if (shouldNotify) this.onlineToast(t("app:online.opponentUndid", { side: sideName(by) }));
+      },
+      moveRejectedByUndo: (by) => {
+        this.onlineToast(t("app:online.opponentUndid", { side: sideName(by) }));
+      },
+      undoRefused: (why, by) => {
+        const msg = by
+          ? t("app:online.undoRefusedMoved", { side: sideName(by) })
+          : t("app:online.undoRefused", { error: why });
+        this.onlineToast(msg);
+      },
       changed: () => {
         if (this.online?.seed === null) this.renderOnlineBar();
         else this.refresh();
@@ -1733,6 +1782,17 @@ export class TSApp {
     el.dataset.status = g.status;
     el.classList.toggle("online-your-move", mine);
     document.title = mine ? `● ${this.baseTitle}` : this.baseTitle;
+    const undoBtn = document.getElementById("btn-online-undo") as HTMLButtonElement | null;
+    if (undoBtn) {
+      const target = this.engine && this.session && this.liveState && !g.abandoned
+        ? onlineUndoTarget(this.engine, this.session, this.liveState, g.side, g.headline)
+        : null;
+      const canReq = g.canRequestUndo?.() ?? false;
+      const show = !!target && (canReq || g.undoPending);
+      undoBtn.classList.toggle("hidden", !show);
+      undoBtn.disabled = !show || !canReq;
+      undoBtn.textContent = g.undoPending ? t("app:play.undoing") : t("page:online.undo");
+    }
     document.getElementById("btn-online-invite")?.classList.toggle("hidden", !this.onlineInvite);
     const dl = document.getElementById("btn-online-download") as HTMLButtonElement | null;
     const over = !!(this.engine?.isTerminal() || g.abandoned?.forfeit);
@@ -1825,6 +1885,7 @@ export class TSApp {
       const b = document.getElementById(id);
       b?.addEventListener("click", () => void this.startFriendGame(b.dataset.side === "USSR" ? "USSR" : "US"));
     }
+    document.getElementById("btn-online-undo")?.addEventListener("click", () => this.undoOnline());
     document.getElementById("btn-online-invite")?.addEventListener("click", () => this.showInvite());
     document.getElementById("btn-online-download")?.addEventListener("click", () => this.downloadOnlineGame());
     document.getElementById("invite-dialog-close")?.addEventListener("click", () => this.closeInvite());
@@ -2028,7 +2089,8 @@ export class TSApp {
       const typing = !!el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA" || el.isContentEditable);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !typing) {
         e.preventDefault();
-        this.cancelAction();
+        if (this.online) this.undoOnline();
+        else this.cancelAction();
       } else if (e.key === "Escape" && !typing) {
         this.cancelAction();
       } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) {

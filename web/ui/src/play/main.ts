@@ -46,6 +46,7 @@ import {
   applyWireSteps, isSimultaneousHeadline, nextTurnNote, sessionSteps, startOnlineGame, validateSimultaneousHeadline,
   viewForSimultaneousHeadline,
 } from "../game/online_session";
+import { OnlineUndoTarget, onlineUndoTarget, stepInfoExposure } from "../game/online_undo";
 import { PLAY_ENDPOINT } from "../build_info";
 import { CARDS_METADATA, MAP_METADATA } from "../metadata";
 import { escapeHtml } from "../html";
@@ -69,7 +70,7 @@ import { endingLabel } from "../i18n/enums";
 import {
   Count, HistoryEntry, HistoryPart, NORAD_CARD_ID, OutcomeItem, OutcomePart, countriesById, REGIONS, SCORING_CARDS,
   SE_ASIA, Upshot, cardWhere, countText, history, isEmptyUpshot, isSeaScoringRemoved, notableLines, outcomeForSteps,
-  regionCountries, regionCounts, revealed, roundsIn, SCORING_VALUES, sinceLastMove, spaceAbilities,
+  regionCountries, regionCounts, roundsIn, SCORING_VALUES, sinceLastMove, spaceAbilities,
 } from "./summary";
 
 type Tab = "board" | "hand" | "history";
@@ -239,6 +240,11 @@ class PlayApp {
   private lastHeadlineKey = "";
   /** The last review status drawn, so live review uploads update the bar immediately. */
   private lastReviewsKey = "";
+  /** The last online undo availability drawn, so relay acks / undoPending update the bar cleanly. */
+  private lastUndoKey = "";
+  /** Captured right before a rewind rebuilds the session so we know whether to alert the player. */
+  private prevSyncWasMyTurn = false;
+  private prevSyncHadPending = false;
   /** The last-move timestamp persisted for this room in `ts.play.games`. */
   private lastSavedUpdated = "";
   /** Whether this page has already asked the relay to trigger an auto-review for this finished game. */
@@ -645,6 +651,8 @@ class PlayApp {
     this.online = new OnlineGame(webSocketConnect(roomSocketUrl(PLAY_ENDPOINT, this.room, this.seat)), {
       steps: () => sessionSteps(s),
       start: (seed, side) => {
+        this.prevSyncWasMyTurn = this.full !== null && this.canMove();
+        this.prevSyncHadPending = this.pending() > 0;
         startOnlineGame(s, seed);
         this.boardDirty = true;
         this.committed = 0;
@@ -674,17 +682,35 @@ class PlayApp {
         const ended = !!this.online?.abandoned;
         const hlKey = this.headlineKey();
         const revKey = this.reviewsKey();
+        const undoKey = this.onlineUndoKey();
         if (this.full && !this.boardDirty && ended === this.ended && hlKey === this.lastHeadlineKey && revKey === this.lastReviewsKey) {
           this.renderStatus();
+          if (undoKey !== this.lastUndoKey) this.renderDecision();
         } else {
           this.update(false);
         }
         this.ended = ended;
         this.lastHeadlineKey = hlKey;
         this.lastReviewsKey = revKey;
+        this.lastUndoKey = undoKey;
       },
       liveMoves: (info) => this.onLiveMoves(info),
       noteChanged: (note, fromSync) => this.onRemoteNote(note, fromSync),
+      opponentUndid: (by, { hadLocalWork }) => {
+        const shouldNotify = hadLocalWork || this.prevSyncWasMyTurn || this.prevSyncHadPending;
+        this.prevSyncWasMyTurn = false;
+        this.prevSyncHadPending = false;
+        if (shouldNotify) this.toast(t("app:online.opponentUndid", { side: sideName(by) }), 4500);
+      },
+      moveRejectedByUndo: (by) => {
+        this.toast(t("app:online.opponentUndid", { side: sideName(by) }), 4500);
+      },
+      undoRefused: (why, by) => {
+        const msg = by
+          ? t("app:online.undoRefusedMoved", { side: sideName(by) })
+          : t("app:online.undoRefused", { error: why });
+        this.toast(msg, 4000);
+      },
       pushable: () => this.committed,
       next: () => this.nextToMove(),
       activity: () => {
@@ -1195,18 +1221,17 @@ class PlayApp {
     const how = { source: "human" as const, analysis: false };
     const side = this.viewSide;
     const beforeState = this.full;
-    const before = redactState(beforeState, side).card_locations;
     const why = this.session.apply(a, 0, how);
     if (why) {
       this.toast(why);
       return;
     }
     const chance = () => {
-      const tag = this.session.tags[this.session.tags.length - 1];
-      const shows = revealed(before, redactState(this.session.state(), side).card_locations);
+      const lastStep = this.session.steps[this.session.steps.length - 1];
+      const after = this.session.state();
+      const exp = stepInfoExposure(this.engine, beforeState, after, lastStep, this.session.logs, side);
       const facts = this.stepFacts();
-      const randomDiscard = facts.some(l => l.mark === "✂");
-      return { facts, rolled: !!tag?.rolled, randomDiscard, random: !!tag?.rolled || shows || randomDiscard };
+      return { facts, rolled: exp.rolled, randomDiscard: exp.randomDiscard, random: exp.exposed };
     };
     const outcome = chance();
     const afterState = this.session.state();
@@ -1557,6 +1582,24 @@ class PlayApp {
     return (this.session.steps.length - this.committed) + hl;
   }
 
+  private onlineUndoState(): { target: OnlineUndoTarget | null; enabled: boolean } {
+    const g = this.online;
+    if (this.practice || this.replayActive || !g || g.abandoned || this.pending() > 0) {
+      return { target: null, enabled: false };
+    }
+    const target = onlineUndoTarget(this.engine, this.session, this.full, this.me, g.headline);
+    if (!target) return { target: null, enabled: false };
+    if (g.undoPending) return { target, enabled: false };
+    if (!(g.canRequestUndo?.() ?? false)) return { target: null, enabled: false };
+    return { target, enabled: true };
+  }
+
+  private onlineUndoKey(): string {
+    const u = this.onlineUndoState();
+    const id = u.target ? (u.target.kind === "headline" ? `h:${u.target.at}` : `s:${u.target.from}`) : "";
+    return `${id}:${u.enabled ? 1 : 0}:${this.online?.undoPending ? 1 : 0}`;
+  }
+
   private undo() {
     if (this.pendingHeadline && this.pendingHeadline.at === this.session.steps.length) {
       this.pendingHeadline = null;
@@ -1566,6 +1609,14 @@ class PlayApp {
     if (this.practice ? this.session.canUndo : this.pending() > 0) {
       this.session.undo(false);
       this.update();
+      return;
+    }
+    const { target, enabled } = this.onlineUndoState();
+    if (!target || !enabled || !this.online) return;
+    if (target.kind === "headline") {
+      this.online.sendUndo(target.at, target.at, true);
+    } else {
+      this.online.sendUndo(target.from, target.to, false);
     }
   }
 
@@ -1894,6 +1945,7 @@ class PlayApp {
     this.renderReplayBar();
     if (this.fullBoard?.open) this.fullBoard.render();
     if (push) this.online?.push();
+    this.lastUndoKey = this.onlineUndoKey();
     this.maybeInvite();
     this.maybeRequestReview();
     this.maybeOfferGameOver();
@@ -3172,6 +3224,10 @@ class PlayApp {
     const commit = document.getElementById("play-commit")!;
     const pending = this.pending();
     const over = this.over;
+    const onlineUndo = this.onlineUndoState();
+    const showOnlineUndo = !this.practice && pending === 0 && !over && onlineUndo.target !== null;
+    const open = mine && !over;
+    const undoOnly = !open && pending === 0 && !over && showOnlineUndo;
     let html = "";
     if (over) {
       html += `<button class="btn btn-secondary" data-show-result>${t("app:play.result")}</button>`;
@@ -3186,17 +3242,27 @@ class PlayApp {
     } else if (pending > 0) {
       html += `<button class="btn btn-secondary" data-undo>${t("app:play.undo")}</button>`;
       if (!mine || s.is_terminal || this.simHeadline()) html += `<button class="btn btn-primary" data-send>${t("app:play.send")}</button>`;
+    } else if (showOnlineUndo && onlineUndo.target) {
+      if (undoOnly && this.me) {
+        const them = sideName(otherSeat(this.me));
+        const hint = onlineUndo.target.kind === "headline"
+          ? t("app:play.undoHeadlineHint", { side: them })
+          : t("app:play.undoCommittedHint", { side: them });
+        html += `<span class="play-undo-hint">${escapeHtml(hint)}</span>`;
+      }
+      const label = this.online?.undoPending ? t("app:play.undoing") : t("app:play.undo");
+      html += `<button class="btn btn-secondary" data-undo${onlineUndo.enabled ? "" : " disabled"}>${label}</button>`;
     }
     commit.innerHTML = html;
     const toggle = document.getElementById("play-collapse")!;
-    const open = mine && !over;
     toggle.hidden = !open;
     toggle.textContent = this.collapsed ? t("app:play.showOptions") : t("app:play.hideOptions");
     bar.classList.toggle("collapsed", open && this.collapsed);
     bar.classList.toggle("mine", open);
     bar.classList.toggle("must-send", pending > 0 && (!mine || s.is_terminal));
-    // The other side's move with nothing of yours to send: there is nothing to show down here.
-    bar.classList.toggle("idle", !open && pending === 0 && !over);
+    bar.classList.toggle("undo-only", undoOnly);
+    // The other side's move with nothing of yours to send or undo: there is nothing to show down here.
+    bar.classList.toggle("idle", !open && pending === 0 && !over && !showOnlineUndo);
     bar.dataset.more = t("app:play.moreBelow");
     const decKey = `${s.turn}:${s.action_round}:${s.current_phase}:${ctx.decision_type}:${ctx.resolving_card}:${(s.legal_actions.valid_ids || []).join(",")}:${ph ? 1 : 0}`;
     if (decKey !== this.lastDecisionKey) {

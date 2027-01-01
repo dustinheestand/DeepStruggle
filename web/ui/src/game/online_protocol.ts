@@ -120,6 +120,9 @@ export type ServerMessage =
       /** The room's rewind count: a page whose list was made before a rewind starts over from this
        *  list instead of sending its own steps back. */
       rewinds?: number;
+      /** Which seat triggered the room's latest rewind/undo (at `rewinds`), so the other seat can
+       *  inform its player when a live or offline move was invalidated by an opponent's undo. */
+      rewoundBy?: Seat;
       /** Pending simultaneous headline at `steps.length`, if either seat has picked. */
       headline?: HeadlineStatus;
       /** Post-game AI reviews uploaded or generating for this room. */
@@ -141,7 +144,7 @@ export type ServerMessage =
   /** The other player tapped something: no more than that (play.html shows a pulse). */
   | { t: "activity"; by: Seat }
   | ({ t: "abandoned" } & Abandoned)
-  | { t: "error"; why: string };
+  | { t: "error"; why: string; code?: "opponent_undid" | "undo_refused"; by?: Seat };
 
 /** Who moves after a move, as the mover's page sees it: the relay waits 5 seconds and notifies
  *  that player unless a page of theirs confirms it is open and focused at that moment. `note`: the
@@ -169,7 +172,10 @@ export type ClientMessage =
   /** The player tapped something (throttled by the page); passed on to the other seat, not kept. */
   | { t: "activity" }
   /** Update this seat's private scratchpad note (stored on the relay and synced only to this seat). */
-  | { t: "note"; text: string };
+  | { t: "note"; text: string }
+  /** Take back this seat's committed step(s) (`from` -> `to`) or waiting simultaneous headline
+   *  (`headline: true`, `to === from`), only while the room is still at `from` and `rewinds`. */
+  | { t: "undo"; from: number; to: number; rewinds: number; headline?: boolean };
 
 /** A browser's push subscription (PushSubscription.toJSON()), and the seat's page to open from it. */
 export interface PushSubscriptionJSON {

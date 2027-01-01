@@ -17,6 +17,18 @@ list and pushes each new step to both pages over a WebSocket.
   after that it sends `moves` (to both pages, so the mover's copy acts as its ack), `headline` and
   `presence`. A `move` is appended only at the index the room is at. Otherwise the relay answers
   with a fresh `sync`, and the page reconciles (`web/ui/src/game/online.ts`).
+* **Live undo (`{t: "undo", from, to, rewinds, headline?}`).** Either seat may take back its own
+  committed step(s) (`from` → `to`) or cancel its waiting simultaneous headline (`headline: true`,
+  `to === from`) as long as no new information has been exposed to that seat (revealing its own
+  card/hand to the opponent is allowed; opponent moves, dice rolls, unseen card draws/reveals,
+  random discards/draws, headline reveals, and hidden-hand inspections block it; `game/online_undo.ts`).
+  The relay accepts an `undo` only while the room is still at `from` and `rewinds` (and the other
+  seat has not picked a waiting simultaneous headline), cancels any pending notification, increments
+  `rewinds`, records `lastRewind: {by, rewinds}`, and broadcasts a fresh `sync` (with `rewoundBy`)
+  to every connected socket. If the opponent's `move` or `headline` races and arrives after the undo,
+  its stale `rewinds` triggers `{t: "error", code: "opponent_undid", by}` plus a fresh `sync`; if
+  the opponent's move arrives first, the `undo` gets `{t: "error", code: "undo_refused", by}` plus
+  a fresh `sync`.
 * **Simultaneous headlines.** When neither side holds Space Race box 4 (Man in Earth Orbit) alone,
   either seat may send `headline` (`{t: "headline", at, step, rewinds?, next?}`) in any order. The
   relay keeps each seat's pick secret until both seats have committed (sending each seat only its
@@ -41,8 +53,8 @@ list and pushes each new step to both pages over a WebSocket.
   are told so.
 * `POST /rooms/<room>/rewind?seat=<secret>` `{to, from}`: take the game back to its first `to` steps,
   only if it has `from` now (else 409), so a move made in the meantime is not dropped unseen.
-  There is no button for it: it is for when both players agree to take a move back (a curl
-  from either seat's link). Each rewind increments the room's `rewinds`, and every connected page
+  This HTTP endpoint is for agreed manual multi-step rewinds (a curl from either seat's link),
+  alongside the in-app WebSocket `undo` above. Each rewind increments the room's `rewinds`, and every connected page
   is sent a fresh `sync`. A page whose list was made before the rewind starts over from the
   relay's list instead of sending back the steps that were taken back (`reconcile` would
   otherwise treat them as moves made offline). A `move` carries the page's `rewinds`, and the

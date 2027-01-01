@@ -43,8 +43,9 @@ web/ui/
 │   │                           # notes.ts (private per-seat/per-game notes cache & relay reconciliation),
 │   │                           # seats.ts (the rule bits a side plays: live and played back),
 │   │                           # resume.ts (a reload's playback: models' bits, person rules),
-│   │                           # online.ts / online_protocol.ts / online_session.ts (a game
-│   │                           # against a friend through the play relay, web/play_worker/)
+│   │                           # online.ts / online_protocol.ts / online_session.ts / online_undo.ts
+│   │                           # (a game against a friend through the play relay, web/play_worker/,
+│   │                           # including post-send undo and info-exposure eligibility)
 │   ├── ui_prefs.ts             # per-device UI preferences for play.html
 │   │                           # (ts.ui.playRadar, ts.ui.playBgStrips, ts.ui.playAlarms, ts.ui.playPins)
 │   ├── play/                   # the phone page (play.html): main.ts (summaries, decision, take-backs,
@@ -807,12 +808,18 @@ web/ui/
      moved"`, and live review updates refresh it in place. Dismissing persists
      `ts.play.gameover.<room>` so reloads do not nag, while the *Result* button
      (`[data-show-result]` in `#play-commit`) reopens it anytime.
-   - **Take-backs (the owner's rule)**: undo is free until new information is revealed, and the end
-     of a move needs confirming. Online, steps stay on the page until sent
-     (`OnlineHost.pushable`); *Undo* takes them back. A step that would roll a die or show a card
-     not seen before (`revealed`: a card leaving the view's UNSEEN pile) is tried, taken back unseen,
-     and played only after a confirmation, then sent at once. When the decision passes to the other
-     side, *Send move* hands it over, so the last point of a move can still be taken back.
+   - **Take-backs (the owner's rule — before and after Send)**: undo is free until new information
+     is exposed to the undoing player (showing your own card or hand to the opponent does not block
+     undo — you bear that cost; opponent moves/headlines, dice rolls, cards leaving `UNSEEN` in your
+     view, random discards/draws, opponent headline reveals, hidden-hand inspections, and committed
+     game-ending moves do: `game/online_undo.ts`). Before sending, non-random steps stay on the page
+     (`OnlineHost.pushable`) and *Undo* pops them locally; a step that exposes new info confirms first
+     and sends at once, and when the decision passes to the other side, *Send move* hands it over.
+     After sending (on both `play.html` — via a slim `.undo-only` bar while waiting — and the desktop
+     workbench `#btn-online-undo` / Ctrl+Z), *Undo* stays available step-by-step (and for a waiting
+     simultaneous headline) over WebSocket `{t: "undo"}` until new info is exposed or the opponent
+     acts; if the opponent's move races with an undo, the losing side receives a clear toast
+     (*"<Side> undid their last turn!"* or *"Cannot undo: <Side> already moved."*) and a fresh `sync`.
    - **Presence and activity**: the other player's dot is green (their page in front of them), yellow
      (open behind something: a background tab, a locked phone) or red (not connected), from each
      socket's `visible` (`OnlineGame.setVisible`, on `visibilitychange`). Each tap (`pointerdown`)

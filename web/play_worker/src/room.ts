@@ -31,8 +31,11 @@ export interface RoomData {
   discord?: Partial<Record<Seat, DiscordTarget>>;
   /** Set once a player abandons the game: no more moves, no more pushes. */
   abandoned?: Abandoned;
-  /** How many times the game was taken back (rewindRoom). */
+  /** How many times the game was taken back (rewindRoom or applyUndo). */
   rewinds?: number;
+  /** Seat that triggered the most recent rewind/undo (keyed by `rewinds`), so racing opponent
+   *  moves or reconnecting clients can be told why their move was rejected. */
+  lastRewind?: { by: Seat; rewinds: number };
   /** Simultaneous headline picks held secret until both sides commit, then appended as [US, USSR]. */
   headline?: {
     at: number;
@@ -121,8 +124,9 @@ export function setDiscordTarget(d: RoomData, side: Seat, t: DiscordTarget | nul
 
 export type MoveResult =
   | { kind: "appended"; message: Extract<ServerMessage, { t: "moves" }> }
-  /** The page's list is behind or ahead of the room's: send it the room's. */
-  | { kind: "stale" }
+  /** The page's list is behind or ahead of the room's: send it the room's.
+   *  `rewoundBy`: set when rejected because the other seat undid/rewound since `msg.rewinds`. */
+  | { kind: "stale"; rewoundBy?: Seat }
   | { kind: "bad"; why: string };
 
 /** The seat a secret opens, if any. */
@@ -150,12 +154,14 @@ export function roomUpdated(d: RoomData): string {
   return d.updated ?? d.abandoned?.at ?? d.created;
 }
 
-export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence>): ServerMessage {
+export function syncMessage(d: RoomData, side: Seat, seen: Record<Seat, Presence>, rewoundBy?: Seat): ServerMessage {
   const headline = headlineFor(d, side);
   const note = noteFor(d, side);
+  const lastBy = rewoundBy ?? (d.rewinds && d.lastRewind?.rewinds === d.rewinds ? d.lastRewind.by : undefined);
   return { t: "sync", seed: d.seed, engine: d.engine, side, steps: d.steps, online: onlineOf(seen), seen,
            updated: roomUpdated(d),
            ...(d.abandoned ? { abandoned: d.abandoned } : {}), ...(d.rewinds ? { rewinds: d.rewinds } : {}),
+           ...(lastBy ? { rewoundBy: lastBy } : {}),
            ...(headline ? { headline } : {}), ...(d.reviews ? { reviews: d.reviews } : {}),
            ...(note ? { note } : {}) };
 }
@@ -314,6 +320,20 @@ export function parseClientMessage(raw: string): ClientMessage | null {
   if (m.t === "note") {
     return typeof m.text === "string" ? { t: "note", text: m.text.slice(0, MAX_PLAYER_NOTE) } : null;
   }
+  if (m.t === "undo") {
+    if (!Number.isInteger(m.from) || !Number.isInteger(m.to) || !Number.isInteger(m.rewinds)) return null;
+    if ((m.from as number) < 0 || (m.to as number) < 0 || (m.rewinds as number) < 0) return null;
+    if (m.headline !== undefined && typeof m.headline !== "boolean") return null;
+    const headline = m.headline === true;
+    if (headline ? m.to !== m.from : (m.to as number) >= (m.from as number)) return null;
+    return {
+      t: "undo",
+      from: m.from as number,
+      to: m.to as number,
+      rewinds: m.rewinds as number,
+      ...(headline ? { headline: true } : {}),
+    };
+  }
   if (m.t === "notify") {
     if (!Number.isInteger(m.at)) return null;
     const next = parseNext(m.next);
@@ -362,7 +382,10 @@ export function applyMove(d: RoomData, msg: Extract<ClientMessage, { t: "move" }
   // A page from before a rewind: one that does not know of rewinds is refused outright (sent the
   // list, it would only send the same steps again); one that does is sent the list, and starts over.
   if ((msg.rewinds ?? 0) !== (d.rewinds ?? 0)) {
-    return msg.rewinds === undefined ? { kind: "bad", why: "the game was taken back: reload the page" } : { kind: "stale" };
+    if (msg.rewinds === undefined) return { kind: "bad", why: "the game was taken back: reload the page" };
+    const rewoundBy = d.lastRewind && d.lastRewind.rewinds === d.rewinds && d.lastRewind.by !== by
+      ? d.lastRewind.by : undefined;
+    return { kind: "stale", ...(rewoundBy ? { rewoundBy } : {}) };
   }
   if (msg.at !== d.steps.length) return { kind: "stale" };
   if (d.steps.length + msg.steps.length > MAX_STEPS) return { kind: "bad", why: "the game is too long" };
@@ -374,7 +397,7 @@ export function applyMove(d: RoomData, msg: Extract<ClientMessage, { t: "move" }
 export type HeadlineResult =
   | { kind: "waiting"; changed: boolean }
   | { kind: "resolved"; message: Extract<ServerMessage, { t: "moves" }> }
-  | { kind: "stale" }
+  | { kind: "stale"; rewoundBy?: Seat }
   | { kind: "bad"; why: string };
 
 /** Record one seat's simultaneous headline pick. Held secret until both seats commit, then
@@ -382,7 +405,10 @@ export type HeadlineResult =
 export function applyHeadline(d: RoomData, msg: Extract<ClientMessage, { t: "headline" }>, by: Seat): HeadlineResult {
   if (d.abandoned) return { kind: "bad", why: "the game was abandoned" };
   if ((msg.rewinds ?? 0) !== (d.rewinds ?? 0)) {
-    return msg.rewinds === undefined ? { kind: "bad", why: "the game was taken back: reload the page" } : { kind: "stale" };
+    if (msg.rewinds === undefined) return { kind: "bad", why: "the game was taken back: reload the page" };
+    const rewoundBy = d.lastRewind && d.lastRewind.rewinds === d.rewinds && d.lastRewind.by !== by
+      ? d.lastRewind.by : undefined;
+    return { kind: "stale", ...(rewoundBy ? { rewoundBy } : {}) };
   }
   if (msg.at !== d.steps.length) return { kind: "stale" };
   if (d.steps.length + 2 > MAX_STEPS) return { kind: "bad", why: "the game is too long" };
@@ -401,9 +427,61 @@ export function applyHeadline(d: RoomData, msg: Extract<ClientMessage, { t: "hea
   return { kind: "waiting", changed: true };
 }
 
+export type UndoResult =
+  | { kind: "undone"; by: Seat }
+  | { kind: "refused"; why: string; opponentMoved?: boolean };
+
+/** Apply one seat's live undo request: cancel its waiting simultaneous headline (`headline: true`),
+ *  or take back committed steps `from` -> `to`. Refused if the room was abandoned, already rewound,
+ *  moved on (opponent acted), or if the opponent already picked a waiting simultaneous headline. */
+export function applyUndo(d: RoomData, msg: Extract<ClientMessage, { t: "undo" }>, by: Seat): UndoResult {
+  if (d.abandoned) return { kind: "refused", why: "the game was abandoned" };
+  if (msg.rewinds !== (d.rewinds ?? 0)) {
+    return { kind: "refused", why: "the game was already updated" };
+  }
+  const other = otherSeat(by);
+  if (msg.headline) {
+    if (msg.from !== d.steps.length) {
+      return { kind: "refused", why: "headlines were already revealed", opponentMoved: true };
+    }
+    if (!d.headline || d.headline.at !== d.steps.length || !d.headline.picks[by]) {
+      return { kind: "refused", why: "no pending headline to undo" };
+    }
+    if (d.headline.picks[other]) {
+      return { kind: "refused", why: "headlines were already revealed", opponentMoved: true };
+    }
+    delete d.headline.picks[by];
+    if (!d.headline.picks.US && !d.headline.picks.USSR) delete d.headline;
+    delete d.pendingNotify;
+    d.rewinds = (d.rewinds ?? 0) + 1;
+    d.lastRewind = { by, rewinds: d.rewinds };
+    return { kind: "undone", by };
+  }
+  if (msg.from !== d.steps.length) {
+    return {
+      kind: "refused",
+      why: d.steps.length > msg.from ? `${other} already moved` : `the game has ${d.steps.length} steps, not ${msg.from}`,
+      opponentMoved: d.steps.length > msg.from,
+    };
+  }
+  if (d.headline && d.headline.at === d.steps.length && d.headline.picks[other]) {
+    return { kind: "refused", why: `${other} already chose a headline`, opponentMoved: true };
+  }
+  if (msg.to < 0 || msg.to >= d.steps.length) {
+    return { kind: "refused", why: `cannot undo to step ${msg.to}` };
+  }
+  d.steps = d.steps.slice(0, msg.to);
+  delete d.headline;
+  delete d.notifiedAt;
+  delete d.pendingNotify;
+  d.rewinds = (d.rewinds ?? 0) + 1;
+  d.lastRewind = { by, rewinds: d.rewinds };
+  return { kind: "undone", by };
+}
+
 /** Take the game back to its first `to` steps, if it has `from` now; changes `d` only then. Returns
  *  why not, or null. The pages are told by a fresh sync each, which carries the new count. */
-export function rewindRoom(d: RoomData, to: unknown, from: unknown): string | null {
+export function rewindRoom(d: RoomData, to: unknown, from: unknown, by?: Seat): string | null {
   if (d.abandoned) return "the game was abandoned";
   if (!Number.isInteger(to) || !Number.isInteger(from)) return "to and from must be whole numbers";
   if (from !== d.steps.length) return `the game has ${d.steps.length} steps, not ${from}`;
@@ -413,6 +491,8 @@ export function rewindRoom(d: RoomData, to: unknown, from: unknown): string | nu
   delete d.notifiedAt;
   delete d.pendingNotify;
   d.rewinds = (d.rewinds ?? 0) + 1;
+  if (by) d.lastRewind = { by, rewinds: d.rewinds };
+  else delete d.lastRewind;
   return null;
 }
 

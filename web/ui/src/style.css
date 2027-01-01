@@ -3017,6 +3017,25 @@ body.online-mode #analysis-panel {
   color: var(--border-highlight);
   font-weight: 600;
 }
+.online-toast {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #331414;
+  color: #ffd2d2;
+  border: 1px solid var(--ussr-color, #e74c3c);
+  border-radius: 8px;
+  padding: 10px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s;
+  z-index: 900;
+}
+.online-toast.show { opacity: 1; }
 .mode-friend {
   margin-top: 12px;
   padding: 12px;

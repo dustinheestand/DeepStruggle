@@ -392,6 +392,11 @@ body.play-starting .play-decision { display: none; }
 }
 .play-decision.mine { border-top: 2px solid var(--accent); }
 .play-decision.must-send { border-top: 2px solid #22c55e; }
+.play-decision.undo-only { padding: 6px 12px 8px; }
+.play-decision.undo-only .play-commit { width: 100%; }
+.play-decision.undo-only .play-decision-body,
+.play-decision.undo-only .play-decision-cards { display: none; }
+.play-undo-hint { font-size: 12px; color: var(--text-dim); margin-right: auto; }
 .play-decision-head { display: flex; align-items: center; gap: 8px; min-height: 30px; }
 .play-commit { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .play-commit .btn { min-height: 34px; padding: 5px 12px; text-decoration: none; display: inline-flex; align-items: center; }

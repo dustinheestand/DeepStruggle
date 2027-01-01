@@ -51,7 +51,10 @@
   },
   "online": {
     "yourMoveEvent": "轮到你行动——{{event}}",
-    "theirMoveEvent": "轮到{{side}}行动——{{event}}"
+    "theirMoveEvent": "轮到{{side}}行动——{{event}}",
+    "opponentUndid": "{{side}}撤回了上一步行动！",
+    "undoRefusedMoved": "无法撤回：{{side}}已经行动。",
+    "undoRefused": "无法撤回：{{error}}"
   },
   "play": {
     "turnEndDiscard": "太空第 6 格弃牌",
@@ -82,6 +85,9 @@
     "trapCardNote": "正陷于{{trap}}：弃置此牌将掷 1–4 尝试脱困（不会执行行动点数或事件）。",
     "flowerPowerCardNote": "⚠ 鲜花力量生效中：打出此战争牌将使苏联获得 +2 胜利点数（太空竞赛除外）。",
     "heldScoringCardNote": "☠ 本回合结束前必须打出计分牌——打出此牌将导致你输掉游戏！",
-    "discardStep": "弃置{{card}}（{{trap}}）"
+    "discardStep": "弃置{{card}}（{{trap}}）",
+    "undoing": "正在撤回…",
+    "undoCommittedHint": "已发送——在{{side}}行动前可撤回",
+    "undoHeadlineHint": "头条已发送——在{{side}}选择前可撤回"
   }
 }

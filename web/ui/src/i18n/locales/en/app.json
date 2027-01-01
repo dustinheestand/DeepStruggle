@@ -75,7 +75,10 @@
     "noRelay": "This page was built without a play relay, so it cannot open an online game.",
     "notYourMove": "it is {{side}}'s move -- your friend plays that side",
     "passwordAsk": "The password for making a game:",
-    "passwordWrong": "That password was refused. The password for making a game:"
+    "passwordWrong": "That password was refused. The password for making a game:",
+    "opponentUndid": "{{side}} undid their last turn!",
+    "undoRefusedMoved": "Cannot undo: {{side}} already moved.",
+    "undoRefused": "Cannot undo: {{error}}"
   },
   "play": {
     "friendTitle": "Play a friend online",
@@ -181,6 +184,9 @@
     "more": "{{n}} more in History",
     "download": "Download game",
     "undo": "Undo",
+    "undoing": "Undoing…",
+    "undoCommittedHint": "Sent — undoable until {{side}} moves",
+    "undoHeadlineHint": "Headline sent — undoable until {{side}} picks",
     "send": "Send move ✓",
     "spaceRace": "Space Race",
     "spaceTried": "tried {{n}} this turn",

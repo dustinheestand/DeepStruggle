@@ -2428,6 +2428,87 @@ def test_replay_turn_scrubber_and_tslog_loader_on_play_page(browser: Any, site: 
         ctx.close()
 
 
+def test_online_post_send_undo_and_race_toast_on_play_page(play_phone: Any) -> None:
+    """After sending a deterministic move online (e.g. boycotting Olympic Games), play.html offers
+    a slim post-send Undo bar until the opponent moves or new info is exposed, and displays clear
+    toasts when a raced opponent move or refused undo occurs."""
+    s = _us_action_round(7)
+    save = s.to_save_dict()
+    save["turn"] = 3
+    save["current_phase"] = int(ts.Phase.HEADLINE)
+    save["headline_stage"] = 2
+    save["defcon"] = 4
+    save["ctx_stack"][0]["decision_player"] = int(ts.Player.US)
+    save["ctx_stack"][0]["decision_type"] = int(ts.DecisionType.CHOOSE_BRANCH)
+    save["ctx_stack"][0]["resolving_card"] = 20  # Olympic Games
+    save["ctx_stack"][0]["pending_op_card"] = 20
+    save["ctx_stack"][0]["remaining_steps"] = 1
+    save["ctx_stack"][0]["allow_early_stop"] = 0
+    _load(play_phone, ts.state_from_save_dict(save))
+
+    # Attach an online mock supporting canRequestUndo / sendUndo and simulate US boycotting Olympics,
+    # clicking Send move, and having the relay ack the step.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.practice = false;
+      window.__undoCalls = [];
+      app.online = {
+        side: "US", seed: 7, status: "online",
+        online: { US: true, USSR: true }, seen: { US: "here", USSR: "here" },
+        abandoned: null, headline: null, undoPending: false,
+        push() {},
+        canRequestUndo() { return !this.undoPending; },
+        sendUndo(from, to, headline) {
+          window.__undoCalls.push({ from, to, headline });
+          this.undoPending = true;
+          app.update(false);
+          // Simulate relay sync rewinding 1 step back to Olympic Games branch choice.
+          app.session.undo(false);
+          app.committed = app.session.steps.length;
+          this.undoPending = false;
+          app.update(false);
+          return true;
+        },
+      };
+      app.update(false);
+    }""")
+
+    # US clicks Boycott (branch 1) -> uncommitted Send + Undo shown.
+    play_phone.locator("#decision-body button.btn-hud-action[data-primary='1']").click()
+    play_phone.wait_for_selector("#play-commit [data-send]")
+    play_phone.click("#play-commit [data-send]")
+
+    # Now it's USSR's turn, yet US exposed no new info: slim post-send undo bar appears!
+    play_phone.wait_for_selector("#play-decision.undo-only #play-commit [data-undo]")
+    hint = play_phone.locator("#play-commit .play-undo-hint").inner_text()
+    assert "Sent" in hint and "USSR" in hint, hint
+
+    # Clicking Undo fires sendUndo(1, 0, false) and puts US right back at Olympic Games Participate/Boycott!
+    play_phone.click("#play-commit [data-undo]")
+    calls = play_phone.evaluate("() => window.__undoCalls")
+    assert calls == [{"from": 1, "to": 0, "headline": False}], calls
+    assert play_phone.locator("#decision-body button.btn-hud-action[data-primary='0']").is_visible()
+    assert play_phone.locator("#decision-body button.btn-hud-action[data-primary='1']").is_visible()
+
+    # Now US clicks Participate (branch 0, rolls a die -> reveals info) and confirms -> Undo MUST NOT show!
+    play_phone.locator("#decision-body button.btn-hud-action[data-primary='0']").click()
+    play_phone.wait_for_selector("#play-sheet.play-sheet-confirm [data-confirm-ok]")
+    play_phone.click("#play-sheet [data-confirm-ok]")
+    # Dismiss outcome modal if shown.
+    if play_phone.locator("#play-sheet [data-close-sheet]").is_visible():
+        play_phone.click("#play-sheet [data-close-sheet]")
+    assert play_phone.locator("#play-commit [data-undo]").count() == 0
+
+    # Opponent-undid race error toast displays clearly.
+    play_phone.evaluate("""() => {
+      const app = window.__play;
+      app.toast("USSR undid their last turn!", 4500);
+    }""")
+    toast = play_phone.locator("#play-toast.show")
+    assert toast.is_visible() and "undid their last turn" in toast.inner_text()
+
+
+
 
 
 
